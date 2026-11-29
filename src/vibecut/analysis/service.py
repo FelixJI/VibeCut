@@ -287,11 +287,11 @@ def _cheap_features(source, asset, tools, cache, sampling, config, cancel_event,
     from vibecut.analysis.extract import extract_gray_stream
 
     fps = _cheap_stream_fps(sampling.duration_s)
-    raw, w, h = extract_gray_stream(
+    with extract_gray_stream(
         tools, asset.path, fps=fps, cancel_event=cancel_event, timeout_s=config.ffmpeg_timeout_s,
-    )
-    # Candidate thresholds must see the same precision as existing persisted caches.
-    features = features_from_json(features_to_json(compute_features(raw, w, h, sampling, fps)))
+    ) as (frames, w, h):
+        # Candidate thresholds must see the same precision as existing persisted caches.
+        features = features_from_json(features_to_json(compute_features(frames, w, h, sampling, fps)))
     cache.put_atomic(key, meta={"kind": "analysis-cheap-features", "schema_version": ANALYSIS_SCHEMA_VERSION,
                                 "features": features_to_json(features)})
     return features
