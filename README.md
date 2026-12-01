@@ -164,4 +164,6 @@ uv run vibecut track-subject ./proj SOURCE_ID seed.json followed.json --aspect 9
 uv run vibecut render-sequence ./proj followed.json preview.mp4 --preview
 ```
 
-跟踪按已核验的帧 PTS 从固定透视局部取样，用首个可信框内的纹理做有界匹配。失跟或候选歧义后保持保守取景并标记 `needs_review`，直到另一个有可信种子的镜头。输出同时记录跟踪采样、安全区和角速度。横竖画幅分别生成路径。导出预览后可人工修改相机路径，成片导出自动路径时须显式传入 `--accept-derived`。
+`--tracker template` 是默认选项。运行环境已有 OpenCV（如 `opencv-python-headless`）和 NumPy 时，可加 `--tracker optical-flow`，用 CPU 光流跟踪种子框内原有的特征点。光流要求足够多的点通过前后向一致性和位移检查。首次失跟记为 `lost`，之后记为 `needs-seed`。输出的 `tracking.algorithm` 记录使用的后端。
+
+跟踪按已核验的帧 PTS 从固定透视局部取样，默认模板用首个可信框内的纹理做有界匹配。失跟或候选歧义后保持保守取景并标记 `needs_review`，直到另一个有可信种子的镜头。输出同时记录跟踪采样、安全区和角速度。横竖画幅分别生成路径。导出预览后可人工修改相机路径，成片导出自动路径时须显式传入 `--accept-derived`。

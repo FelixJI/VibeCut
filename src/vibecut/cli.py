@@ -90,6 +90,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_track.add_argument("seed", type=Path, help="JSON with shot boundaries, perspective view and normalized subject box")
     p_track.add_argument("output", type=Path, help="new sequence JSON with tracking diagnostics")
     p_track.add_argument("--aspect", choices=["16:9", "9:16"], default="16:9")
+    p_track.add_argument("--tracker", choices=["template", "optical-flow"], default="template",
+                         help="subject tracker (optical-flow requires local OpenCV and NumPy)")
     p_track.add_argument("--no-audio", action="store_true")
     p_track.add_argument("--timeout", type=float, default=90)
     p_an = sub.add_parser("analyze", help="AI candidate analysis (local loopback model only, task #5)")
@@ -526,7 +528,7 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
             if remaining <= 0:
                 raise AnalysisError("tracking timed out preparing the proxy", stage="director", code="timeout")
             points = track_subject(source, asset, tools, start=start, end=end, view=view, seed_bbox=bbox,
-                                   timeout_s=remaining, cancel_event=cancel_event)
+                                   tracking_method=args.tracker, timeout_s=remaining, cancel_event=cancel_event)
             plan, diagnostics = follow_sequence(source.source_id, start, end, project.fps, view, points,
                                                 aspect=args.aspect, manual=manual, audio=not args.no_audio)
             plan.validate_sources(project.sources)
@@ -543,7 +545,7 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
         project.check_revision()
         payload = plan.to_json()
         payload["tracking"] = {
-            "algorithm": "template-follow-v1",
+            "algorithm": f"{args.tracker}-follow-v1",
             "asset_id": asset.asset_id,
             "seed_view": view.to_json(),
             "seed_bbox": bbox,

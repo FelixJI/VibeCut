@@ -33,6 +33,7 @@ def track_subject(
     end: Fraction,
     view: ViewSpec,
     seed_bbox: tuple[float, float, float, float],
+    tracking_method: str = "template",
     cancel_event: threading.Event | None = None,
     timeout_s: float = 90,
 ) -> tuple[TrackPoint, ...]:
@@ -58,6 +59,14 @@ def track_subject(
     if view.width * TRACK_HEIGHT != view.height * TRACK_WIDTH or view.width > 256 or view.height > 256:
         raise ValueError("tracking view must be 16:9 and at most 256x256")
     deadline = time.monotonic() + timeout_s
+    if tracking_method == "template":
+        tracker = track_view
+    elif tracking_method == "optical-flow":
+        from vibecut.director.optical_flow import load_tracker
+
+        tracker = load_tracker()
+    else:
+        raise ValueError(f"unknown tracking method: {tracking_method}")
 
     def remaining() -> float:
         if cancel_event is not None and cancel_event.is_set():
@@ -106,7 +115,7 @@ def track_subject(
                 remaining()
                 yield (pts - timing.first_pts) * timing.time_base, raw.read(size)
 
-        result = track_view(view, frames(), seed_bbox)
+        result = tracker(view, frames(), seed_bbox)
 
     remaining()
     if content_fingerprint(Path(source.path)) != fingerprint:
