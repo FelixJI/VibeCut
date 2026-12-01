@@ -212,8 +212,9 @@ def ensure_x6_master(
     if (version.timed_out or version.cancelled or not version.pipes_drained
             or not re.search(rb"(?m)^SDK version: 3\.1\.5\s*$", version.stdout_tail)):
         raise X6ImportError("the verified MediaSDKTest interface is version 3.1.5")
+    identity = tools.identity(timeout_s=min(15, remaining()), cancel_event=cancel_event)
     key = normalized_key(source_fingerprint=fingerprint, source_projection="x6-dual-lens",
-                         tool_identity=tools.identity(timeout_s=min(15, remaining() / 2)) + f" | SDK {SDK_VERSION}",
+                         tool_identity=identity + f" | SDK {SDK_VERSION}",
                          kind="canonical", color=expected.color.to_json(),
                          config={"pipeline": "x6-sdk-v1", "width": width, "bitrate": bitrate,
                                  "stitch": "optflow", "flowstate": True, "direction_lock": direction_lock,

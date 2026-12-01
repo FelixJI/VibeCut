@@ -19,8 +19,8 @@ from typing import Optional
 
 from vibecut.core.cache import Cache, normalized_key
 from vibecut.core.contracts import CONTRACT_VERSION, ColorContract, MediaSource, NormalizedAsset, TimeMap
-from vibecut.media.ffmpeg import FFmpegTools
-from vibecut.media.probe import content_fingerprint, validate_output
+from vibecut.media.ffmpeg import FFmpegMissingError, FFmpegTools
+from vibecut.media.probe import ProbeCancelledError, ProbeTimeoutError, content_fingerprint, validate_output
 
 
 def _source_duration_s(source: MediaSource) -> Fraction:
@@ -73,13 +73,16 @@ def ensure_proxy(
         remaining()
 
     def validate(target: Path) -> None:
-        validate_output(
-            target, tools, expected_width=width, expected_height=height,
-            expected_fps=source.video.fps,
-            expected_duration_s=float(_source_duration_s(source)),
-            expect_audio=False, tolerance_frames=2.0,
-            timeout_s=remaining(), cancel_event=cancel_event,
-        )
+        try:
+            validate_output(
+                target, tools, expected_width=width, expected_height=height,
+                expected_fps=source.video.fps,
+                expected_duration_s=float(_source_duration_s(source)),
+                expect_audio=False, tolerance_frames=2.0,
+                timeout_s=remaining(), cancel_event=cancel_event,
+            )
+        except (ProbeCancelledError, ProbeTimeoutError) as exc:
+            raise ExportError(f"proxy validation interrupted: {exc}") from exc
         decoded = tools.run(
             tools.ffmpeg_argv("-xerror", "-i", str(target), "-map", "0:v:0", "-f", "null", "-"),
             timeout_s=remaining(), cancel_event=cancel_event,
@@ -102,7 +105,10 @@ def ensure_proxy(
         )
 
     check_source()
-    identity = tools.identity(timeout_s=min(15, remaining() / 2))
+    try:
+        identity = tools.identity(timeout_s=min(15, remaining()), cancel_event=cancel_event)
+    except FFmpegMissingError as exc:
+        raise ExportError(f"proxy tools unavailable: {exc}") from exc
     key = _proxy_key(source, identity, width, height)
     hit = cache.get(key)
     if hit is not None and hit[1] is not None:
