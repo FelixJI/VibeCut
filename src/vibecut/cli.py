@@ -207,6 +207,7 @@ def _cmd_add_source(args: argparse.Namespace) -> int:
         if source is None:
             return code
         project.add_source(source)
+        source = project.sources[source.source_id]
         if args.make_proxy:
             cache = Cache(project.path.parent / ".vibecut-cache")
             try:
@@ -217,16 +218,17 @@ def _cmd_add_source(args: argparse.Namespace) -> int:
             except (ExportError, ArtifactValidationError, ProbeError, OSError) as exc:
                 print(f"proxy failed: {exc}", file=sys.stderr)
                 return EXIT_RENDER
-            project.assets = [a for a in project.assets if a.source_id != source.source_id] + [asset]
+            project.assets = [a for a in project.assets if (a.source_id, a.kind) != (source.source_id, "proxy")] + [asset]
         revision = project.save()
     print(f"added {source.source_id} (project revision {revision})")
     return EXIT_OK
 
 
 def _cmd_add_x6(args: argparse.Namespace) -> int:
+    import math
     import os
-    import shutil
     import tempfile
+    import time
     from dataclasses import replace
 
     from vibecut.core.cache import Cache
@@ -248,36 +250,70 @@ def _cmd_add_x6(args: argparse.Namespace) -> int:
     if output.exists():
         print(f"error: output already exists (never overwritten): {output}", file=sys.stderr)
         return EXIT_CONFLICT
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        raise ValueError("timeout must be finite and positive")
+    deadline = time.monotonic() + args.timeout
+
+    def remaining():
+        available = deadline - time.monotonic()
+        if available <= 0:
+            raise X6ImportError("X6 import timed out")
+        return available
+
     project = _load_project(args.project)
     cancel_event = threading.Event()
     with project.exclusive_lock(timeout_s=0):
         project.check_revision()
+        if any(Path(source.path).resolve() == output for source in project.sources.values()):
+            print(f"error: output path is already registered in the project: {output}", file=sys.stderr)
+            return EXIT_CONFLICT
         cache = Cache(project.path.parent / ".vibecut-cache")
         try:
             master, receipt = ensure_x6_master(
                 args.input, args.sdk_demo, args.model_root or args.sdk_demo.parent / "models", tools, cache,
                 width=args.master_width, bitrate=args.bitrate, direction_lock=args.direction_lock,
-                timeout_s=args.timeout, cancel_event=cancel_event,
+                timeout_s=remaining(), cancel_event=cancel_event,
             )
             if master.source_id in project.sources:
                 print(f"error: this canonical source already exists in the project: {master.source_id}", file=sys.stderr)
                 return EXIT_CONFLICT
-            # Create the proxy from the verified master before publishing any new output.
-            proxy = ensure_proxy(master, tools, cache, timeout_s=min(args.timeout, 300), cancel_event=cancel_event)
+            # Validate the registration before publishing any new output.
+            source = replace(master, path=str(output))
+            project.add_source(source)
+            proxy = ensure_proxy(master, tools, cache, timeout_s=min(remaining(), 300), cancel_event=cancel_event)
+            project.assets.extend((
+                NormalizedAsset(CONTRACT_VERSION, source.source_id, "canonical", source.source_id, str(output),
+                                TimeMap(Fraction(0), source.video.fps), source.color, source.stabilization_provenance),
+                proxy,
+            ))
+            remaining()
             output.parent.mkdir(parents=True, exist_ok=True)
             fd, temp_path = tempfile.mkstemp(prefix=f".{output.name}.tmp-", dir=output.parent)
             temp = Path(temp_path)
             try:
                 with os.fdopen(fd, "wb") as target, open(master.path, "rb") as stored:
-                    shutil.copyfileobj(stored, target, length=1024 * 1024)
+                    while chunk := stored.read(1024 * 1024):
+                        remaining()
+                        target.write(chunk)
                     target.flush()
                     os.fsync(target.fileno())
                 project.check_revision()
+                remaining()
                 try:
                     os.link(temp, output)
                 except FileExistsError:
                     print(f"error: output already exists (never overwritten): {output}", file=sys.stderr)
                     return EXIT_CONFLICT
+                try:
+                    revision = project.save()
+                except Exception:
+                    # An atomic save failure leaves the previous project. Remove only our link.
+                    try:
+                        if temp.samefile(output):
+                            output.unlink()
+                    except FileNotFoundError:
+                        pass
+                    raise
             finally:
                 temp.unlink(missing_ok=True)
         except KeyboardInterrupt:
@@ -289,14 +325,6 @@ def _cmd_add_x6(args: argparse.Namespace) -> int:
             print(f"X6 import failed: {exc}", file=sys.stderr)
             return EXIT_RENDER
 
-        source = replace(master, path=str(output))
-        project.add_source(source)
-        project.assets.extend((
-            NormalizedAsset(CONTRACT_VERSION, source.source_id, "canonical", source.source_id, str(output),
-                            TimeMap(Fraction(0), source.video.fps), source.color, source.stabilization_provenance),
-            proxy,
-        ))
-        revision = project.save()
     print(f"added {source.source_id} (project revision {revision})")
     print(json.dumps(receipt, ensure_ascii=False, sort_keys=True))
     return EXIT_OK
@@ -323,6 +351,7 @@ def _export_locked(args, project, tools) -> int:
     if source is None:
         return code
     project.add_source(source)
+    source = project.sources[source.source_id]
 
     cut_out = args.cut_out
     if cut_out is None:

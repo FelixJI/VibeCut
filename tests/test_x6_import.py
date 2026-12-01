@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import make_luma_step_video, requires_ffmpeg
-from vibecut.cli import EXIT_CONFLICT, EXIT_OK, main
+from vibecut.cli import EXIT_CONFLICT, EXIT_OK, EXIT_RENDER, main
 from vibecut.core.cache import Cache
 from vibecut.core.contracts import ColorContract
 from vibecut.core.project import Project
@@ -85,7 +85,7 @@ def test_fake_sdk_normalizes_once_then_cli_registers_verified_master(tmp_path, t
     monkeypatch.setattr(insta360, "_raw_input", lambda *args: expected)
     invocations = []
 
-    def fake_run(argv, *, stdout_file=None, **kwargs):
+    def fake_run(argv, *, stdout_file=None, stderr_file=None, **kwargs):
         success = {"cancelled": False, "timed_out": False, "pipes_drained": True, "stderr_tail": b""}
         if "-help" in argv:
             return SimpleNamespace(**success, returncode=1, stdout_tail=b"SDK version: 3.1.5\n")
@@ -108,7 +108,16 @@ def test_fake_sdk_normalizes_once_then_cli_registers_verified_master(tmp_path, t
     output = project.path.parent / "master.mp4"
     args = ["add-x6", str(project.path), str(source), str(output), "--sdk-demo", str(exe),
             "--model-root", str(models), "--master-width", "320"]
+    def fail_save(*args):
+        raise OSError("synthetic atomic write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Project, "save", fail_save)
+        assert main(args) == EXIT_RENDER
+    assert not output.exists()
+    assert not Project.load(project.path).sources
     assert main(args) == EXIT_OK
+    assert main(["add-source", str(project.path), str(output), "--projection", "equirect", "--make-proxy"]) == EXIT_OK
     reopened = Project.load(project.path)
     ingested, = reopened.sources.values()
     assert ingested.path == str(output)
@@ -121,9 +130,17 @@ def test_fake_sdk_normalizes_once_then_cli_registers_verified_master(tmp_path, t
     assert output.read_bytes() == before
     assert source.read_bytes() == b"synthetic demo input"
     assert len(invocations) == 1
+    output.unlink()
+    assert main(args) == EXIT_CONFLICT
+    assert not output.exists()
+    (models / "model.mock").write_bytes(b"synthetic model update")
+    changed, receipt = insta360.ensure_x6_master(source, exe, models, tools, cache, width=320)
+    assert receipt["cache_hit"] is False
+    assert changed.path != master.path
+    assert len(invocations) == 2
 
 
-@pytest.mark.parametrize("failure", ("timeout", "cancelled", "error"))
+@pytest.mark.parametrize("failure", ("timeout", "cancelled", "error", "early-stderr"))
 def test_process_failure_after_creating_partial_does_not_commit_master(tmp_path, monkeypatch, failure):
     original_dir = tmp_path / "originals"
     original_dir.mkdir()
@@ -138,17 +155,39 @@ def test_process_failure_after_creating_partial_does_not_commit_master(tmp_path,
     monkeypatch.setattr(insta360, "_raw_input", lambda *_: expected)
     tools = SimpleNamespace(identity=lambda **_: "mock tool version")
 
-    def fake_run(argv, *, stdout_file=None, **kwargs):
+    def fake_run(argv, *, stdout_file=None, stderr_file=None, **kwargs):
         if "-help" in argv:
             return SimpleNamespace(cancelled=False, timed_out=False, pipes_drained=True,
                                    returncode=1, stdout_tail=b"SDK version: 3.1.5\n")
         Path(argv[argv.index("-output") + 1]).write_bytes(b"partial")
+        if failure == "early-stderr":
+            stderr_file.write(b"error: asynchronous write failed\n" + b"diagnostic\n" * 65536)
+            stdout_file.write("\n".join(SUCCESS_LINES).encode("utf-8"))
+            return SimpleNamespace(timed_out=False, cancelled=False, pipes_drained=True,
+                                   returncode=0, stderr_tail=b"")
         stdout_file.write(b"process = 100%\n")
         return SimpleNamespace(timed_out=failure == "timeout", cancelled=failure == "cancelled",
                                pipes_drained=True, returncode=1, stderr_tail=b"")
 
     monkeypatch.setattr(insta360, "run_bounded", fake_run)
-    with pytest.raises(insta360.X6ImportError, match="did not exit successfully"):
+    diagnostic = "reported a stitching error" if failure == "early-stderr" else "did not exit successfully"
+    with pytest.raises(insta360.X6ImportError, match=diagnostic):
         insta360.ensure_x6_master(source, exe, models, tools, cache, width=320)
     assert not tuple(cache.root.iterdir())
     assert source.read_bytes() == b"synthetic source bytes"
+
+
+@requires_ffmpeg
+def test_master_rejects_truncated_audio_even_when_video_and_audio_start_match(tmp_path, tools):
+    video = make_luma_step_video(tools, tmp_path / "video.mp4", width=320, height=160, fps=F(10),
+                                 frames=10, step_frame=4)
+    output = tmp_path / "short-audio.mp4"
+    result = tools.run(tools.ffmpeg_argv(
+        "-i", str(video), "-f", "lavfi", "-i", "sine=frequency=440:duration=0.25",
+        "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", str(output),
+    ), timeout_s=15)
+    assert result.returncode == 0
+    expected = insta360._Input(F(10), 10, F(0), (F(0), F(1)),
+                                ColorContract("bt709", "bt709", "bt709", "tv", 8))
+    with pytest.raises(insta360.X6ImportError, match="audio start or end"):
+        insta360._validate_master(output, expected, 320, tools, lambda: 15, None)

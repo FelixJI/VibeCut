@@ -21,6 +21,7 @@ import os
 import time
 import threading
 import uuid
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -261,6 +262,8 @@ class Project:
                 raise ProjectError("source_id collision with different fingerprint")
             if Path(existing.path).resolve() != Path(source.path).resolve():
                 raise ProjectError("source relocation is unsupported; use the ingested path or a new project")
+            if source.stabilization_provenance == "none":
+                source = replace(source, stabilization_provenance=existing.stabilization_provenance)
         self.sources[source.source_id] = source
 
     def add_job_event(self, event: JobEvent) -> None:

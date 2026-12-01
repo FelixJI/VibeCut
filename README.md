@@ -29,7 +29,7 @@ uv run vibecut export ./proj 输入.mp4 成片.mp4 --projection equirect --yaw 9
 
 ## 版本化合同对象（`vibecut.core.contracts`，schema **v2**，随本 PR 冻结）
 
-`MediaSource`（稳定 `source_id` = 内容指纹前缀、路径、投影、稳定化 provenance（仅允许 "none"）、色彩 primaries/transfer/matrix/range/bit depth（显式 bt709/tv/8bit 或 10bit SDR）、start PTS/time_base/fps 有理数、音频流、VFR 标记）、`NormalizedAsset`（规范资产/代理 + `TimeMap` 时间映射 + 稳定化 provenance）、`EditPlan`（source-relative 入出点 + manual cut 锁定标志、工程帧率、`CameraPath`）、`CameraPath`（provenance="user"/"derived"：手工锁定值优先；渲染仅接受 "user"）、`JobEvent`（job_id + project_revision）。
+`MediaSource`（稳定 `source_id` = 内容指纹前缀、路径、投影、稳定化 provenance（"none" 或 "insta360-flowstate"）、色彩 primaries/transfer/matrix/range/bit depth（显式 bt709/tv/8bit 或 10bit SDR）、start PTS/time_base/fps 有理数、音频流、VFR 标记）、`NormalizedAsset`（规范资产/代理 + `TimeMap` 时间映射 + 稳定化 provenance）、`EditPlan`（source-relative 入出点 + manual cut 锁定标志、工程帧率、`CameraPath`）、`CameraPath`（provenance="user"/"derived"：手工锁定值优先；渲染仅接受 "user"）、`JobEvent`（job_id + project_revision）。
 
 帧时序验证（v2 纠偏）：CFR 由视频流真实包 PTS 的均匀间隔验证；`r_frame_rate==avg_frame_rate` 不再作为充分条件（存在同均值真 VFR 夹具回归），PTS 非均匀或与 avg 帧率矛盾均拒绝；首个显示帧 PTS 取自实际包，不盲信 `stream.start_pts`。投影检测（v2 纠偏）仅信任结构化标记（流 side_data `projection` / `ProjectionType` 标签）或显式声明；自由文本/文件名永不参与，立体布局与矛盾标记直接拒绝。
 
@@ -158,7 +158,7 @@ uv run vibecut render-sequence ./proj sequence.json final.mp4
 ## 导入 X6 SDR 原片（任务 #3）
 
 ```powershell
-uv run vibecut add-x6 ./project ./sample.insv ./project/master.mp4 --sdk-demo D:/sdk/bin/MediaSDKTest.exe
+uv run vibecut add-x6 ./project ./originals/sample.insv ./project/master.mp4 --sdk-demo D:/sdk/bin/MediaSDKTest.exe
 ```
 
-使用用户本机已有的 MediaSDKTest 3.1.5 和模型目录。默认查找程序同目录下的 `models`，也可用 `--model-root` 指定。一个带两条视频轨的 X6 INSV 即可。输入须为明确标记的 BT.709/tv SDR，日志和产物保存于工程及指定输出目录。宽度可用 `--master-width` 调整，超过 4096 时请求 HEVC。拼接后用实际 SDK 状态、帧 PTS、解码和音频检查验证母版，再登记工程并生成代理。启用 `--direction-lock` 时必须观察到 SDK 报告已启用。原文件和已有输出受保全检查。
+使用用户本机已有的 MediaSDKTest 3.1.5 和模型目录。默认查找程序同目录下的 `models`，也可用 `--model-root` 指定。一个带两条视频轨的 X6 INSV 即可。输入须为明确标记的 BT.709/tv SDR，已验证的母版保存到指定输出目录，命令输出精简的 SDK 验证结果。宽度可用 `--master-width` 调整，超过 4096 时请求 HEVC。拼接后用实际 SDK 状态、帧 PTS、解码和音频检查验证母版，再登记工程并生成代理。启用 `--direction-lock` 时必须观察到 SDK 报告已启用。原文件和已有输出受保全检查。

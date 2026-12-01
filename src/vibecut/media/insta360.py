@@ -8,14 +8,16 @@ import re
 import shutil
 import tempfile
 import time
+from contextlib import closing
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 
-from vibecut.core.cache import Cache, normalized_key
+from vibecut.core.cache import Cache, CacheError, normalized_key
 from vibecut.core.contracts import ColorContract, MediaSource, frac_str, parse_frac
 from vibecut.core.proc import run_bounded
 from vibecut.media.probe import (
+    ArtifactValidationError, ProbeError, UnsupportedSourceError,
     _check_color, _ffprobe_json, _verify_cfr, _video_packet_pts, content_fingerprint, probe_source,
 )
 
@@ -33,8 +35,36 @@ class _Input:
     fps: Fraction
     frame_count: int
     first_time: Fraction
-    audio_offset: Fraction | None
+    audio_bounds: tuple[Fraction, Fraction] | None
     color: ColorContract
+
+
+def _audio_bounds(streams, video_start):
+    audio = [stream for stream in streams if stream.get("codec_type") == "audio"]
+    if not audio:
+        return None
+    if len(audio) != 1:
+        raise X6ImportError("X6 import requires at most one audio track")
+    try:
+        base = parse_frac(audio[0]["time_base"])
+        start = int(audio[0]["start_pts"]) * base - video_start
+        duration = int(audio[0]["duration_ts"]) * base
+    except (KeyError, TypeError, ValueError) as exc:
+        raise X6ImportError("X6 audio requires a usable presentation start and duration") from exc
+    if base <= 0 or duration <= 0:
+        raise X6ImportError("X6 audio duration must be positive")
+    return start, start + duration
+
+
+def _sdk_files(executable, model_root):
+    # Native builds can share a version string. Track normal in-place upgrades
+    # without reading or hashing the installed SDK binaries or model weights.
+    def identity(path):
+        stat = path.stat()
+        return str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    dependencies = sorted(set(executable.parent.glob("*.dll")) | set(model_root.rglob("*")))
+    return [identity(executable), str(model_root), *[identity(path) for path in dependencies if path.is_file()]]
 
 
 def _raw_input(path, tools, remaining, cancel_event):
@@ -63,11 +93,7 @@ def _raw_input(path, tools, remaining, cancel_event):
     if lenses[0] != lenses[1]:
         raise X6ImportError("X6 lens tracks disagree on display timing, shape or colour")
     fps, count, first, color, _, _ = lenses[0]
-    audio = [s for s in streams if s.get("codec_type") == "audio"]
-    if len(audio) > 1 or (audio and ("start_pts" not in audio[0] or "time_base" not in audio[0])):
-        raise X6ImportError("X6 audio must have one track with a usable absolute start")
-    offset = int(audio[0]["start_pts"]) * parse_frac(audio[0]["time_base"]) - first if audio else None
-    return _Input(fps, count, first, offset, color)
+    return _Input(fps, count, first, _audio_bounds(streams, first), color)
 
 
 def _sdk_report(lines, *, direction_lock: bool, source_bits: int, width: int) -> dict:
@@ -118,14 +144,15 @@ def _validate_master(path, expected, width, tools, remaining, cancel_event) -> M
         raise X6ImportError("stitched master failed source shape, CFR, duration or bit-depth verification")
     if video.codec != ("hevc" if width > 4096 else "h264"):
         raise X6ImportError("SDK output codec differs from the requested codec")
-    if bool(source.audio) != (expected.audio_offset is not None):
+    if bool(source.audio) != (expected.audio_bounds is not None):
         raise X6ImportError("stitched master did not preserve audio presence")
-    if source.audio:
-        if source.audio.start_pts is None:
-            raise X6ImportError("stitched master audio lacks a known start")
-        audio_offset = source.audio.start_pts * source.audio.time_base - video.start_pts * video.time_base
-        if expected.audio_offset is not None and abs(audio_offset - expected.audio_offset) > Fraction(2, 25):
-            raise X6ImportError("stitched master audio start differs by more than 80 ms")
+    if expected.audio_bounds is not None:
+        metadata = _ffprobe_json(tools, path, ["-select_streams", "a", "-show_streams"],
+                                 timeout_s=remaining(), cancel_event=cancel_event)
+        audio = _audio_bounds(metadata.get("streams", ()), video.start_pts * video.time_base)
+        if audio is None or any(abs(actual - wanted) > Fraction(2, 25)
+                                for actual, wanted in zip(audio, expected.audio_bounds)):
+            raise X6ImportError("stitched master audio start or end differs by more than 80 ms")
     decode = tools.run(tools.ffmpeg_argv("-xerror", "-err_detect", "explode", "-i", str(path), "-f", "null", "-"),
                        timeout_s=remaining(), cancel_event=cancel_event)
     remaining()
@@ -163,14 +190,17 @@ def ensure_x6_master(
             raise X6ImportError("X6 import timed out")
         return available
 
-    def check_raw():
+    def check_inputs():
         remaining()
         if content_fingerprint(path) != fingerprint:
             raise X6ImportError("X6 original changed during normalization")
+        if _sdk_files(executable, model_root) != sdk_files:
+            raise X6ImportError("Media SDK or its models changed during normalization")
         remaining()
 
     remaining()
     fingerprint = content_fingerprint(path)
+    sdk_files = _sdk_files(executable, model_root)
     try:
         expected = _raw_input(path, tools, remaining, cancel_event)
     except (KeyError, TypeError, OverflowError) as exc:
@@ -187,25 +217,32 @@ def ensure_x6_master(
                          kind="canonical", color=expected.color.to_json(),
                          config={"pipeline": "x6-sdk-v1", "width": width, "bitrate": bitrate,
                                  "stitch": "optflow", "flowstate": True, "direction_lock": direction_lock,
-                                 "sdk_executable": str(executable), "model_root": str(model_root)})
-    cached = cache.get(key)
+                                 "sdk_files": sdk_files})
+    try:
+        cached = cache.get(key)
+    except CacheError:
+        cached = None
     if cached and cached[1] is not None:
         cached_meta, master = cached
         receipt = cached_meta.get("receipt")
-        if (not isinstance(receipt, dict) or receipt.get("sdk_version") != SDK_VERSION
-                or receipt.get("kind") != "canonical" or receipt.get("flowstate") is not True
-                or receipt.get("direction_lock") is not direction_lock):
-            raise X6ImportError("cached master has no valid SDK receipt")
-        result = _validate_master(master, expected, width, tools, remaining, cancel_event)
-        check_raw()
-        return replace(result, stabilization_provenance=STABILIZATION), {**receipt, "cache_hit": True}
+        if (isinstance(receipt, dict) and receipt.get("sdk_version") == SDK_VERSION
+                and receipt.get("kind") == "canonical" and receipt.get("flowstate") is True
+                and receipt.get("direction_lock") is direction_lock):
+            try:
+                result = _validate_master(master, expected, width, tools, remaining, cancel_event)
+            except (X6ImportError, ArtifactValidationError, ProbeError, UnsupportedSourceError):
+                remaining()  # Cancellation or expiry must not restart the SDK.
+            else:
+                check_inputs()
+                return replace(result, stabilization_provenance=STABILIZATION), {**receipt, "cache_hit": True}
 
     estimated = Fraction(expected.frame_count, expected.fps) * bitrate / 8
     if shutil.disk_usage(cache.root).free < 3 * estimated + 64 * 1024**2:
         raise X6ImportError("insufficient free space for the stitched master and verification")
     with tempfile.TemporaryDirectory(prefix="x6-tmp-", dir=cache.root) as directory:
         folder = Path(directory)
-        master, log, stdout = folder / "master.mp4", folder / "sdk.log", folder / "stdout.log"
+        master, log = folder / "master.mp4", folder / "sdk.log"
+        stdout, stderr = folder / "stdout.log", folder / "stderr.log"
         argv = [str(executable), "-inputs", str(path), "-output", str(master),
                 "-model_root_dir", str(model_root) + os.sep, "-output_size", f"{width}x{width // 2}",
                 "-bitrate", str(bitrate), "-stitch_type", "optflow", "-enable_flowstate",
@@ -214,25 +251,27 @@ def ensure_x6_master(
             argv.append("-enable_h265_encoder")
         if direction_lock:
             argv.append("-enable_directionlock")
-        with stdout.open("wb") as stream:
+        with stdout.open("wb") as out, stderr.open("wb") as err:
             process = run_bounded(argv, timeout_s=remaining(), cancel_event=cancel_event,
-                                  cwd=directory, stdout_file=stream)
+                                  cwd=directory, stdout_file=out, stderr_file=err)
         remaining()
         if process.returncode != 0 or process.cancelled or process.timed_out or not process.pipes_drained:
             raise X6ImportError("Media SDK process did not exit successfully")
 
         def logs():
-            for logfile in (stdout, log):
+            for logfile in (stdout, stderr, log):
                 if logfile.is_file():
                     with logfile.open("r", encoding="utf-8", errors="replace") as stream:
-                        yield from stream
-            yield from process.stderr_tail.decode("utf-8", "replace").splitlines()
+                        for line in stream:
+                            remaining()
+                            yield line
 
-        receipt = _sdk_report(logs(), direction_lock=direction_lock, source_bits=expected.color.bit_depth, width=width)
+        with closing(logs()) as lines:
+            receipt = _sdk_report(lines, direction_lock=direction_lock, source_bits=expected.color.bit_depth, width=width)
         verified = _validate_master(master, expected, width, tools, remaining, cancel_event)
         receipt.update(kind="canonical", original_display_start=frac_str(expected.first_time),
                        fps=frac_str(expected.fps), frame_count=expected.frame_count)
-        check_raw()
+        check_inputs()
         prepared = cache.put_atomic(key, {"receipt": receipt}, lambda tmp: shutil.copyfile(master, tmp),
                                     validator=lambda _: remaining())
         if prepared is None:
