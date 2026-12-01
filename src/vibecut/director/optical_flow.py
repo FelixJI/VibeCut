@@ -55,7 +55,7 @@ class _OpenCV:
             return []
         return [(float(x) + left, float(y) + top) for x, y in corners.reshape(-1, 2)]
 
-    def follow(self, previous, current, points: list[_Point]) -> list[tuple[_Point, _Point]]:
+    def follow(self, previous, current, points: list[_Point]) -> list[tuple[int, _Point]]:
         cv2, np = self.cv2, self.np
         before = np.asarray(points, dtype=np.float32).reshape(-1, 1, 2)
         after, status, error = cv2.calcOpticalFlowPyrLK(previous, current, before, None, winSize=(15, 15))
@@ -68,13 +68,14 @@ class _OpenCV:
                 & (0 <= x) & (x < width) & (0 <= y) & (y < height))
         if not good.any():
             return []
+        indices = np.flatnonzero(good)
         before, after = before[good], after[good]
         back, status, _ = cv2.calcOpticalFlowPyrLK(current, previous, after, None, winSize=(15, 15))
         if back is None:
             return []
         round_trip = np.linalg.norm((back - before).reshape(-1, 2), axis=1)
         good = (status.ravel() == 1) & (round_trip <= 1)
-        return list(zip(map(tuple, before[good, 0].tolist()), map(tuple, after[good, 0].tolist())))
+        return list(zip(indices[good].tolist(), map(tuple, after[good, 0].tolist())))
 
 
 def _track(
@@ -100,6 +101,7 @@ def _track(
     result: list[TrackPoint] = []
     previous = None
     points: list[_Point] = []
+    origins: list[_Point] = []
     seed_count = 0
     required = 4
     lost = False
@@ -116,20 +118,25 @@ def _track(
         current = backend.image(frame, width, height)
         if previous is None:
             points = backend.seed(current, bounds)
+            origins = points
             seed_count = len(points)
             required = max(4, math.ceil(0.55 * seed_count))
             confidence, status = 1.0, "seed"
         else:
             matches = backend.follow(previous, current, points) if len(points) >= required else []
-            shifts = [(after[0] - before[0], after[1] - before[1]) for before, after in matches]
+            shifts = [(after[0] - points[i][0], after[1] - points[i][1]) for i, after in matches]
             if len(shifts) >= required:
                 dx, dy = map(median, zip(*shifts))
                 inliers = [i for i, (sx, sy) in enumerate(shifts) if math.hypot(sx - dx, sy - dy) <= 2]
             else:
                 inliers = []
             if len(inliers) >= required:
-                offset_x += median(shifts[i][0] for i in inliers)
-                offset_y += median(shifts[i][1] for i in inliers)
+                surviving = [matches[i] for i in inliers]
+                origins = [origins[i] for i, _ in surviving]
+                points = [point for _, point in surviving]
+                # Estimate from the original seed so changing inliers cannot accumulate translation.
+                offset_x = median(point[0] - origin[0] for origin, point in zip(origins, points))
+                offset_y = median(point[1] - origin[1] for origin, point in zip(origins, points))
             if len(inliers) < required or not (
                 0 <= left + offset_x and right + offset_x <= width
                 and 0 <= top + offset_y and bottom + offset_y <= height
@@ -137,7 +144,6 @@ def _track(
                 lost = True
                 result.append(TrackPoint(time, None, None, 0.0, "lost"))
                 continue
-            points = [matches[i][1] for i in inliers]
             confidence, status = len(points) / seed_count, "tracked"
 
         yaw, pitch = view.direction_at_px(center_x + offset_x, center_y + offset_y)

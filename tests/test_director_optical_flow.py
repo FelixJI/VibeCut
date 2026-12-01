@@ -35,8 +35,8 @@ class FakeFlow:
     def follow(self, previous, current, points):
         assert current[0] == previous[0] + 1
         self.input_counts.append(len(points))
-        return [(point, (point[0] + dx, point[1] + dy))
-                for point, (dx, dy) in zip(points, next(self.movements))]
+        return [(index, (point[0] + dx, point[1] + dy))
+                for index, (point, (dx, dy)) in enumerate(zip(points, next(self.movements)))]
 
 
 def frames(count):
@@ -61,6 +61,15 @@ def test_flow_stops_a_coherent_track_before_its_box_exits_the_view():
     backend = FakeFlow(*([[(9, 0)] * 6] * 3))
     points = _track(backend, VIEW, frames(5), BBOX)
     assert [p.status for p in points] == ["seed", "tracked", "tracked", "lost", "needs-seed"]
+
+
+def test_flow_does_not_drift_when_points_return_to_their_seed():
+    cycle = [[(-1, 0) if index // 2 == pair else (0.5, 0) for index in range(6)] for pair in range(3)]
+    points = _track(FakeFlow(*(cycle * 20)), VIEW, frames(61), BBOX)
+
+    for point in points[3::3]:
+        assert point.status == "tracked"
+        assert (point.yaw, point.pitch) == pytest.approx((points[0].yaw, points[0].pitch))
 
 
 def test_flow_validates_frames_after_loss():
