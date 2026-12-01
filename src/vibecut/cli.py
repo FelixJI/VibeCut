@@ -82,6 +82,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sequence.add_argument("--cpu", action="store_true", help="disable actual NVDEC/NVENC probes")
     p_sequence.add_argument("--unique-suffix", action="store_true")
     p_sequence.add_argument("--timeout", type=float, default=600.0)
+    p_sequence.add_argument("--accept-derived", action="store_true",
+                            help="explicitly allow a director draft in a full render")
+    p_track = sub.add_parser("track-subject", help="track one seeded subject on a canonical shot")
+    p_track.add_argument("project", type=Path)
+    p_track.add_argument("source_id")
+    p_track.add_argument("seed", type=Path, help="JSON with shot boundaries, perspective view and normalized subject box")
+    p_track.add_argument("output", type=Path, help="new sequence JSON with tracking diagnostics")
+    p_track.add_argument("--aspect", choices=["16:9", "9:16"], default="16:9")
+    p_track.add_argument("--no-audio", action="store_true")
+    p_track.add_argument("--timeout", type=float, default=90)
     p_an = sub.add_parser("analyze", help="AI candidate analysis (local loopback model only, task #5)")
     p_an.add_argument("project", type=Path, help="path to vibecut.project.json (or its directory)")
     p_an.add_argument("input", type=Path, help="synthetic/canonical equirect source")
@@ -284,6 +294,10 @@ def _cmd_sequence(args):
             plan = SequencePlan.from_json(json.loads(args.sequence.read_text(encoding="utf-8")))
         except (KeyError, TypeError, OverflowError) as exc:
             raise ValueError(f"invalid sequence JSON: {exc}") from exc
+        if not (args.preview or args.accept_derived) and any(
+            clip.path.camera.provenance == "derived" for clip in plan.clips
+        ):
+            raise ValueError("director drafts need --preview or explicit --accept-derived")
         plan.validate_sources(project.sources)
         job_id = jobs.new_job_id()
         project.sequences[job_id] = plan
@@ -454,6 +468,88 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_track_subject(args: argparse.Namespace) -> int:
+    from dataclasses import replace
+    from time import monotonic
+
+    from vibecut.analysis.errors import AnalysisError
+    from vibecut.analysis.views import ViewSpec
+    from vibecut.core.cache import Cache
+    from vibecut.core.contracts import CameraPath
+    from vibecut.director.path import follow_sequence
+    from vibecut.director.service import TRACK_HEIGHT, TRACK_WIDTH, track_subject
+    from vibecut.media.proxy import ensure_proxy
+    from vibecut.render.static import ExportError
+
+    tools = _resolve_tools()
+    if tools is None:
+        return EXIT_TOOLS
+    if args.output.exists():
+        print(f"error: output already exists (never overwritten): {args.output}", file=sys.stderr)
+        return EXIT_CONFLICT
+    if not 0 < args.timeout <= 900:
+        raise ValueError("--timeout must be in (0,900]")
+    try:
+        seed = json.loads(args.seed.read_text(encoding="utf-8"))
+        start, end = _parse_time(seed["start"]), _parse_time(seed["end"])
+        bbox = tuple(float(v) for v in seed["bbox"])
+        view = ViewSpec.from_json(seed["view"])
+        if view.width * TRACK_HEIGHT != view.height * TRACK_WIDTH:
+            raise ValueError("seed view must have 16:9 aspect")
+        view = replace(view, width=TRACK_WIDTH, height=TRACK_HEIGHT)
+        manual = CameraPath.from_json(seed["manual_camera"]) if "manual_camera" in seed else None
+    except (KeyError, TypeError, ZeroDivisionError, OverflowError) as exc:
+        raise ValueError(f"invalid subject seed JSON: {exc}") from exc
+
+    project = _load_project(args.project)
+    with project.exclusive_lock(timeout_s=0):
+        project.check_revision()
+        source = project.sources.get(args.source_id)
+        if source is None:
+            raise ValueError("source ID is absent from the project")
+        cache = Cache(project.path.parent / ".vibecut-cache")
+        cancel_event = threading.Event()
+        deadline = monotonic() + args.timeout
+        try:
+            asset = ensure_proxy(source, tools, cache, timeout_s=args.timeout, cancel_event=cancel_event)
+            declared_asset = seed.get("asset_id")
+            if declared_asset is not None and declared_asset != asset.asset_id:
+                raise ValueError("seed belongs to a different normalized asset")
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise AnalysisError("tracking timed out preparing the proxy", stage="director", code="timeout")
+            points = track_subject(source, asset, tools, start=start, end=end, view=view, seed_bbox=bbox,
+                                   timeout_s=remaining, cancel_event=cancel_event)
+            plan, diagnostics = follow_sequence(source.source_id, start, end, source.video.fps, view, points,
+                                                aspect=args.aspect, manual=manual, audio=not args.no_audio)
+        except (AnalysisError, ExportError) as exc:
+            print(f"tracking failed: {exc}", file=sys.stderr)
+            return EXIT_RENDER
+        except KeyboardInterrupt:
+            cancel_event.set()
+            print("tracking cancelled", file=sys.stderr)
+            return EXIT_RENDER
+
+        project.check_revision()
+        payload = plan.to_json()
+        payload["tracking"] = {
+            "algorithm": "template-follow-v1",
+            "asset_id": asset.asset_id,
+            "seed_view": view.to_json(),
+            "seed_bbox": bbox,
+            **diagnostics,
+            "observations": [
+                {"time": str(p.time), "yaw": p.yaw, "pitch": p.pitch, "confidence": p.confidence, "status": p.status}
+                for p in points
+            ],
+        }
+        if not _write_result_noclobber(args.output, payload):
+            print(f"error: output already exists (never overwritten): {args.output}", file=sys.stderr)
+            return EXIT_CONFLICT
+    print(f"Tracking draft saved. needs_review={diagnostics['needs_review']}")
+    return EXIT_OK
+
+
 def _print_analysis_summary(result) -> None:
     m = result.metering
     plan = result.plan
@@ -483,6 +579,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "add-source": _cmd_add_source,
         "export": _cmd_export,
         "analyze": _cmd_analyze,
+        "track-subject": _cmd_track_subject,
         "render-sequence": _cmd_sequence,
     }
     try:

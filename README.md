@@ -154,3 +154,14 @@ uv run vibecut render-sequence ./proj sequence.json final.mp4
 离线诊断先运行 `tests/test_analysis_transport.py`、`tests/test_analysis_model.py` 和 `tests/test_analysis_service.py`：这些只使用回环假服务与合成素材，不证明真实模型语义准确。未启动/未加载/无视觉能力、结构化输出失败、超时、OOM、取消都有 stage/code；断网运行需已就绪的本地模型。提示和 JPEG 仅发往配置的回环服务，禁止外部重定向；计量不记录提示、图像或模型思维文本。结果 JSON 本身含用户重点与内容描述，应由用户保存在本机。
 
 语义验收 AC2 尚未放行：需先在本机准备至少 3 段源片，冻结至少 12 个候选窗口的人工标签（source_id、准确起止时间、view_id、人物/风景相关性、不确定项），再分别运行人物优先/风景优先并核对两组相关率是否各 ≥80%，同时记录差异、漏检和不确定项。不得根据模型结果反写标签，也不上传用户视频；缺少这组人工数据时只能报告能力与合同测试证据。
+
+## 单镜头主角跟踪（任务 #6）
+
+先向工程添加源片，再提供首个显示帧上的可信主体框。种子 JSON 包含源相对 `start` 和 `end`（有理数字符串，30 秒以内），`view`（包含 `view_id`、`yaw_deg`、`pitch_deg`、`h_fov_deg` 的 16:9 透视视图）和 `bbox`（归一化 `[x, y, w, h]`）。如果种子来自观察证据，传入其中的 `asset_id`，以便检查它仍对应当前代理。可传入已有的 `manual_camera` JSON，保留全条人工相机路径并报告冲突。每个硬切后的新镜头使用独立的种子。
+
+```powershell
+uv run vibecut track-subject ./proj SOURCE_ID seed.json followed.json --aspect 9:16
+uv run vibecut render-sequence ./proj followed.json preview.mp4 --preview
+```
+
+跟踪按已核验的帧 PTS 从固定透视局部取样，用首个可信框内的纹理做有界匹配。失跟或候选歧义后保持保守取景并标记 `needs_review`，直到另一个有可信种子的镜头。输出同时记录跟踪采样、安全区和角速度。横竖画幅分别生成路径。导出预览后可人工修改相机路径，成片导出自动路径时须显式传入 `--accept-derived`。
