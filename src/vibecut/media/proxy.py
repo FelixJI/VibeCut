@@ -12,6 +12,7 @@ import shutil
 import threading
 import os
 import tempfile
+import time
 from fractions import Fraction
 from pathlib import Path
 from typing import Optional
@@ -29,11 +30,11 @@ def _source_duration_s(source: MediaSource) -> Fraction:
     return Fraction(0)
 
 
-def _proxy_key(source: MediaSource, tools: FFmpegTools, width: int, height: int) -> str:
+def _proxy_key(source: MediaSource, tool_identity: str, width: int, height: int) -> str:
     return normalized_key(
         source_fingerprint=source.content_fingerprint,
         source_projection=source.projection,
-        tool_identity=tools.identity(),
+        tool_identity=tool_identity,
         kind="proxy",
         color=source.color.to_json(),
         config={"pipeline": "proxy-v5-sdr8-output", "width": width, "height": height, "scale": "bicubic",
@@ -55,11 +56,21 @@ def ensure_proxy(
     """Create (or reuse) the cached normalised proxy for a source."""
     from vibecut.render.static import ArtifactProcessError, ExportError, SourceChangedError
 
-    def check_source() -> None:
+    deadline = time.monotonic() + timeout_s
+
+    def remaining() -> float:
         if cancel_event is not None and cancel_event.is_set():
             raise ExportError("proxy render cancelled")
+        available = deadline - time.monotonic()
+        if available <= 0:
+            raise ExportError("proxy render timed out")
+        return available
+
+    def check_source() -> None:
+        remaining()
         if content_fingerprint(Path(source.path)) != source.content_fingerprint:
             raise SourceChangedError(f"source content changed since ingest: {source.path}")
+        remaining()
 
     def validate(target: Path) -> None:
         validate_output(
@@ -67,10 +78,11 @@ def ensure_proxy(
             expected_fps=source.video.fps,
             expected_duration_s=float(_source_duration_s(source)),
             expect_audio=False, tolerance_frames=2.0,
+            timeout_s=remaining(), cancel_event=cancel_event,
         )
         decoded = tools.run(
             tools.ffmpeg_argv("-xerror", "-i", str(target), "-map", "0:v:0", "-f", "null", "-"),
-            timeout_s=timeout_s, cancel_event=cancel_event,
+            timeout_s=remaining(), cancel_event=cancel_event,
         )
         # -loglevel error is pinned by ffmpeg_argv: any stderr line proves a
         # decode error even on builds (6.1.x) that exit rc=0.
@@ -90,7 +102,8 @@ def ensure_proxy(
         )
 
     check_source()
-    key = _proxy_key(source, tools, width, height)
+    identity = tools.identity(timeout_s=min(15, remaining() / 2))
+    key = _proxy_key(source, identity, width, height)
     hit = cache.get(key)
     if hit is not None and hit[1] is not None:
         validate(hit[1])
@@ -110,7 +123,7 @@ def ensure_proxy(
             "-colorspace", "bt709", "-color_range", "tv", "-map_metadata", "-1",
             "-f", "mp4", "-y", str(tmp),
         )
-        res = tools.run(argv, timeout_s=timeout_s, cancel_event=cancel_event)
+        res = tools.run(argv, timeout_s=remaining(), cancel_event=cancel_event)
         if res.cancelled:
             raise ExportError("proxy render cancelled")
         # rc=0 + non-empty stderr is still a failure: ffmpeg_argv pins

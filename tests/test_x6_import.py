@@ -108,15 +108,25 @@ def test_fake_sdk_normalizes_once_then_cli_registers_verified_master(tmp_path, t
     output = project.path.parent / "master.mp4"
     args = ["add-x6", str(project.path), str(source), str(output), "--sdk-demo", str(exe),
             "--model-root", str(models), "--master-width", "320"]
-    def fail_save(*args):
-        raise OSError("synthetic atomic write failure")
+    for failure in (OSError("synthetic atomic write failure"), KeyboardInterrupt()):
+        def fail_save(*args):
+            raise failure
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Project, "save", fail_save)
+            assert main(args) == EXIT_RENDER
+        assert not output.exists()
+        assert not Project.load(project.path).sources
+
+    save = Project.save
+
+    def interrupt_after_save(project):
+        save(project)
+        raise KeyboardInterrupt()
 
     with monkeypatch.context() as patch:
-        patch.setattr(Project, "save", fail_save)
-        assert main(args) == EXIT_RENDER
-    assert not output.exists()
-    assert not Project.load(project.path).sources
-    assert main(args) == EXIT_OK
+        patch.setattr(Project, "save", interrupt_after_save)
+        assert main(args) == EXIT_OK
     assert main(["add-source", str(project.path), str(output), "--projection", "equirect", "--make-proxy"]) == EXIT_OK
     reopened = Project.load(project.path)
     ingested, = reopened.sources.values()

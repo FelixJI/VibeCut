@@ -300,20 +300,25 @@ def _cmd_add_x6(args: argparse.Namespace) -> int:
                 project.check_revision()
                 remaining()
                 try:
-                    os.link(temp, output)
-                except FileExistsError:
-                    print(f"error: output already exists (never overwritten): {output}", file=sys.stderr)
-                    return EXIT_CONFLICT
-                try:
-                    revision = project.save()
-                except Exception:
-                    # An atomic save failure leaves the previous project. Remove only our link.
                     try:
-                        if temp.samefile(output):
-                            output.unlink()
-                    except FileNotFoundError:
-                        pass
-                    raise
+                        os.link(temp, output)
+                    except FileExistsError:
+                        print(f"error: output already exists (never overwritten): {output}", file=sys.stderr)
+                        return EXIT_CONFLICT
+                    revision = project.save()
+                except BaseException as exc:
+                    # Ctrl+C may arrive on either side of the atomic project replace.
+                    persisted = type(project).load(project.path)
+                    if persisted.sources.get(source.source_id) != source:
+                        try:
+                            if temp.samefile(output):
+                                output.unlink()
+                        except FileNotFoundError:
+                            pass
+                        raise
+                    if not isinstance(exc, KeyboardInterrupt):
+                        raise
+                    revision = persisted.revision
             finally:
                 temp.unlink(missing_ok=True)
         except KeyboardInterrupt:
