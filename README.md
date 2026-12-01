@@ -159,7 +159,9 @@ uv run vibecut render-sequence ./proj sequence.json final.mp4
 
 同一来源、画幅、视角、中文重点、模型和请求预算下，比较 12 个均匀样点与 8 个均匀样点加 4 个变化邻域样点。变化线索只用于样点提名。硬切以切后首帧记录，切前和切后各保留显示帧。片长不足 12 帧时，两组选用可用的显示帧。14 个固定视角下，每组最多 168 个独立视图，修复重传计入请求预算。
 
-使用 `vibecut.analysis.sampling.experiment_baseline` 和 `plan_sampling_with_nominations` 生成两组对照计划，再分别传给 `vibecut.analysis.service.analyze(..., sampling_plan=plan)`。计划时间以源首个显示帧起算，帧率取自实际 PTS 验证。调用方记录提名的检测方法和参数，按优先级提供 `ChangeNomination`。两组使用同样的最近样点特征归集。调用方可在两个计划中传入同一组视图尺寸。默认 CLI 继续使用原分析路径。
+使用 `vibecut.analysis.sampling.experiment_baseline` 和 `plan_sampling_with_nominations` 生成两组对照计划，再分别传给 `vibecut.analysis.service.analyze(..., sampling_plan=plan)`。计划时间以源首个显示帧起算，帧率取自实际 PTS 验证。两组使用同样的最近样点特征归集。调用方可在两个计划中传入同一组视图尺寸。默认 CLI 继续使用原分析路径。
+
+将相邻显示帧的亮度差（0–100）和可选的音频 RMS 电平（dBFS）交给 `vibecut.analysis.nominations.nominate_changes`，以排序后的 `ChangeNomination` 生成实验组计划。硬切使用前后各最多两个帧差的局部基线，运动取局部峰值，响度只追加一个最强上升点。检测来源和门槛随提名记录。调用方也可以用其他检测器提供变化点，并记录检测方法和参数。
 
 用 `vibecut.analysis.evaluation.compare_rounds` 比较两份同源、同规范资产、同重点的分析结果。视图、模型或请求条件有记录且不同的结果会被拒绝。报告同时标记对照条件是否已核验。在运行选片前冻结事件区间和可见视角。相邻视角或跨 ±180° 接缝的同一事件共用事件 ID。分别记录采到的正例与全部正例、已选正例与已采到正例、相关片段与全部已选片段，并报告无标签片段、空结果和未完成分析。分母为零时保留分子、分母及无可用比率状态。
 
