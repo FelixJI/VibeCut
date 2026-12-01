@@ -48,7 +48,7 @@ def _time(value):
 def _manifest(path: Path) -> tuple[_Image, ...]:
     try:
         data = parse_json_strict(_read_bounded(path, 1_000_000).decode("utf-8"))
-    except (StructuredOutputError, UnicodeDecodeError) as exc:
+    except (StructuredOutputError, UnicodeDecodeError, RecursionError) as exc:
         raise ValueError(f"invalid cast manifest JSON: {exc}") from exc
     windows = {}
     by_source = defaultdict(list)
@@ -90,7 +90,10 @@ def _manifest(path: Path) -> tuple[_Image, ...]:
             if key in observations:
                 raise ValueError("each source, display time and view may supply only one image")
             observations.add(key)
-            filename = Path(_identifier(item["file"], "image filename"))
+            file_value = item["file"]
+            if not isinstance(file_value, str) or not file_value.strip():
+                raise ValueError("image filename must be non-empty text")
+            filename = Path(file_value)
             image_path = (root / filename).resolve()
             if filename.is_absolute() or not image_path.is_relative_to(root):
                 raise ValueError("images must have paths relative to the manifest directory")

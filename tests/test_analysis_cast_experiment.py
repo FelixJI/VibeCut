@@ -30,7 +30,9 @@ def invoke(path, output):
 
 def test_cli_returns_evidence_without_face_vectors_and_keeps_previous_output(tmp_path, monkeypatch):
     source = tmp_path / "manifest.json"
-    source.write_text(json.dumps(manifest_data()), encoding="utf-8")
+    data = manifest_data()
+    data["images"][0]["file"] = "a" * 129 + ".jpeg"
+    source.write_text(json.dumps(data), encoding="utf-8")
     output = tmp_path / "out.json"
 
     def evidence(images, *_):
@@ -51,7 +53,7 @@ def test_cli_returns_evidence_without_face_vectors_and_keeps_previous_output(tmp
     assert output.read_text(encoding="utf-8") == raw
 
 
-@pytest.mark.parametrize("invalid", ("overlap", "escape", "duplicate", "float-time"))
+@pytest.mark.parametrize("invalid", ("overlap", "escape", "duplicate", "float-time", "empty-file"))
 def test_cli_rejects_invalid_evidence_before_loading_a_model(tmp_path, monkeypatch, invalid):
     data = manifest_data()
     if invalid == "overlap":
@@ -60,8 +62,10 @@ def test_cli_rejects_invalid_evidence_before_loading_a_model(tmp_path, monkeypat
         data["images"][0]["file"] = "../outside.jpg"
     elif invalid == "duplicate":
         data["images"].append(data["images"][0])
-    else:
+    elif invalid == "float-time":
         data["images"][0]["time"] = 0.1
+    else:
+        data["images"][0]["file"] = " "
     source = tmp_path / "manifest.json"
     source.write_text(json.dumps(data), encoding="utf-8")
     output = tmp_path / "out.json"
@@ -83,7 +87,7 @@ def test_empty_evidence_returns_an_empty_report_without_loading_models(tmp_path,
     assert report["candidates"] == report["unresolved"] == []
 
 
-@pytest.mark.parametrize("payload", ('{"schema_version": 1, "windows": [', '{"time": NaN}'))
+@pytest.mark.parametrize("payload", ('{"schema_version": 1, "windows": [', '{"time": NaN}', "[" * 2048))
 def test_bad_json_gets_a_cli_usage_error(tmp_path, capsys, payload):
     source = tmp_path / "manifest.json"
     source.write_text(payload, encoding="utf-8")
