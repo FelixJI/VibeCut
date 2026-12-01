@@ -88,7 +88,7 @@ def test_cli_follow_renders_both_aspects_with_verified_timing(tools, tmp_path, c
                                      384, 192, source_fps, ts_offset=.5)
     source = probe_source(source_path, tools, declared_projection="equirect")
     assert source.video.start_pts != 0
-    project = Project.create(tmp_path / "project", fps=F(5))
+    project = Project.create(tmp_path / "project")
     with project.exclusive_lock():
         project.add_source(source)
         project.save()
@@ -96,7 +96,9 @@ def test_cli_follow_renders_both_aspects_with_verified_timing(tools, tmp_path, c
     x, y = equirect_px_to_direction(380, 95, 384, 192)
     a, b = view.project_px(x, y)
     seed = tmp_path / "seed.json"
-    seed.write_text(json.dumps({"start": "2/5", "end": "18/5", "view": view.to_json(),
+    end = F(2, 5) + 95 / project.fps
+    assert (end * source_fps).denominator != 1
+    seed.write_text(json.dumps({"start": "2/5", "end": str(end), "view": view.to_json(),
                                 "bbox": [a / view.width - .12, b / view.height - .2, .24, .4]}), encoding="utf-8")
     for aspect, width, height in (("16:9", 640, 360), ("9:16", 360, 640)):
         draft = tmp_path / f"draft-{width}.json"
@@ -116,17 +118,32 @@ def test_cli_follow_renders_both_aspects_with_verified_timing(tools, tmp_path, c
         assert not output.exists()
         from vibecut.render import render_sequence
         bound = SequencePlan.from_json(payload)
-        assert bound.project_fps == F(5)
+        assert bound.project_fps == project.fps
         refused = render_sequence(bound, project.sources, tools, output)
         assert refused.status == "failed" and "explicit acceptance" in refused.error
         assert main(command + ["--preview"]) == 0, capsys.readouterr().err
         frames = decode_gray_frames(tools, output, width, height)
-        assert len(frames) == 16
+        assert len(frames) == 95
         safe = 0
         for frame in frames:
             px, py = centroid_of_bright([frame], width, height, threshold=130, window=1)
             safe += width * .1 <= px <= width * .9 and height * .1 <= py <= height * .9
-        assert safe >= 15
+        assert safe * 10 >= len(frames) * 9
         reopened = Project.load(project.path)
         assert reopened.sequences
         assert tuple(reopened.sequences.values())[-1].clips[0].path.camera.provenance == "derived"
+
+
+def test_draft_publication_rechecks_deadline_after_writing_temp_file(tmp_path):
+    from vibecut.cli import _write_result_noclobber
+
+    output = tmp_path / "draft.json"
+
+    def deadline():
+        assert any(tmp_path.glob(".draft.json.*.tmp"))
+        raise TimeoutError("deadline expired")
+
+    with pytest.raises(TimeoutError, match="deadline expired"):
+        _write_result_noclobber(output, {"draft": True}, before_publish=deadline)
+    assert not output.exists()
+    assert not tuple(tmp_path.iterdir())

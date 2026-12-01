@@ -22,7 +22,7 @@ import sys
 import threading
 from fractions import Fraction
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -357,7 +357,7 @@ def isinstance_output_exists(err: str) -> bool:
     return err.startswith("OutputExistsError")
 
 
-def _write_result_noclobber(out: Path, payload: dict) -> bool:
+def _write_result_noclobber(out: Path, payload: dict, *, before_publish: Callable[[], None] | None = None) -> bool:
     """Publish a result JSON atomically without ever overwriting.
 
     Write to a unique temp file in the target directory, fsync it, then
@@ -376,6 +376,8 @@ def _write_result_noclobber(out: Path, payload: dict) -> bool:
             json.dump(payload, fh, ensure_ascii=False, indent=1, sort_keys=True)
             fh.flush()
             os.fsync(fh.fileno())
+        if before_publish is not None:
+            before_publish()
         try:
             os.link(tmp, out)
             return True
@@ -479,6 +481,7 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
     from vibecut.core.contracts import CameraPath
     from vibecut.director.path import follow_sequence
     from vibecut.director.service import TRACK_HEIGHT, TRACK_WIDTH, track_subject
+    from vibecut.media.ffmpeg import FFmpegMissingError
     from vibecut.media.probe import ArtifactValidationError, ProbeError
     from vibecut.media.proxy import ensure_proxy
     from vibecut.render.static import ExportError
@@ -529,7 +532,7 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
             plan.validate_sources(project.sources)
             if deadline - monotonic() <= 0:
                 raise AnalysisError("tracking timed out before publication", stage="director", code="timeout")
-        except (AnalysisError, ExportError, ArtifactValidationError, ProbeError) as exc:
+        except (AnalysisError, ExportError, ArtifactValidationError, ProbeError, FFmpegMissingError) as exc:
             print(f"tracking failed: {exc}", file=sys.stderr)
             return EXIT_RENDER
         except KeyboardInterrupt:
@@ -550,7 +553,12 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
                 for p in points
             ],
         }
-        if not _write_result_noclobber(args.output, payload):
+        def check_publication():
+            project.check_revision()
+            if monotonic() >= deadline:
+                raise TimeoutError("tracking timed out before publication")
+
+        if not _write_result_noclobber(args.output, payload, before_publish=check_publication):
             print(f"error: output already exists (never overwritten): {args.output}", file=sys.stderr)
             return EXIT_CONFLICT
     print(f"Tracking draft saved. needs_review={diagnostics['needs_review']}")

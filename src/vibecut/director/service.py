@@ -49,9 +49,8 @@ def track_subject(
         not 0 <= start < end <= Fraction(frame_count) / fps
         or end - start > MAX_SHOT
         or (start * fps).denominator != 1
-        or (end * fps).denominator != 1
     ):
-        raise ValueError("shot must be within source, <=30 s, on verified frame boundaries")
+        raise ValueError("shot must be within the source, <=30 s, and start on a verified display frame")
     if not (math.isfinite(timeout_s) and timeout_s > 0):
         raise ValueError("tracking timeout must be finite and positive")
     if not all(math.isfinite(angle) for angle in (view.yaw_deg, view.pitch_deg, view.roll_deg)) or abs(view.pitch_deg) > 90:
@@ -75,7 +74,7 @@ def track_subject(
                                 timeout_s=min(30, remaining()), cancel_event=cancel_event)
     ticks = (1 / fps) / timing.time_base
     first = timing.first_pts + int(start * fps) * int(ticks)
-    stop = timing.first_pts + int(end * fps) * int(ticks)
+    stop = timing.first_pts + math.ceil(end * fps) * int(ticks)
     stride = max(1, math.ceil(fps / 12))
     expected_pts = tuple(range(first, stop, stride * int(ticks)))
     seek = max(0, int(first * timing.time_base - timing.timeline_origin) - 1)

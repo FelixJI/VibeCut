@@ -157,7 +157,7 @@ uv run vibecut render-sequence ./proj sequence.json final.mp4
 
 ## 单镜头主角跟踪（任务 #6）
 
-先向工程添加源片，再提供首个显示帧上的可信主体框。种子 JSON 包含源相对 `start` 和 `end`（有理数字符串，30 秒以内），`view`（包含 `view_id`、`yaw_deg`、`pitch_deg`、`h_fov_deg` 的 16:9 透视视图）和 `bbox`（归一化 `[x, y, w, h]`）。如果种子来自观察证据，传入其中的 `asset_id`，以便检查它仍对应当前代理。可传入已有的 `manual_camera` JSON，保留全条人工相机路径并报告冲突。每个硬切后的新镜头使用独立的种子。
+先向工程添加源片，再提供首个显示帧上的可信主体框。种子 JSON 包含源相对 `start` 和 `end`（有理数字符串，30 秒以内）。开始时间取已核验的源显示帧，区间长度取整张工程输出帧；结束时间可落在两个源显示帧之间。种子还包含`view`（包含 `view_id`、`yaw_deg`、`pitch_deg`、`h_fov_deg` 的 16:9 透视视图）和 `bbox`（归一化 `[x, y, w, h]`）。如果种子来自观察证据，传入其中的 `asset_id`，以便检查它仍对应当前代理。可传入已有的 `manual_camera` JSON，保留全条人工相机路径并报告冲突。每个硬切后的新镜头使用独立的种子。
 
 ```powershell
 uv run vibecut track-subject ./proj SOURCE_ID seed.json followed.json --aspect 9:16
