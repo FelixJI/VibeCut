@@ -46,11 +46,13 @@ def follow_sequence(
         keys = [(start, CameraView(wrap_yaw(yaw), pitch, 0, h_fov))]
         frames = int(frame_count)
         block = max(1, math.ceil(fps))
+        first_lost = next((point.time for point in points if point.yaw is None or point.pitch is None), end)
         for offset in range(0, frames, block):
             at = start + offset / fps
             latest = points[bisect_right(points, at, key=lambda point: point.time) - 1]
             count = min(block, frames - offset)
-            seconds = float(count / fps)
+            moving_frames = min(count, max(0, int((first_lost - at) * fps)))
+            seconds = float(moving_frames / fps)
             # Smoothstep has max derivative 1.5 and max second derivative 6.
             # Limit the norm of the yaw/pitch increments, conservative near poles.
             budget = min(45 * seconds / 1.5, 90 * seconds**2 / 6)
@@ -61,7 +63,7 @@ def follow_sequence(
                 dy *= budget / distance
                 dp *= budget / distance
             for k in range(1, count + 1):
-                f = k / count
+                f = min(k, moving_frames) / moving_frames if moving_frames else 0.0
                 eased = f * f * (3 - 2 * f)
                 keys.append((at + k / fps, CameraView(wrap_yaw(yaw + eased * dy), pitch + eased * dp, 0, h_fov)))
             yaw = wrap_yaw(yaw + dy)
@@ -110,10 +112,12 @@ def _motion_metrics(path: BoundCameraPath, start: Fraction, end: Fraction, fps: 
         current = path.evaluate(start + i / fps)
         dy = wrap_yaw(current.yaw_deg - previous.yaw_deg) * rate
         dp = (current.pitch_deg - previous.pitch_deg) * rate
-        speed = max(speed, math.hypot(dy, dp))
+        dr = wrap_yaw(current.roll_deg - previous.roll_deg) * rate
+        current_velocity = (dy, dp, dr)
+        speed = max(speed, math.hypot(*current_velocity))
         zoom_speed = max(zoom_speed, abs(current.h_fov_deg - previous.h_fov_deg) * rate)
         if velocity is not None:
-            acceleration = max(acceleration, math.hypot(dy - velocity[0], dp - velocity[1]) * rate)
-        velocity = (dy, dp)
+            acceleration = max(acceleration, math.dist(current_velocity, velocity) * rate)
+        velocity = current_velocity
         previous = current
     return speed, acceleration, zoom_speed

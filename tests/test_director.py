@@ -43,6 +43,32 @@ def test_follow_limits_are_wrap_safe_and_manual_path_survives():
     assert conflict["needs_review"] and conflict["max_angular_speed_deg_s"] > 45
 
 
+def test_loss_stops_the_move_at_the_verified_observation_and_roll_conflict_is_reported():
+    view = ViewSpec("test", 0, 0)
+    points = (
+        TrackPoint(F(0), 0, 0, 1, "seed"),
+        TrackPoint(F(1), 30, 0, .9, "tracked"),
+        TrackPoint(F(11, 10), None, None, 0, "lost"),
+    )
+    plan, report = follow_sequence("asset", F(0), F(3), F(10), view, points, aspect="16:9")
+    path = plan.clips[0].path
+    assert path.evaluate(F(11, 10)) == path.evaluate(F(2))
+    assert report["needs_review"]
+    manual = CameraPath(CONTRACT_VERSION, ((F(0), CameraView()), (F(1), CameraView(roll_deg=120)),
+                                           (F(3), CameraView(roll_deg=120))))
+    locked, conflict = follow_sequence("asset", F(0), F(3), F(10), view, points[:1], aspect="16:9", manual=manual)
+    assert locked.clips[0].path.camera == manual
+    assert conflict["max_angular_speed_deg_s"] == pytest.approx(120)
+    assert conflict["needs_review"]
+
+
+def test_polar_perspective_basis_is_continuous():
+    a = ViewSpec("a", 37, 88.9999, width=192, height=108).direction_at_px(144, 54)
+    b = ViewSpec("b", 37, 89.0001, width=192, height=108).direction_at_px(144, 54)
+    assert abs(wrap_yaw(b[0] - a[0])) < .01
+    assert abs(b[1] - a[1]) < .01
+
+
 def _moving_marker_frames():
     width, height = 384, 192
     for number in range(36):
@@ -62,7 +88,7 @@ def test_cli_follow_renders_both_aspects_with_verified_timing(tools, tmp_path, c
                                      384, 192, source_fps, ts_offset=.5)
     source = probe_source(source_path, tools, declared_projection="equirect")
     assert source.video.start_pts != 0
-    project = Project.create(tmp_path / "project", fps=source_fps)
+    project = Project.create(tmp_path / "project", fps=F(5))
     with project.exclusive_lock():
         project.add_source(source)
         project.save()
@@ -88,14 +114,19 @@ def test_cli_follow_renders_both_aspects_with_verified_timing(tools, tmp_path, c
         command = ["render-sequence", str(project.path), str(draft), str(output), "--cpu"]
         assert main(command) == 2
         assert not output.exists()
+        from vibecut.render import render_sequence
+        bound = SequencePlan.from_json(payload)
+        assert bound.project_fps == F(5)
+        refused = render_sequence(bound, project.sources, tools, output)
+        assert refused.status == "failed" and "explicit acceptance" in refused.error
         assert main(command + ["--preview"]) == 0, capsys.readouterr().err
         frames = decode_gray_frames(tools, output, width, height)
-        assert len(frames) == 32
+        assert len(frames) == 16
         safe = 0
         for frame in frames:
             px, py = centroid_of_bright([frame], width, height, threshold=130, window=1)
             safe += width * .1 <= px <= width * .9 and height * .1 <= py <= height * .9
-        assert safe >= 29
+        assert safe >= 15
         reopened = Project.load(project.path)
         assert reopened.sequences
         assert tuple(reopened.sequences.values())[-1].clips[0].path.camera.provenance == "derived"

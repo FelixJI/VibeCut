@@ -311,7 +311,8 @@ def _cmd_sequence(args):
                                     timeout_s=args.timeout, backend="cpu" if args.cpu else "auto", preview=args.preview)
         result = render_sequence(plan, project.sources, tools, args.output, config,
                                  on_exists="unique" if args.unique_suffix else "fail",
-                                 cache=Cache(project.path.parent / ".vibecut-cache"), job_id=job_id)
+                                 cache=Cache(project.path.parent / ".vibecut-cache"), job_id=job_id,
+                                 accept_derived=args.accept_derived)
         for status, note in result.events:
             print(f"{status}: {note}")
         return _record_result(project, result, job_id)
@@ -478,6 +479,7 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
     from vibecut.core.contracts import CameraPath
     from vibecut.director.path import follow_sequence
     from vibecut.director.service import TRACK_HEIGHT, TRACK_WIDTH, track_subject
+    from vibecut.media.probe import ArtifactValidationError, ProbeError
     from vibecut.media.proxy import ensure_proxy
     from vibecut.render.static import ExportError
 
@@ -507,6 +509,8 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
         source = project.sources.get(args.source_id)
         if source is None:
             raise ValueError("source ID is absent from the project")
+        if ((end - start) * project.fps).denominator != 1:
+            raise ValueError("shot duration must contain whole project output frames")
         cache = Cache(project.path.parent / ".vibecut-cache")
         cancel_event = threading.Event()
         deadline = monotonic() + args.timeout
@@ -520,9 +524,12 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
                 raise AnalysisError("tracking timed out preparing the proxy", stage="director", code="timeout")
             points = track_subject(source, asset, tools, start=start, end=end, view=view, seed_bbox=bbox,
                                    timeout_s=remaining, cancel_event=cancel_event)
-            plan, diagnostics = follow_sequence(source.source_id, start, end, source.video.fps, view, points,
+            plan, diagnostics = follow_sequence(source.source_id, start, end, project.fps, view, points,
                                                 aspect=args.aspect, manual=manual, audio=not args.no_audio)
-        except (AnalysisError, ExportError) as exc:
+            plan.validate_sources(project.sources)
+            if deadline - monotonic() <= 0:
+                raise AnalysisError("tracking timed out before publication", stage="director", code="timeout")
+        except (AnalysisError, ExportError, ArtifactValidationError, ProbeError) as exc:
             print(f"tracking failed: {exc}", file=sys.stderr)
             return EXIT_RENDER
         except KeyboardInterrupt:

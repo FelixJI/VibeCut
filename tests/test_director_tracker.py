@@ -76,3 +76,17 @@ def test_rejects_empty_frames_or_oversized_views():
         track_view(_VIEW, [], _SEED)
     with pytest.raises(ValueError, match="view size"):
         track_view(ViewSpec("large", 0.0, 0.0, width=257, height=48), [], _SEED)
+
+
+def test_sparse_match_cannot_accept_an_inverted_dense_decoy():
+    rng = Random(121)
+    view = ViewSpec("alias", 0, 0, width=96, height=54)
+    pixels = [[rng.randint(32, 223) for _ in range(16)] for _ in range(16)]
+    seed, next_frame = [bytearray([125]) * (96 * 54) for _ in range(2)]
+    for y, row in enumerate(pixels):
+        for x, value in enumerate(row):
+            seed[(16 + y) * 96 + 40 + x] = value
+            next_frame[(16 + y) * 96 + 44 + x] = value if x % 2 and y % 2 else 255 - value
+    points = track_view(view, _frames(bytes(seed), bytes(next_frame)), (40 / 96, 16 / 54, 16 / 96, 16 / 54))
+    assert points[1].status == "lost"
+    assert points[1].yaw is None

@@ -217,6 +217,7 @@ def render_static(
     cache: Optional[Cache] = None,
     cancel_event: Optional[threading.Event] = None,
     job_id: Optional[str] = None,
+    accept_derived: bool = False,
 ) -> RenderResult:
     """Run the full static export; see module docstring for ordering."""
     job_id = job_id or uuid.uuid4().hex
@@ -241,6 +242,10 @@ def render_static(
     sources = source if dynamic else {source.source_id: source}
     if dynamic:
         try:
+            if not config.preview and accept_derived is not True and any(
+                clip.path.camera.provenance == "derived" for clip in plan.clips
+            ):
+                raise ExportError("director drafts require explicit acceptance for final render")
             plan.validate_sources(sources)
             if config.out_width * (9 if plan.aspect == "16:9" else 16) != config.out_height * (16 if plan.aspect == "16:9" else 9):
                 raise ExportError("output dimensions disagree with bound path aspect")
