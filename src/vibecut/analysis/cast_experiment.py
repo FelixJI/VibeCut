@@ -9,6 +9,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from vibecut.analysis.cast import FaceSighting, rank_cast
+from vibecut.analysis.errors import StructuredOutputError
 from vibecut.analysis.validate import parse_json_strict
 from vibecut.analysis.views import ViewSpec
 from vibecut.core.contracts import frac_str, parse_frac
@@ -45,7 +46,10 @@ def _time(value):
 
 
 def _manifest(path: Path) -> tuple[_Image, ...]:
-    data = parse_json_strict(_read_bounded(path, 1_000_000).decode("utf-8"))
+    try:
+        data = parse_json_strict(_read_bounded(path, 1_000_000).decode("utf-8"))
+    except (StructuredOutputError, UnicodeDecodeError) as exc:
+        raise ValueError(f"invalid cast manifest JSON: {exc}") from exc
     windows = {}
     by_source = defaultdict(list)
     root = path.resolve().parent
@@ -86,7 +90,7 @@ def _manifest(path: Path) -> tuple[_Image, ...]:
             if key in observations:
                 raise ValueError("each source, display time and view may supply only one image")
             observations.add(key)
-            filename = Path(item["file"])
+            filename = Path(_identifier(item["file"], "image filename"))
             image_path = (root / filename).resolve()
             if filename.is_absolute() or not image_path.is_relative_to(root):
                 raise ValueError("images must have paths relative to the manifest directory")

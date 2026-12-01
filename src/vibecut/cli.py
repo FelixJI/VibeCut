@@ -379,16 +379,12 @@ def _write_result_noclobber(out: Path, payload: dict) -> bool:
 
 def _cmd_cast_candidates(args: argparse.Namespace) -> int:
     from vibecut.analysis.cast_experiment import run_cast_experiment
-    from vibecut.analysis.errors import ValidationFailureError
 
     if args.output.exists():
         print(f"error: output already exists (never overwritten): {args.output}", file=sys.stderr)
         return EXIT_CONFLICT
-    try:
-        result = run_cast_experiment(args.manifest, args.yunet, args.sface,
-                                     same_threshold=args.same_threshold, different_threshold=args.different_threshold)
-    except ValidationFailureError as exc:
-        raise ValueError(f"invalid cast manifest: {exc}") from exc
+    result = run_cast_experiment(args.manifest, args.yunet, args.sface,
+                                 same_threshold=args.same_threshold, different_threshold=args.different_threshold)
     if not _write_result_noclobber(args.output, result):
         print(f"error: output already exists (never overwritten): {args.output}", file=sys.stderr)
         return EXIT_CONFLICT

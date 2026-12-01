@@ -81,3 +81,15 @@ def test_empty_evidence_returns_an_empty_report_without_loading_models(tmp_path,
     report = json.loads(output.read_text(encoding="utf-8"))
     assert report["image_count"] == 0
     assert report["candidates"] == report["unresolved"] == []
+
+
+@pytest.mark.parametrize("payload", ('{"schema_version": 1, "windows": [', '{"time": NaN}'))
+def test_bad_json_gets_a_cli_usage_error(tmp_path, capsys, payload):
+    source = tmp_path / "manifest.json"
+    source.write_text(payload, encoding="utf-8")
+    output = tmp_path / "out.json"
+    assert invoke(source, output) == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "invalid cast manifest JSON" in err
+    assert "Traceback" not in err
+    assert not output.exists()
