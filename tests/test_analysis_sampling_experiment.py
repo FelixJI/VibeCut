@@ -10,6 +10,7 @@ default flow unchanged, observations bound to the real sample times).
 """
 
 import sys
+from dataclasses import replace
 from fractions import Fraction as F
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -189,6 +190,14 @@ def test_uniform_plan_keeps_historical_equal_width_bins():
     assert [f.sectors[0].mean for f in feats] == [10.0, 40.0, 65.0]
 
 
+def test_an_empty_experimental_bin_cannot_create_motion():
+    plan = SamplingPlan(times=(F(0), F(49, 100), F(1, 2), F(1)), views=default_view_set(),
+                        duration_s=F(2), feature_binning="nearest-sample")
+    features = compute_features(_raw([100] * 3), 6, 1, plan, F(2))
+    assert [feature.sectors[0].frames for feature in features] == [1, 0, 1, 1]
+    assert all(motion == 0 for feature in features for motion in feature.motion)
+
+
 def test_hard_cut_pair_shows_the_step_between_adjacent_samples():
     raw = _raw([16] * 6 + [200] * 2)
     plan = SamplingPlan(times=(F(0), F(5), F(6), F(7)), views=default_view_set(), duration_s=F(8),
@@ -348,11 +357,21 @@ def test_explicit_nominated_plan_observes_cut_frames_on_source_without_audio(too
         result = service.analyze(source, asset, tools, cache, cfg, parse_focus("人物优先"),
                                  transport=service.LoopbackTransport(lm.base_url, request_timeout_s=10.0),
                                  sampling_plan=plan)
+        lm.chat_script.append({"content": {"selections": []}})
+        rebinned = service.analyze(
+            source, asset, tools, cache, cfg, parse_focus("人物优先"),
+            transport=service.LoopbackTransport(lm.base_url, request_timeout_s=10.0),
+            sampling_plan=replace(plan, feature_binning="uniform"),
+        )
     finally:
         lm.stop()
     assert result.status == "succeeded", result.diagnostics
     assert result.metering.budget["sampling_plan"] == "explicit"
     assert result.metering.budget["effective_samples"] == 2
+    assert result.metering.budget["observation_views"] == [view.to_json() for view in plan.views]
+    assert rebinned.status == "succeeded" and rebinned.observations == result.observations
+    assert rebinned.metering.cache["observation_batches_hit"] == 4
+    assert rebinned.metering.cache["cheap_features"] == "miss"
     assert {o.time_rel for o in result.observations} == set(plan.times)  # evidence bound to the real samples
     assert F(44) / FPS in {o.time_rel for o in result.observations} and F(45) / FPS in {o.time_rel for o in result.observations}
     assert len(result.observations) == len(plan.times) * 14

@@ -203,6 +203,7 @@ def analyze(
             sampling = _validate_explicit_plan(sampling_plan, duration=duration, fps=asset_timing.fps, config=config)
             metering.budget["sampling_plan"] = "explicit"
             metering.budget["feature_binning"] = sampling.feature_binning
+            metering.budget["observation_views"] = [view.to_json() for view in sampling.views]
         metering.budget["effective_samples"] = len(sampling.times)
 
         with _StageTimer(metering, "cheap-features"):
@@ -363,6 +364,8 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
     """Per-sample batches of perspective JPEGs; cached per batch (prompt-free)."""
     from vibecut.analysis.extract import extract_perspective_jpeg
 
+    image_sampling = sampling.identity()
+    image_sampling.pop("feature_binning", None)  # the JPEGs depend only on the sampling geometry and time
     hits = misses = 0
     partial_reason: Optional[str] = None
     out_dir = Path(tempfile.mkdtemp(prefix="vibecut-analysis-views-"))
@@ -384,7 +387,7 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                          for iid, _tt, v in img_metas]
                 key = cachekeys.observation_key(
                     source_fingerprint=source.content_fingerprint, asset_id=asset.asset_id,
-                    tool_identity=_tool_identity(tools), sampling_identity=sampling.identity(),
+                    tool_identity=_tool_identity(tools), sampling_identity=image_sampling,
                     model_id=client.model_id or "", batch=batch,
                     inference_parameters={"temperature": config.temperature, "max_tokens": client.max_tokens},
                 )

@@ -161,6 +161,19 @@ def test_compare_rounds_requires_same_source_asset_focus_and_diffs_by_sets():
     assert not cmp["both_complete"] and cmp["round_b"]["incomplete"] and not cmp["round_b"]["empty"]
 
 
+def test_comparison_requires_shared_model_view_and_budget():
+    base = replace(make_result(), model_info={"id": "fixture"})
+    assert not compare_rounds([], base, base)["conditions_verified"]
+    base.metering.budget.update(observation_views=[{"view_id": "eq+030"}], max_model_requests=50)
+    assert compare_rounds([], base, base)["conditions_verified"]
+    with pytest.raises(EvaluationError, match="different models"):
+        compare_rounds([], base, replace(base, model_info={"id": "other"}))
+    for budget in ({"observation_views": [{"view_id": "eq-030"}]}, {"max_model_requests": 51}):
+        other = replace(base, metering=MeteringReport(budget={**base.metering.budget, **budget}))
+        with pytest.raises(EvaluationError, match="comparison conditions"):
+            compare_rounds([], base, other)
+
+
 def test_relevance_needs_complete_determination_and_reports_unlabelled():
     labels = [SemanticLabel(SRC, F(10), F(14), "relevant", "person"),
               SemanticLabel(SRC, F(20), F(24), "irrelevant", "crowd"),

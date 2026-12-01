@@ -137,10 +137,11 @@ def compute_features(raw: bytes, width: int, height: int, plan: SamplingPlan, st
         else:
             merged = [SectorStats(0.0, 0.0, 0) for _ in range(SECTOR_COUNT)]
         means = tuple(st.mean for st in merged)
-        if prev_means is None:
+        if prev_means is None or (plan.feature_binning == FEATURE_BINNING_NEAREST and not frames):
             motion = (0.0,) * SECTOR_COUNT
         else:
             motion = tuple(abs(means[s] - prev_means[s]) / 255.0 for s in range(SECTOR_COUNT))
         out.append(SampleFeatures(index=i, time=t, sectors=tuple(merged), motion=motion))
-        prev_means = means
+        # An empty experimental bin is unknown, so it cannot anchor a motion difference.
+        prev_means = means if frames or plan.feature_binning != FEATURE_BINNING_NEAREST else None
     return tuple(out)

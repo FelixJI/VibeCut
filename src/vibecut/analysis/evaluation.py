@@ -323,17 +323,28 @@ def compare_rounds(
 
     ``both_complete`` flags an incomplete round, in which case the differences
     must not be read as a sampling effect.  ``relevance_*`` / ``coverage_*`` are
-    attached only when the optional frozen inputs are given.
+    attached only when the optional frozen inputs are given. Older results
+    without recorded view or model settings keep conditions_verified false.
     """
     for name in ("source_id", "asset_id", "focus"):
         if getattr(result_a, name) != getattr(result_b, name):
             raise EvaluationError(f"two rounds must share the same {name}")
+    budget_a, budget_b = result_a.metering.budget, result_b.metering.budget
+    for key in sorted(budget_a.keys() & budget_b.keys()):
+        if budget_a[key] != budget_b[key]:
+            raise EvaluationError(f"two rounds have different comparison conditions: {key}")
+    model_a = (result_a.model_info or {}).get("id")
+    model_b = (result_b.model_info or {}).get("id")
+    if model_a and model_b and model_a != model_b:
+        raise EvaluationError("two rounds used different models")
+    conditions_verified = bool(model_a and model_b and budget_a == budget_b and "observation_views" in budget_a)
     events = tuple(events)  # consumed by both rounds; never drain a generator
     round_a, round_b = evaluate_round(result_a, events), evaluate_round(result_b, events)
     comparison = {
         "source_id": round_a["source_id"], "asset_id": result_a.asset_id,
         "round_a": round_a, "round_b": round_b,
         "both_complete": not (round_a["incomplete"] or round_b["incomplete"]),
+        "conditions_verified": conditions_verified,
         "sampled_added": round_b["sampled_keys"] - round_a["sampled_keys"],
         "sampled_lost": round_a["sampled_keys"] - round_b["sampled_keys"],
         "selected_added": round_b["selected_keys"] - round_a["selected_keys"],
