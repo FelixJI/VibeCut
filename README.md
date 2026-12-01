@@ -166,3 +166,13 @@ uv run vibecut render-sequence ./proj sequence.json final.mp4
 用 `vibecut.analysis.evaluation.compare_rounds` 比较两份同源、同规范资产、同重点的分析结果。视图、模型或请求条件有记录且不同的结果会被拒绝。报告同时标记对照条件是否已核验。在运行选片前冻结事件区间和可见视角。相邻视角或跨 ±180° 接缝的同一事件共用事件 ID。分别记录采到的正例与全部正例、已选正例与已采到正例、相关片段与全部已选片段，并报告无标签片段、空结果和未完成分析。分母为零时保留分子、分母及无可用比率状态。
 
 经画面和时间复核的参考成片可提供正例。对这类输入报告参考镜头覆盖率。成片未选的画面仍缺少标签。GAC2 的人物和风景相关率使用预先冻结的独立语义标签。只使用合成媒体验证代码，实际模型和素材的实验报告只公开脱敏汇总。
+
+### 无提示主角提名（实验 C）
+
+```powershell
+uv run vibecut cast-candidates ./verified-images/cast-input.json ./candidates.json --yunet ./models/yunet.onnx --sface ./models/sface.onnx
+```
+
+每份清单对应一个工程，使用 `schema_version: 1`。`windows` 包含 `source_id`、`window_id`、`start`、`end`。每条 `images` 包含对应的两个 ID、`time`、相对清单的 `file`，以及 `view`（`view_id`、`yaw_deg`、`pitch_deg`、`h_fov_deg`、`width`、`height`）。时间使用已核验的源显示时间和有理数字符串。同一源的窗口互不重叠，图片时间位于 `[start, end)`。整张图确认只含背景人物时可附 `background: true`。
+
+每位候选至少在两个独立窗口有非背景观察，同一窗口最多计一次。同帧重叠视图同时核对球面方向和人脸特征。同框可保留多人，匹配不确定时记录待确认。输出只含本次候选编号和证据坐标，首次运行需要已有的本机 OpenCV 与两个 ONNX 文件。余弦默认门槛来自合成实验，可在命令行调整。该命令生成独立报告，主角身份与真实全景质量另行验证。
