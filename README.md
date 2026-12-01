@@ -154,3 +154,11 @@ uv run vibecut render-sequence ./proj sequence.json final.mp4
 离线诊断先运行 `tests/test_analysis_transport.py`、`tests/test_analysis_model.py` 和 `tests/test_analysis_service.py`：这些只使用回环假服务与合成素材，不证明真实模型语义准确。未启动/未加载/无视觉能力、结构化输出失败、超时、OOM、取消都有 stage/code；断网运行需已就绪的本地模型。提示和 JPEG 仅发往配置的回环服务，禁止外部重定向；计量不记录提示、图像或模型思维文本。结果 JSON 本身含用户重点与内容描述，应由用户保存在本机。
 
 语义验收 AC2 尚未放行：需先在本机准备至少 3 段源片，冻结至少 12 个候选窗口的人工标签（source_id、准确起止时间、view_id、人物/风景相关性、不确定项），再分别运行人物优先/风景优先并核对两组相关率是否各 ≥80%，同时记录差异、漏检和不确定项。不得根据模型结果反写标签，也不上传用户视频；缺少这组人工数据时只能报告能力与合同测试证据。
+
+## 导入 X6 SDR 原片（任务 #3）
+
+```powershell
+uv run vibecut add-x6 ./project ./sample.insv ./project/master.mp4 --sdk-demo D:/sdk/bin/MediaSDKTest.exe
+```
+
+使用用户本机已有的 MediaSDKTest 3.1.5 和模型目录。默认查找程序同目录下的 `models`，也可用 `--model-root` 指定。一个带两条视频轨的 X6 INSV 即可。输入须为明确标记的 BT.709/tv SDR，日志和产物保存于工程及指定输出目录。宽度可用 `--master-width` 调整，超过 4096 时请求 HEVC。拼接后用实际 SDK 状态、帧 PTS、解码和音频检查验证母版，再登记工程并生成代理。启用 `--direction-lock` 时必须观察到 SDK 报告已启用。原文件和已有输出受保全检查。

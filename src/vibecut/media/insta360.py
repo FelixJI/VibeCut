@@ -1,0 +1,243 @@
+"""Windows Insta360 Media SDK demo adapter. SDK files stay outside VibeCut."""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+import shutil
+import tempfile
+import time
+from dataclasses import dataclass, replace
+from fractions import Fraction
+from pathlib import Path
+
+from vibecut.core.cache import Cache, normalized_key
+from vibecut.core.contracts import ColorContract, MediaSource, frac_str, parse_frac
+from vibecut.core.proc import run_bounded
+from vibecut.media.probe import (
+    _check_color, _ffprobe_json, _verify_cfr, _video_packet_pts, content_fingerprint, probe_source,
+)
+
+
+SDK_VERSION = "3.1.5"
+STABILIZATION = "insta360-flowstate"
+
+
+class X6ImportError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class _Input:
+    fps: Fraction
+    frame_count: int
+    first_time: Fraction
+    audio_offset: Fraction | None
+    color: ColorContract
+
+
+def _raw_input(path, tools, remaining, cancel_event):
+    data = _ffprobe_json(tools, path, ["-show_format", "-show_streams"],
+                         timeout_s=remaining(), cancel_event=cancel_event)
+    streams = data.get("streams", ())
+    videos = [s for s in streams if s.get("codec_type") == "video"
+              and not s.get("disposition", {}).get("attached_pic")]
+    if len(videos) != 2 or not {"mp4", "mov"}.intersection(data.get("format", {}).get("format_name", "").split(",")):
+        raise X6ImportError("X6 INSV requires one container with two displayable video tracks")
+    lenses = []
+    for stream in videos:
+        if stream.get("codec_name") not in ("h264", "hevc"):
+            raise X6ImportError("unsupported X6 lens codec")
+        for side in stream.get("side_data_list", ()):
+            label = str(side.get("side_data_type", "")).lower()
+            if "dolby vision" in label or "dvc c" in label or label.startswith("dovi"):
+                raise X6ImportError("Dolby Vision and HDR are outside the X6 SDR input contract")
+        base = parse_frac(stream["time_base"])
+        pts = _video_packet_pts(tools, path, int(stream["index"]), timeout_s=remaining(),
+                                cancel_event=cancel_event)
+        first, fps = _verify_cfr(pts, base, parse_frac(stream.get("avg_frame_rate") or "0"),
+                                 int(stream["start_pts"]) if "start_pts" in stream else None,
+                                 cancel_event=cancel_event, timeout_s=remaining())
+        lenses.append((fps, len(pts), first * base, _check_color(stream), stream["width"], stream["height"]))
+    if lenses[0] != lenses[1]:
+        raise X6ImportError("X6 lens tracks disagree on display timing, shape or colour")
+    fps, count, first, color, _, _ = lenses[0]
+    audio = [s for s in streams if s.get("codec_type") == "audio"]
+    if len(audio) > 1 or (audio and ("start_pts" not in audio[0] or "time_base" not in audio[0])):
+        raise X6ImportError("X6 audio must have one track with a usable absolute start")
+    offset = int(audio[0]["start_pts"]) * parse_frac(audio[0]["time_base"]) - first if audio else None
+    return _Input(fps, count, first, offset, color)
+
+
+def _sdk_report(lines, *, direction_lock: bool, source_bits: int, width: int) -> dict:
+    """Parse the actual MediaSDKTest 3.1.5 completion and feature output."""
+    camera = gyro = finished = ended = False
+    features = {}
+    summary = None
+    for line in lines:
+        line = line.strip()
+        if line.lower().startswith("error:"):
+            raise X6ImportError("Media SDK reported a stitching error")
+        camera |= bool(re.search(r"cameraName=Insta360 X6(?:\s|$)", line))
+        gyro |= "Calculate gyro success!" in line
+        finished |= line == "progress: 100; finished: 1"
+        ended |= line == "end stitch"
+        flag = re.fullmatch(r"(flowstate|direction_lock): (ON|OFF|UNKNOWN|SKIP\(auto\)|FAILED)", line)
+        if flag:
+            name, status = flag.groups()
+            if name in features and features[name] != status:
+                raise X6ImportError("conflicting SDK feature reports")
+            features[name] = status
+        parsed = re.fullmatch(
+            r"\[Export Summary\] Request:8bit\(default\) \| Source bit depth:(8|10)bit \| Actual:8bit"
+            r" \| Encoder:([\w-]+) \| Encode:(hardware|software) \| Decode:(hardware|software)"
+            r" \| Size:(\d+)x(\d+)", line,
+        )
+        if parsed:
+            summary = parsed.groups()
+    if not (camera and gyro and finished and ended and summary):
+        raise X6ImportError("SDK did not prove X6 identity, gyro use and a finished export")
+    if features != {"flowstate": "ON", "direction_lock": "ON" if direction_lock else "OFF"}:
+        raise X6ImportError("SDK FlowState or direction lock did not match the requested state")
+    bits, encoder, encode, decode, w, h = summary
+    if int(bits) != source_bits or (int(w), int(h)) != (width, width // 2):
+        raise X6ImportError("SDK reported an unexpected colour depth or size")
+    return {"sdk_version": SDK_VERSION, "flowstate": True, "direction_lock": direction_lock,
+            "encoder": encoder, "encode": encode, "decode": decode,
+            "source_bit_depth": source_bits, "master_bit_depth": 8}
+
+
+def _validate_master(path, expected, width, tools, remaining, cancel_event) -> MediaSource:
+    source = probe_source(path, tools, declared_projection="equirect", timeout_s=remaining(),
+                          cancel_event=cancel_event)
+    video = source.video
+    if (video.width, video.height, video.fps, video.nb_frames, source.color.bit_depth) != (
+        width, width // 2, expected.fps, expected.frame_count, 8
+    ):
+        raise X6ImportError("stitched master failed source shape, CFR, duration or bit-depth verification")
+    if video.codec != ("hevc" if width > 4096 else "h264"):
+        raise X6ImportError("SDK output codec differs from the requested codec")
+    if bool(source.audio) != (expected.audio_offset is not None):
+        raise X6ImportError("stitched master did not preserve audio presence")
+    if source.audio:
+        if source.audio.start_pts is None:
+            raise X6ImportError("stitched master audio lacks a known start")
+        audio_offset = source.audio.start_pts * source.audio.time_base - video.start_pts * video.time_base
+        if expected.audio_offset is not None and abs(audio_offset - expected.audio_offset) > Fraction(2, 25):
+            raise X6ImportError("stitched master audio start differs by more than 80 ms")
+    decode = tools.run(tools.ffmpeg_argv("-xerror", "-err_detect", "explode", "-i", str(path), "-f", "null", "-"),
+                       timeout_s=remaining(), cancel_event=cancel_event)
+    remaining()
+    if decode.returncode != 0 or decode.stderr_tail or not decode.pipes_drained:
+        raise X6ImportError("stitched master could not be completely decoded")
+    return source
+
+
+def ensure_x6_master(
+    path: Path, executable: Path, model_root: Path, tools, cache: Cache, *,
+    width: int = 3840, bitrate: int = 24_000_000, direction_lock: bool = False,
+    timeout_s: float = 1800, cancel_event=None,
+) -> tuple[MediaSource, dict]:
+    """Prepare one content-bound, validated master in the project cache."""
+    path, executable, model_root = path.resolve(), executable.resolve(), model_root.resolve()
+    if path.suffix.lower() != ".insv" or not path.is_file():
+        raise X6ImportError("choose one existing X6 INSV source")
+    if cache.root.resolve().is_relative_to(path.parent):
+        raise X6ImportError("put the project cache outside the original source directory")
+    if not executable.is_file() or not model_root.is_dir():
+        raise X6ImportError("configure local MediaSDKTest and its model directory")
+    if type(width) is not int or not 256 <= width <= 7680 or width % 4:
+        raise X6ImportError("master width must be divisible by four and in [256,7680]")
+    if type(bitrate) is not int or not 1_000_000 <= bitrate <= 100_000_000:
+        raise X6ImportError("master bitrate must be in [1000000,100000000]")
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise X6ImportError("timeout must be finite and positive")
+    deadline = time.monotonic() + timeout_s
+
+    def remaining():
+        if cancel_event is not None and cancel_event.is_set():
+            raise X6ImportError("X6 import cancelled")
+        available = deadline - time.monotonic()
+        if available <= 0:
+            raise X6ImportError("X6 import timed out")
+        return available
+
+    def check_raw():
+        remaining()
+        if content_fingerprint(path) != fingerprint:
+            raise X6ImportError("X6 original changed during normalization")
+        remaining()
+
+    remaining()
+    fingerprint = content_fingerprint(path)
+    try:
+        expected = _raw_input(path, tools, remaining, cancel_event)
+    except (KeyError, TypeError, OverflowError) as exc:
+        raise X6ImportError("missing or malformed X6 track metadata") from exc
+    cache.root.mkdir(parents=True, exist_ok=True)
+    version = run_bounded((str(executable), "-help"), timeout_s=min(15, remaining()),
+                          cancel_event=cancel_event, cwd=str(cache.root))
+    remaining()
+    if (version.timed_out or version.cancelled or not version.pipes_drained
+            or not re.search(rb"(?m)^SDK version: 3\.1\.5\s*$", version.stdout_tail)):
+        raise X6ImportError("the verified MediaSDKTest interface is version 3.1.5")
+    key = normalized_key(source_fingerprint=fingerprint, source_projection="x6-dual-lens",
+                         tool_identity=tools.identity(timeout_s=min(15, remaining() / 2)) + f" | SDK {SDK_VERSION}",
+                         kind="canonical", color=expected.color.to_json(),
+                         config={"pipeline": "x6-sdk-v1", "width": width, "bitrate": bitrate,
+                                 "stitch": "optflow", "flowstate": True, "direction_lock": direction_lock,
+                                 "sdk_executable": str(executable), "model_root": str(model_root)})
+    cached = cache.get(key)
+    if cached and cached[1] is not None:
+        cached_meta, master = cached
+        receipt = cached_meta.get("receipt")
+        if (not isinstance(receipt, dict) or receipt.get("sdk_version") != SDK_VERSION
+                or receipt.get("kind") != "canonical" or receipt.get("flowstate") is not True
+                or receipt.get("direction_lock") is not direction_lock):
+            raise X6ImportError("cached master has no valid SDK receipt")
+        result = _validate_master(master, expected, width, tools, remaining, cancel_event)
+        check_raw()
+        return replace(result, stabilization_provenance=STABILIZATION), {**receipt, "cache_hit": True}
+
+    estimated = Fraction(expected.frame_count, expected.fps) * bitrate / 8
+    if shutil.disk_usage(cache.root).free < 3 * estimated + 64 * 1024**2:
+        raise X6ImportError("insufficient free space for the stitched master and verification")
+    with tempfile.TemporaryDirectory(prefix="x6-tmp-", dir=cache.root) as directory:
+        folder = Path(directory)
+        master, log, stdout = folder / "master.mp4", folder / "sdk.log", folder / "stdout.log"
+        argv = [str(executable), "-inputs", str(path), "-output", str(master),
+                "-model_root_dir", str(model_root) + os.sep, "-output_size", f"{width}x{width // 2}",
+                "-bitrate", str(bitrate), "-stitch_type", "optflow", "-enable_flowstate",
+                "--log_level", "info", "--log_file", str(log)]
+        if width > 4096:
+            argv.append("-enable_h265_encoder")
+        if direction_lock:
+            argv.append("-enable_directionlock")
+        with stdout.open("wb") as stream:
+            process = run_bounded(argv, timeout_s=remaining(), cancel_event=cancel_event,
+                                  cwd=directory, stdout_file=stream)
+        remaining()
+        if process.returncode != 0 or process.cancelled or process.timed_out or not process.pipes_drained:
+            raise X6ImportError("Media SDK process did not exit successfully")
+
+        def logs():
+            for logfile in (stdout, log):
+                if logfile.is_file():
+                    with logfile.open("r", encoding="utf-8", errors="replace") as stream:
+                        yield from stream
+            yield from process.stderr_tail.decode("utf-8", "replace").splitlines()
+
+        receipt = _sdk_report(logs(), direction_lock=direction_lock, source_bits=expected.color.bit_depth, width=width)
+        verified = _validate_master(master, expected, width, tools, remaining, cancel_event)
+        receipt.update(kind="canonical", original_display_start=frac_str(expected.first_time),
+                       fps=frac_str(expected.fps), frame_count=expected.frame_count)
+        check_raw()
+        prepared = cache.put_atomic(key, {"receipt": receipt}, lambda tmp: shutil.copyfile(master, tmp),
+                                    validator=lambda _: remaining())
+        if prepared is None:
+            raise X6ImportError("could not publish the stitched master cache payload")
+    # The cache payload is the byte-for-byte copy of the validated candidate.
+    return replace(verified, path=str(prepared.resolve()), stabilization_provenance=STABILIZATION), {
+        **receipt, "cache_hit": False,
+    }

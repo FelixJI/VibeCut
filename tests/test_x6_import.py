@@ -1,0 +1,154 @@
+"""X6 adapter regressions use a fake SDK and synthetic media."""
+
+import shutil
+from fractions import Fraction as F
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from conftest import make_luma_step_video, requires_ffmpeg
+from vibecut.cli import EXIT_CONFLICT, EXIT_OK, main
+from vibecut.core.cache import Cache
+from vibecut.core.contracts import ColorContract
+from vibecut.core.project import Project
+from vibecut.media import insta360
+
+
+SUCCESS_LINES = [
+    "Precompute load exposure cameraName=Insta360 X6 mock",
+    "Calculate gyro success!",
+    "progress: 100; finished: 1",
+    "end stitch",
+    "flowstate: ON",
+    "direction_lock: OFF",
+    "[Export Summary] Request:8bit(default) | Source bit depth:10bit | Actual:8bit"
+    " | Encoder:h264_nvenc | Encode:hardware | Decode:hardware | Size:320x160",
+]
+
+
+@pytest.mark.parametrize("failure", ("callback", "only-progress", "flow-skipped", "wrong-camera", "direction-skipped"))
+def test_sdk_terminal_requires_positive_evidence_and_error_wins(failure):
+    lines = SUCCESS_LINES.copy()
+    request_direction = False
+    if failure == "callback":
+        lines.append("error: asynchronous write failed")
+    elif failure == "only-progress":
+        lines[2] = "process = 100%"
+    elif failure == "flow-skipped":
+        lines[4] = "flowstate: SKIP(auto)"
+    elif failure == "wrong-camera":
+        lines[0] = "cameraName=Insta360 X5"
+    else:
+        request_direction = True
+    with pytest.raises(insta360.X6ImportError):
+        insta360._sdk_report(lines, direction_lock=request_direction, source_bits=10, width=320)
+
+
+def test_raw_lenses_require_identical_verified_display_pts(monkeypatch):
+    def video(index):
+        return {
+            "index": index, "codec_type": "video", "codec_name": "hevc", "width": 320, "height": 320,
+            "time_base": "1/1000", "avg_frame_rate": "25", "start_pts": 40, "pix_fmt": "yuv420p10le",
+            "color_primaries": "bt709", "color_transfer": "bt709", "color_space": "bt709", "color_range": "tv",
+        }
+
+    spec = {"format": {"format_name": "mov,mp4"}, "streams": [video(0), video(1)]}
+    grids = {0: [40, 80, 120], 1: [40, 80, 120]}
+    monkeypatch.setattr(insta360, "_ffprobe_json", lambda *args, **kwargs: spec)
+    monkeypatch.setattr(insta360, "_video_packet_pts", lambda tools, path, track, **kwargs: grids[track])
+    valid = insta360._raw_input(Path("synthetic.insv"), None, lambda: 2, None)
+    assert (valid.fps, valid.frame_count, valid.first_time, valid.color.bit_depth) == (F(25), 3, F(1, 25), 10)
+    grids[1] = [80, 120, 160]
+    spec["streams"][1]["start_pts"] = 80
+    with pytest.raises(insta360.X6ImportError, match="timing"):
+        insta360._raw_input(Path("synthetic.insv"), None, lambda: 2, None)
+
+
+@requires_ffmpeg
+def test_fake_sdk_normalizes_once_then_cli_registers_verified_master(tmp_path, tools, monkeypatch):
+    original_dir = tmp_path / "camera"
+    original_dir.mkdir()
+    source = original_dir / "arbitrary local name.insv"
+    source.write_bytes(b"synthetic demo input")
+    exe = tmp_path / "MediaSDKTest.exe"
+    exe.touch()
+    models = tmp_path / "models"
+    models.mkdir()
+    project = Project.create(tmp_path / "project", fps=F(10))
+    with project.exclusive_lock():
+        project.save()
+    rendered = make_luma_step_video(tools, tmp_path / "synthetic.mp4", width=320, height=160, fps=F(10),
+                                   frames=10, step_frame=4)
+    cache = Cache(project.path.parent / ".vibecut-cache")
+    expected = insta360._Input(F(10), 10, F(0), None, ColorContract("bt709", "bt709", "bt709", "tv", 10))
+    monkeypatch.setattr(insta360, "_raw_input", lambda *args: expected)
+    invocations = []
+
+    def fake_run(argv, *, stdout_file=None, **kwargs):
+        success = {"cancelled": False, "timed_out": False, "pipes_drained": True, "stderr_tail": b""}
+        if "-help" in argv:
+            return SimpleNamespace(**success, returncode=1, stdout_tail=b"SDK version: 3.1.5\n")
+        invocations.append(argv)
+        if len(invocations) == 1:
+            assert argv[argv.index("-inputs") + 1] == str(source)
+            assert argv[argv.index("-output_size") + 1] == "320x160"
+            assert "-enable_flowstate" in argv
+            assert "-enable_h265_encoder" not in argv
+        shutil.copyfile(rendered, Path(argv[argv.index("-output") + 1]))
+        stdout_file.write("\n".join(SUCCESS_LINES).encode("utf-8"))
+        return SimpleNamespace(**success, returncode=0, stdout_tail=b"")
+
+    monkeypatch.setattr(insta360, "run_bounded", fake_run)
+    master, cold = insta360.ensure_x6_master(source, exe, models, tools, cache, width=320)
+    again, hot = insta360.ensure_x6_master(source, exe, models, tools, cache, width=320)
+    assert (cold["cache_hit"], hot["cache_hit"]) == (False, True)
+    assert again.path == master.path
+    assert len(invocations) == 1
+    output = project.path.parent / "master.mp4"
+    args = ["add-x6", str(project.path), str(source), str(output), "--sdk-demo", str(exe),
+            "--model-root", str(models), "--master-width", "320"]
+    assert main(args) == EXIT_OK
+    reopened = Project.load(project.path)
+    ingested, = reopened.sources.values()
+    assert ingested.path == str(output)
+    assert ingested.stabilization_provenance == "insta360-flowstate"
+    assert set(a.kind for a in reopened.assets) == {"proxy", "canonical"}
+    assert all(a.source_id == ingested.source_id for a in reopened.assets)
+    assert all(a.stabilization_provenance == ingested.stabilization_provenance for a in reopened.assets)
+    before = output.read_bytes()
+    assert main(args) == EXIT_CONFLICT
+    assert output.read_bytes() == before
+    assert source.read_bytes() == b"synthetic demo input"
+    assert len(invocations) == 1
+
+
+@pytest.mark.parametrize("failure", ("timeout", "cancelled", "error"))
+def test_process_failure_after_creating_partial_does_not_commit_master(tmp_path, monkeypatch, failure):
+    original_dir = tmp_path / "originals"
+    original_dir.mkdir()
+    source = original_dir / "source.insv"
+    source.write_bytes(b"synthetic source bytes")
+    exe = tmp_path / "MediaSDKTest.exe"
+    exe.touch()
+    models = tmp_path / "models"
+    models.mkdir()
+    cache = Cache(tmp_path / "project" / "cache")
+    expected = insta360._Input(F(10), 10, F(0), None, ColorContract("bt709", "bt709", "bt709", "tv", 10))
+    monkeypatch.setattr(insta360, "_raw_input", lambda *_: expected)
+    tools = SimpleNamespace(identity=lambda **_: "mock tool version")
+
+    def fake_run(argv, *, stdout_file=None, **kwargs):
+        if "-help" in argv:
+            return SimpleNamespace(cancelled=False, timed_out=False, pipes_drained=True,
+                                   returncode=1, stdout_tail=b"SDK version: 3.1.5\n")
+        Path(argv[argv.index("-output") + 1]).write_bytes(b"partial")
+        stdout_file.write(b"process = 100%\n")
+        return SimpleNamespace(timed_out=failure == "timeout", cancelled=failure == "cancelled",
+                               pipes_drained=True, returncode=1, stderr_tail=b"")
+
+    monkeypatch.setattr(insta360, "run_bounded", fake_run)
+    with pytest.raises(insta360.X6ImportError, match="did not exit successfully"):
+        insta360.ensure_x6_master(source, exe, models, tools, cache, width=320)
+    assert not tuple(cache.root.iterdir())
+    assert source.read_bytes() == b"synthetic source bytes"
