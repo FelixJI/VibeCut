@@ -215,7 +215,7 @@ def test_sdk_extra_terminal_packet_is_removed_only_when_safe(tmp_path, tools, mo
     if mode == "isolated-change":
         tail = bytearray(frames[-1])
         for y in range(10, 27):
-            tail[y * 320 + 20:y * 320 + 37] = bytes([246] * 17)
+            tail[y * 320 + 20:y * 320 + 37] = bytes([210] * 17)
         frames[-1] = bytes(tail)
     video = _encode_gray_video(tools, tmp_path / "video.mp4", frames, 320, 160, F(10),
                                extra_out=["-bf", "2" if mode == "reordered" else "0"])
@@ -246,14 +246,20 @@ def test_sdk_extra_terminal_packet_is_removed_only_when_safe(tmp_path, tools, mo
 
 
 @requires_ffmpeg
-def test_sdk_tail_compares_local_detail_before_resizing(tmp_path, tools):
+@pytest.mark.parametrize("pattern", ("checkerboard", "low-contrast-area"))
+def test_sdk_tail_compares_local_detail_before_resizing(tmp_path, tools, pattern):
     width, height = 3840, 1920
     same = bytes([128]) * (width * height)
     changed = bytearray(same)
-    # Each 20x20 area averages to the same luma as the otherwise flat frame.
-    for y in range(920, 1000):
-        for x in range(1880, 1960):
-            changed[y * width + x] = 24 if (y // 10 + x // 10) % 2 else 232
+    if pattern == "checkerboard":
+        # Each 20x20 area averages to the same luma as the otherwise flat frame.
+        for y in range(920, 1000):
+            for x in range(1880, 1960):
+                changed[y * width + x] = 24 if (y // 10 + x // 10) % 2 else 232
+    else:
+        for y in range(800, 1120):
+            start = y * width + 1600
+            changed[start:start + 640] = bytes([144]) * 640
     video = _encode_gray_video(tools, tmp_path / "detail.mp4", [same, same, bytes(changed)],
                                width, height, F(10), extra_out=["-bf", "0", "-preset", "ultrafast"])
     expected = insta360._Input(F(10), 2, F(0), None, ColorContract("bt709", "bt709", "bt709", "tv", 8))
