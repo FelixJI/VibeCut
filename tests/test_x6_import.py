@@ -246,7 +246,7 @@ def test_sdk_extra_terminal_packet_is_removed_only_when_safe(tmp_path, tools, mo
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("pattern", ("checkerboard", "low-contrast-area"))
+@pytest.mark.parametrize("pattern", ("checkerboard", "low-contrast-area", "fine-texture"))
 def test_sdk_tail_compares_local_detail_before_resizing(tmp_path, tools, pattern):
     width, height = 3840, 1920
     same = bytes([128]) * (width * height)
@@ -256,10 +256,18 @@ def test_sdk_tail_compares_local_detail_before_resizing(tmp_path, tools, pattern
         for y in range(920, 1000):
             for x in range(1880, 1960):
                 changed[y * width + x] = 24 if (y // 10 + x // 10) % 2 else 232
-    else:
+    elif pattern == "low-contrast-area":
         for y in range(800, 1120):
             start = y * width + 1600
             changed[start:start + 640] = bytes([144]) * 640
+    else:
+        for y in range(800, 1120, 20):
+            for x in range(1600, 2240, 20):
+                for dy in range(4):
+                    start = (y + dy) * width + x
+                    changed[start:start + 4] = bytes([184]) * 4
+                    start += 12 * width + 12
+                    changed[start:start + 4] = bytes([72]) * 4
     video = _encode_gray_video(tools, tmp_path / "detail.mp4", [same, same, bytes(changed)],
                                width, height, F(10), extra_out=["-bf", "0", "-preset", "ultrafast"])
     expected = insta360._Input(F(10), 2, F(0), None, ColorContract("bt709", "bt709", "bt709", "tv", 8))

@@ -150,21 +150,25 @@ def _remove_sdk_tail(path, video, tools, remaining, cancel_event):
     # Difference before averaging for fine detail, plus a coarse comparison for broad changes.
     difference = (
         f"[0:v:0]select=gte(pts\\,{int(last_source_pts)}),split=2[detail][coarse];"
-        "[detail]tblend=all_mode=difference,split=2[native][local];"
+        "[detail]tblend=all_mode=difference,split=3[native][fine][local];"
         "[native]signalstats,metadata=mode=add:key=vibecut.stats:value=native,"
         "metadata=mode=print:file=-[full];"
+        "[fine]scale=trunc(iw/8)*2:trunc(ih/8)*2:flags=area:in_range=full:out_range=full,"
+        "signalstats,metadata=mode=add:key=vibecut.stats:value=fine,metadata=mode=print:file=-[details];"
         "[local]scale=trunc(iw/32)*2:trunc(ih/32)*2:flags=area:in_range=full:out_range=full,"
         "signalstats,metadata=mode=add:key=vibecut.stats:value=local,metadata=mode=print:file=-[blocks];"
-        "[coarse]scale=192:96:flags=area,tblend=all_mode=difference,"
-        "scale=24:12:flags=area:in_range=full:out_range=full,signalstats,"
-        "metadata=mode=add:key=vibecut.stats:value=coarse,metadata=mode=print:file=-[regions]"
+        "[coarse]scale=192:96:flags=area,format=yuv420p,tblend=all_mode=difference,split=2[small][grid];"
+        "[small]signalstats,metadata=mode=add:key=vibecut.stats:value=small,metadata=mode=print:file=-[overview];"
+        "[grid]scale=24:12:flags=area:in_range=full:out_range=full,signalstats,"
+        "metadata=mode=add:key=vibecut.stats:value=grid,metadata=mode=print:file=-[regions]"
     )
     sample = tools.run(
         tools.ffmpeg_argv("-xerror", "-err_detect", "explode", "-copyts",
                          "-seek_timestamp", "1", "-ss", f"{float(seek_time):.6f}", "-i", str(path),
-                         "-an", "-filter_complex", difference, "-map", "[full]", "-map", "[blocks]",
-                         "-map", "[regions]", "-frames:v:0", "1", "-frames:v:1", "1", "-frames:v:2", "1",
-                         "-f", "null", "-"),
+                         "-an", "-filter_complex", difference, "-map", "[full]", "-map", "[details]",
+                         "-map", "[blocks]", "-map", "[overview]", "-map", "[regions]",
+                         "-frames:v:0", "1", "-frames:v:1", "1", "-frames:v:2", "1",
+                         "-frames:v:3", "1", "-frames:v:4", "1", "-f", "null", "-"),
         timeout_s=remaining(), cancel_event=cancel_event,
     )
     remaining()
@@ -176,19 +180,23 @@ def _remove_sdk_tail(path, video, tools, remaining, cancel_event):
             raise X6ImportError("could not verify the extra SDK display frame PTS")
         fields = dict(line.split("=", 1) for line in record.splitlines()[1:] if "=" in line)
         name = fields.get("vibecut.stats")
-        if name not in ("native", "local", "coarse") or name in summaries:
+        if name not in ("native", "fine", "local", "small", "grid") or name in summaries:
             raise X6ImportError("invalid SDK display frame comparison")
         summaries[name] = fields
     try:
-        checks = (("native", "AVG", 2), ("native", "MAX", 64),
-                  ("local", "MAX", 10), ("coarse", "MAX", 3))
+        checks = (("native", "AVG", 2), ("native", "MAX", 64), ("fine", "MAX", 24),
+                  ("local", "MAX", 10), ("small", "MAX", 12), ("grid", "MAX", 3))
         is_repeat = all(
             0 <= float(summaries[name][f"lavfi.signalstats.{plane}{metric}"]) <= threshold
             for name, metric, threshold in checks for plane in "YUV"
         )
+        small_mean = sum(
+            weight * float(summaries["small"][f"lavfi.signalstats.{plane}AVG"])
+            for plane, weight in zip("YUV", (4, 1, 1))
+        ) / 6
     except (KeyError, ValueError) as exc:
         raise X6ImportError("incomplete SDK display frame comparison") from exc
-    if not is_repeat:
+    if not is_repeat or not 0 <= small_mean <= 1:
         raise X6ImportError("extra SDK display frame differs from the preceding frame")
     target = path.with_name("trimmed.mp4")
     remux = tools.run(
