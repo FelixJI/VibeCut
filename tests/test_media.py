@@ -664,6 +664,27 @@ def test_foreign_temporary_artifact_is_preserved(tools, tmp_path):
 
 
 @requires_ffmpeg
+def test_committed_export_survives_temporary_file_cleanup_failure(tools, tmp_path, monkeypatch, caplog):
+    src = make_marker_equirect(tools, tmp_path / "source.mp4", yaw_deg=0, pitch_deg=0)
+    source = probe_source(src, tools, declared_projection="equirect")
+    out = tmp_path / "export.mp4"
+    partial = tmp_path / ".export.mp4.tmp-cleanup.partial"
+    unlink = Path.unlink
+
+    def busy_file(path, *args, **kwargs):
+        if path == partial:
+            raise PermissionError("temporary file is busy")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", busy_file)
+    result = render_static(make_plan(source), source, tools, out,
+                           StaticRenderConfig(out_width=160, out_height=90), job_id="cleanup")
+    assert result.status == "succeeded" and result.artifact == out
+    assert out.is_file() and partial.samefile(out)
+    assert partial.name in caplog.text and "temporary file is busy" in caplog.text
+
+
+@requires_ffmpeg
 @pytest.mark.parametrize("phase", ["process-exit", "validated", "post-fingerprint"])
 def test_render_abort_after_work_cleans_own_temp(tools, tmp_path, monkeypatch, phase):
     import threading

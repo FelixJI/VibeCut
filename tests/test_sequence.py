@@ -377,6 +377,41 @@ def test_sequence_cli_persists_and_rerenders(tools,tmp_path,monkeypatch):
 
 
 @requires_ffmpeg
+def test_camera_cleanup_runs_even_if_partial_cleanup_fails(tools, tmp_path, monkeypatch, caplog):
+    import tempfile
+    from pathlib import Path
+    import vibecut.render.dynamic as dynamic
+
+    src = make_marker_equirect(tools, tmp_path / "src.mp4", yaw_deg=0, pitch_deg=0)
+    source = probe_source(src, tools, declared_projection="equirect")
+    output = tmp_path / "out.mp4"
+    partial = tmp_path / ".out.mp4.tmp-busy.partial"
+    unlink = Path.unlink
+    cleanup = tempfile.TemporaryDirectory.cleanup
+
+    def fail_preparation(*args, **kwargs):
+        raise OSError("camera preparation failed")
+
+    def busy_file(path, *args, **kwargs):
+        if path == partial:
+            raise PermissionError("partial is busy")
+        return unlink(path, *args, **kwargs)
+
+    def busy_directory(directory):
+        cleanup(directory)
+        raise PermissionError("camera directory is busy")
+
+    monkeypatch.setattr(dynamic, "build_sequence_argv", fail_preparation)
+    monkeypatch.setattr(Path, "unlink", busy_file)
+    monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", busy_directory)
+    result = render_sequence(sequence(source), {source.source_id: source}, tools, output,
+                             StaticRenderConfig(backend="cpu"), job_id="busy")
+    assert result.status == "failed" and "camera preparation failed" in result.error
+    assert result.artifact is None and not output.exists()
+    assert "partial is busy" in caplog.text and "camera directory is busy" in caplog.text
+
+
+@requires_ffmpeg
 def test_dynamic_output_path_survives_both_filter_escape_layers(tools, tmp_path):
     directory = tmp_path / "中文 single'quote space,semi;[brackets]"
     directory.mkdir()

@@ -16,6 +16,7 @@ artifact is ever committed and no success event is emitted.
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import tempfile
@@ -107,6 +108,13 @@ def _unique_destination(final: Path) -> Path:
     raise ExportError(f"cannot find a free unique name next to {final}")
 
 
+def _remove_temp_artifact(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logging.getLogger(__name__).warning("Could not remove temporary artifact %s: %s", path, exc)
+
+
 def commit_artifact(tmp: Path, final: Path) -> Path:
     """No-clobber commit via hard link.
 
@@ -124,7 +132,8 @@ def commit_artifact(tmp: Path, final: Path) -> Path:
             f"atomic no-clobber commit unavailable on this filesystem ({exc}); "
             "refusing to risk overwriting an existing artifact"
         ) from exc
-    tmp.unlink(missing_ok=True)
+    # The final name is already published. A busy temporary link is only a cleanup error.
+    _remove_temp_artifact(tmp)
     return final
 
 
@@ -310,6 +319,7 @@ def render_static(
     except OSError as exc:
         return _fail(ExportError(f"cannot exclusively create temp artifact: {exc}"))
     command_dir = None
+    final = None
     try:
         # Artifact acceptance bar, shared by the output and - on demand - the cached payload.
         def _validate(path: Path) -> None:
@@ -466,6 +476,10 @@ def render_static(
     except Exception as exc:
         return _fail(exc)
     finally:
-        tmp_out.unlink(missing_ok=True)
+        if final is None:
+            _remove_temp_artifact(tmp_out)
         if command_dir is not None:
-            command_dir.cleanup()
+            try:
+                command_dir.cleanup()
+            except OSError as exc:
+                logging.getLogger(__name__).warning("Could not remove camera directory %s: %s", command_dir.name, exc)
