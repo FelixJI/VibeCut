@@ -134,16 +134,68 @@ def _sdk_report(lines, *, direction_lock: bool, source_bits: int, width: int) ->
             "source_bit_depth": source_bits, "master_bit_depth": 8}
 
 
-def _validate_master(path, expected, width, tools, remaining, cancel_event) -> MediaSource:
+def _remove_sdk_tail(path, video, tools, remaining, cancel_event):
+    """Discard one confirmed, out-of-range repeated display packet without transcoding."""
+    metadata = _ffprobe_json(tools, path, ["-select_streams", "v:0", "-show_entries", "stream=has_b_frames"],
+                             timeout_s=remaining(), cancel_event=cancel_event)
+    streams = metadata.get("streams", ())
+    if len(streams) != 1 or streams[0].get("has_b_frames") != 0:
+        raise X6ImportError("cannot drop an SDK display packet from a reordered video stream")
+    step = 1 / (video.fps * video.time_base)
+    extra_pts = video.start_pts + (video.nb_frames - 1) * step
+    last_source_pts = extra_pts - step
+    if step.denominator != 1 or abs(extra_pts) >= 2**53:
+        raise X6ImportError("SDK tail is not on an exact representable packet grid")
+    seek_time = max(Fraction(0), last_source_pts * video.time_base - 1)
+    sample = tools.run(
+        tools.ffmpeg_argv("-xerror", "-err_detect", "explode", "-copyts",
+                         "-seek_timestamp", "1", "-ss", f"{float(seek_time):.6f}", "-i", str(path),
+                         "-map", "0:v:0", "-an", "-vf",
+                         f"select=gte(pts\\,{int(last_source_pts)}),scale=192:96:flags=area,format=yuv420p",
+                         "-frames:v", "2", "-fps_mode", "passthrough", "-c:v", "rawvideo",
+                         "-threads", "1", "-f", "rawvideo", "-"),
+        timeout_s=remaining(), cancel_event=cancel_event,
+    )
+    remaining()
+    frame_bytes = 192 * 96 * 3 // 2
+    if (sample.returncode != 0 or sample.stderr_tail or not sample.pipes_drained
+            or len(sample.stdout_tail) != 2 * frame_bytes):
+        raise X6ImportError("could not verify the extra SDK display frame")
+    differences = [abs(a - b) for a, b in zip(sample.stdout_tail[:frame_bytes], sample.stdout_tail[frame_bytes:])]
+    # Allow mild codec error in a repeated frame. Two small YUV frames fit the bounded stdout buffer.
+    if sum(differences) > frame_bytes or sum(delta > 5 for delta in differences) > frame_bytes * 0.03:
+        raise X6ImportError("extra SDK display frame differs from the preceding frame")
+    target = path.with_name("trimmed.mp4")
+    remux = tools.run(
+        tools.ffmpeg_argv("-xerror", "-copyts", "-i", str(path), "-map", "0:v:0", "-map", "0:a:0?",
+                         "-c", "copy", "-bsf:v", f"noise=drop='eq(pts\\,{int(extra_pts)})'",
+                         "-n", str(target)),
+        timeout_s=remaining(), cancel_event=cancel_event,
+    )
+    remaining()
+    if remux.returncode != 0 or remux.stderr_tail or not remux.pipes_drained:
+        raise X6ImportError("could not remove the repeated SDK display packet")
+    return target
+
+
+def _validate_master(path, expected, width, tools, remaining, cancel_event, *, strip_sdk_tail=False) -> MediaSource:
     source = probe_source(path, tools, declared_projection="equirect", timeout_s=remaining(),
                           cancel_event=cancel_event)
     video = source.video
-    if (video.width, video.height, video.fps, video.nb_frames, source.color.bit_depth) != (
-        width, width // 2, expected.fps, expected.frame_count, 8
+    if (video.width, video.height, video.fps, source.color.bit_depth) != (
+        width, width // 2, expected.fps, 8
     ):
-        raise X6ImportError("stitched master failed source shape, CFR, duration or bit-depth verification")
+        raise X6ImportError("stitched master failed source shape, CFR or bit-depth verification")
     if video.codec != ("hevc" if width > 4096 else "h264"):
         raise X6ImportError("SDK output codec differs from the requested codec")
+    if strip_sdk_tail and video.nb_frames == expected.frame_count + 1:
+        trimmed = _remove_sdk_tail(path, video, tools, remaining, cancel_event)
+        verified = _validate_master(trimmed, expected, width, tools, remaining, cancel_event)
+        if verified.video.start_pts * verified.video.time_base != video.start_pts * video.time_base:
+            raise X6ImportError("trimming the repeated SDK frame changed the video start")
+        return verified
+    if video.nb_frames != expected.frame_count:
+        raise X6ImportError("stitched master frame count differs from the original")
     if bool(source.audio) != (expected.audio_bounds is not None):
         raise X6ImportError("stitched master did not preserve audio presence")
     if expected.audio_bounds is not None:
@@ -164,6 +216,7 @@ def _validate_master(path, expected, width, tools, remaining, cancel_event) -> M
 def ensure_x6_master(
     path: Path, executable: Path, model_root: Path, tools, cache: Cache, *,
     width: int = 3840, bitrate: int = 24_000_000, direction_lock: bool = False,
+    accessory: str = "auto",
     timeout_s: float = 1800, cancel_event=None,
 ) -> tuple[MediaSource, dict]:
     """Prepare one content-bound, validated master in the project cache."""
@@ -178,6 +231,9 @@ def ensure_x6_master(
         raise X6ImportError("master width must be divisible by four and in [256,7680]")
     if type(bitrate) is not int or not 1_000_000 <= bitrate <= 100_000_000:
         raise X6ImportError("master bitrate must be in [1000000,100000000]")
+    accessory_codes = {"auto": "-1", "bare": "0"}  # Media SDK CameraAccessoryType.
+    if accessory not in accessory_codes:
+        raise X6ImportError("X6 accessory mode must be auto or bare")
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise X6ImportError("timeout must be finite and positive")
     deadline = time.monotonic() + timeout_s
@@ -216,9 +272,9 @@ def ensure_x6_master(
     key = normalized_key(source_fingerprint=fingerprint, source_projection="x6-dual-lens",
                          tool_identity=identity + f" | SDK {SDK_VERSION}",
                          kind="canonical", color=expected.color.to_json(),
-                         config={"pipeline": "x6-sdk-v1", "width": width, "bitrate": bitrate,
+                         config={"pipeline": "x6-sdk-v2", "width": width, "bitrate": bitrate,
                                  "stitch": "optflow", "flowstate": True, "direction_lock": direction_lock,
-                                 "sdk_files": sdk_files})
+                                 "accessory": accessory, "sdk_files": sdk_files})
     try:
         cached = cache.get(key)
     except CacheError:
@@ -228,7 +284,8 @@ def ensure_x6_master(
         receipt = cached_meta.get("receipt")
         if (isinstance(receipt, dict) and receipt.get("sdk_version") == SDK_VERSION
                 and receipt.get("kind") == "canonical" and receipt.get("flowstate") is True
-                and receipt.get("direction_lock") is direction_lock):
+                and receipt.get("direction_lock") is direction_lock
+                and receipt.get("requested_accessory_mode") == accessory):
             try:
                 result = _validate_master(master, expected, width, tools, remaining, cancel_event)
             except (X6ImportError, ArtifactValidationError, ProbeError, UnsupportedSourceError):
@@ -247,6 +304,7 @@ def ensure_x6_master(
         argv = [str(executable), "-inputs", str(path), "-output", str(master),
                 "-model_root_dir", str(model_root) + os.sep, "-output_size", f"{width}x{width // 2}",
                 "-bitrate", str(bitrate), "-stitch_type", "optflow", "-enable_flowstate",
+                "-camera_accessory_type", accessory_codes[accessory],
                 "--log_level", "info", "--log_file", str(log)]
         if width > 4096:
             argv.append("-enable_h265_encoder")
@@ -269,11 +327,14 @@ def ensure_x6_master(
 
         with closing(logs()) as lines:
             receipt = _sdk_report(lines, direction_lock=direction_lock, source_bits=expected.color.bit_depth, width=width)
-        verified = _validate_master(master, expected, width, tools, remaining, cancel_event)
+        verified = _validate_master(master, expected, width, tools, remaining, cancel_event, strip_sdk_tail=True)
+        prepared_master = Path(verified.path)
         receipt.update(kind="canonical", original_display_start=frac_str(expected.first_time),
-                       fps=frac_str(expected.fps), frame_count=expected.frame_count)
+                       fps=frac_str(expected.fps), frame_count=expected.frame_count,
+                       requested_accessory_mode=accessory,
+                       stripped_trailing_frame=prepared_master != master)
         check_inputs()
-        prepared = cache.put_atomic(key, {"receipt": receipt}, lambda tmp: shutil.copyfile(master, tmp),
+        prepared = cache.put_atomic(key, {"receipt": receipt}, lambda tmp: shutil.copyfile(prepared_master, tmp),
                                     validator=lambda _: remaining())
         if prepared is None:
             raise X6ImportError("could not publish the stitched master cache payload")

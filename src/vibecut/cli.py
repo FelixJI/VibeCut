@@ -111,6 +111,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_x6.add_argument("--master-width", type=int, default=3840)
     p_x6.add_argument("--bitrate", type=int, default=24_000_000)
     p_x6.add_argument("--direction-lock", action="store_true")
+    p_x6.add_argument("--accessory", choices=("auto", "bare"), default="auto",
+                      help="detect the lens accessory from X6 metadata, or explicitly select a bare camera")
     p_x6.add_argument("--timeout", type=float, default=1800)
     return parser
 
@@ -272,7 +274,7 @@ def _cmd_add_x6(args: argparse.Namespace) -> int:
             master, receipt = ensure_x6_master(
                 args.input, args.sdk_demo, args.model_root or args.sdk_demo.parent / "models", tools, cache,
                 width=args.master_width, bitrate=args.bitrate, direction_lock=args.direction_lock,
-                timeout_s=remaining(), cancel_event=cancel_event,
+                accessory=args.accessory, timeout_s=remaining(), cancel_event=cancel_event,
             )
             if master.source_id in project.sources:
                 print(f"error: this canonical source already exists in the project: {master.source_id}", file=sys.stderr)

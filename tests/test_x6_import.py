@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from conftest import make_luma_step_video, requires_ffmpeg
+from conftest import _encode_gray_video, make_luma_step_video, requires_ffmpeg
 from vibecut.cli import EXIT_CONFLICT, EXIT_OK, EXIT_RENDER, main
 from vibecut.core.cache import Cache
 from vibecut.core.contracts import ColorContract
@@ -93,6 +93,7 @@ def test_fake_sdk_normalizes_once_then_cli_registers_verified_master(tmp_path, t
         if len(invocations) == 1:
             assert argv[argv.index("-inputs") + 1] == str(source)
             assert argv[argv.index("-output_size") + 1] == "320x160"
+            assert argv[argv.index("-camera_accessory_type") + 1] == "-1"
             assert "-enable_flowstate" in argv
             assert "-enable_h265_encoder" not in argv
         shutil.copyfile(rendered, Path(argv[argv.index("-output") + 1]))
@@ -148,6 +149,9 @@ def test_fake_sdk_normalizes_once_then_cli_registers_verified_master(tmp_path, t
     assert receipt["cache_hit"] is False
     assert changed.path != master.path
     assert len(invocations) == 2
+    bare, receipt = insta360.ensure_x6_master(source, exe, models, tools, cache, width=320, accessory="bare")
+    assert bare.path != changed.path and receipt["requested_accessory_mode"] == "bare"
+    assert invocations[-1][invocations[-1].index("-camera_accessory_type") + 1] == "0"
 
 
 @pytest.mark.parametrize("failure", ("timeout", "cancelled", "error", "early-stderr"))
@@ -201,3 +205,24 @@ def test_master_rejects_truncated_audio_even_when_video_and_audio_start_match(tm
                                 ColorContract("bt709", "bt709", "bt709", "tv", 8))
     with pytest.raises(insta360.X6ImportError, match="audio start or end"):
         insta360._validate_master(output, expected, 320, tools, lambda: 15, None)
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("mode", ("repeated", "different", "reordered"))
+def test_sdk_extra_terminal_packet_is_removed_only_when_safe(tmp_path, tools, mode):
+    step_frame = 10 if mode == "different" else 4
+    frames = [bytes([16 if i < step_frame else 200]) * (320 * 160) for i in range(11)]
+    video = _encode_gray_video(tools, tmp_path / "video.mp4", frames, 320, 160, F(10),
+                               extra_out=["-bf", "2" if mode == "reordered" else "0"])
+    expected = insta360._Input(F(10), 10, F(0), None, ColorContract("bt709", "bt709", "bt709", "tv", 8))
+    if mode != "repeated":
+        diagnostic = "reordered video" if mode == "reordered" else "differs from the preceding frame"
+        with pytest.raises(insta360.X6ImportError, match=diagnostic):
+            insta360._validate_master(video, expected, 320, tools, lambda: 15, None, strip_sdk_tail=True)
+        assert not (tmp_path / "trimmed.mp4").exists()
+        return
+    result = insta360._validate_master(video, expected, 320, tools, lambda: 15, None, strip_sdk_tail=True)
+    assert Path(result.path) != video
+    assert (result.video.nb_frames, result.video.start_pts, result.video.fps) == (10, 0, F(10))
+    with pytest.raises(insta360.X6ImportError, match="frame count"):
+        insta360._validate_master(video, expected, 320, tools, lambda: 15, None)
