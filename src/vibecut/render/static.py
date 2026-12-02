@@ -217,11 +217,6 @@ def render_config_identity(config: StaticRenderConfig, plan: EditPlan | Sequence
 
 def _check_cached_preview(payload: Path, validate, decode_to_eof) -> tuple[str, str]:
     """Probe and decode the immutable input only after its remuxed output failed."""
-    try:
-        with open(payload, "rb") as fh:
-            fh.read(1)
-    except OSError as exc:
-        return "cache-unverified", f"payload unreadable ({exc}); not content evidence"
     probe_note = ""
     try:
         validate(payload)
@@ -240,7 +235,12 @@ def _check_cached_preview(payload: Path, validate, decode_to_eof) -> tuple[str, 
     if decoded.cancelled or decoded.timed_out:
         return "cache-unverified", "payload decode " + ("cancelled" if decoded.cancelled else "timed out")
     if decoded.returncode != 0 or decoded.stderr_tail.strip():
-        return "cache-corrupt", probe_note + "cached payload did not completely decode: " + decoded.stderr_tail.decode("utf-8", "replace")[-400:]
+        diagnostic = decoded.stderr_tail.decode("utf-8", "replace").strip()
+        # FFmpeg also exits nonzero for filesystem and runtime failures. Evict
+        # only for explicit MP4/H.264 or invalid-input diagnostics.
+        media_errors = ("invalid data found when processing input", "invalid nal unit size", "moov atom not found")
+        event = "cache-corrupt" if any(error in diagnostic.lower() for error in media_errors) else "cache-unverified"
+        return event, probe_note + "cached payload did not completely decode: " + diagnostic[-400:]
     return ("cache-kept" if not probe_note else "cache-unverified"), probe_note + f"all streams to EOF seconds={decoded.duration_s:.4f}"
 
 

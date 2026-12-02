@@ -756,7 +756,8 @@ def test_removing_a_defective_payload_keeps_a_newer_generation_published_under_t
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("check", ["probe-cannot-run", "probe-timeout", "decode-cancelled", "cancel-during-probe"])
+@pytest.mark.parametrize("check", ["probe-cannot-run", "probe-timeout", "decode-cancelled", "cancel-during-probe",
+                                   "read-io-error"])
 def test_inconclusive_cached_payload_check_keeps_entry_without_a_verdict(
     cached_preview, tmp_path, monkeypatch, check
 ):
@@ -784,6 +785,8 @@ def test_inconclusive_cached_payload_check_keeps_entry_without_a_verdict(
         if "copy" in argv and check != "cancel-during-probe":  # the output-side failure that triggers attribution
             return replace(res, returncode=1, stderr_tail=b"injected output-side remux failure")
         if str(payload) in argv:
+            if check == "read-io-error":
+                return replace(res, returncode=1, stderr_tail=b"Input/output error")
             if "null" in argv and check == "decode-cancelled":
                 return replace(res, cancelled=True)
             if argv[0] == str(self.ffprobe):
