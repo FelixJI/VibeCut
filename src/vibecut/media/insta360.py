@@ -147,27 +147,40 @@ def _remove_sdk_tail(path, video, tools, remaining, cancel_event):
     if step.denominator != 1 or abs(extra_pts) >= 2**53:
         raise X6ImportError("SDK tail is not on an exact representable packet grid")
     seek_time = max(Fraction(0), last_source_pts * video.time_base - 1)
+    width, height = 192, 96
     sample = tools.run(
         tools.ffmpeg_argv("-xerror", "-err_detect", "explode", "-copyts",
                          "-seek_timestamp", "1", "-ss", f"{float(seek_time):.6f}", "-i", str(path),
                          "-map", "0:v:0", "-an", "-vf",
-                         f"select=gte(pts\\,{int(last_source_pts)}),scale=192:96:flags=area,format=yuv420p",
+                         f"select=gte(pts\\,{int(last_source_pts)}),"
+                         f"scale={width}:{height}:flags=area,format=yuv420p",
                          "-frames:v", "2", "-fps_mode", "passthrough", "-c:v", "rawvideo",
                          "-threads", "1", "-f", "rawvideo", "-"),
         timeout_s=remaining(), cancel_event=cancel_event,
     )
     remaining()
-    frame_bytes = 192 * 96 * 3 // 2
+    frame_bytes = width * height * 3 // 2
     if (sample.returncode != 0 or sample.stderr_tail or not sample.pipes_drained
             or len(sample.stdout_tail) != 2 * frame_bytes):
         raise X6ImportError("could not verify the extra SDK display frame")
     differences = [abs(a - b) for a, b in zip(sample.stdout_tail[:frame_bytes], sample.stdout_tail[frame_bytes:])]
     # Allow mild codec error in a repeated frame. Two small YUV frames fit the bounded stdout buffer.
-    if sum(differences) > frame_bytes or sum(delta > 5 for delta in differences) > frame_bytes * 0.03:
+    if sum(differences) > frame_bytes or max(differences) > 12:
         raise X6ImportError("extra SDK display frame differs from the preceding frame")
+    # The global mean can hide localized changes. Compare small blocks in all three planes.
+    offset = 0
+    for plane_width, plane_height in ((width, height), (width // 2, height // 2), (width // 2, height // 2)):
+        for y in range(0, plane_height, 8):
+            for x in range(0, plane_width, 8):
+                first = offset + y * plane_width + x
+                block = sum(sum(differences[row:row + 8])
+                            for row in range(first, first + 8 * plane_width, plane_width))
+                if block > 3 * 8 * 8:
+                    raise X6ImportError("extra SDK display frame differs from the preceding frame")
+        offset += plane_width * plane_height
     target = path.with_name("trimmed.mp4")
     remux = tools.run(
-        tools.ffmpeg_argv("-xerror", "-copyts", "-i", str(path), "-map", "0:v:0", "-map", "0:a:0?",
+        tools.ffmpeg_argv("-xerror", "-copyts", "-i", str(path), "-map", "0:v:0", "-map", "0:a?",
                          "-c", "copy", "-bsf:v", f"noise=drop='eq(pts\\,{int(extra_pts)})'",
                          "-n", str(target)),
         timeout_s=remaining(), cancel_event=cancel_event,

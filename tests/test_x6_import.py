@@ -208,13 +208,30 @@ def test_master_rejects_truncated_audio_even_when_video_and_audio_start_match(tm
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("mode", ("repeated", "different", "reordered"))
+@pytest.mark.parametrize("mode", ("repeated", "different", "isolated-change", "reordered", "multiple-audio"))
 def test_sdk_extra_terminal_packet_is_removed_only_when_safe(tmp_path, tools, mode):
     step_frame = 10 if mode == "different" else 4
     frames = [bytes([16 if i < step_frame else 200]) * (320 * 160) for i in range(11)]
+    if mode == "isolated-change":
+        tail = bytearray(frames[-1])
+        for y in range(10, 27):
+            tail[y * 320 + 20:y * 320 + 37] = bytes([210] * 17)
+        frames[-1] = bytes(tail)
     video = _encode_gray_video(tools, tmp_path / "video.mp4", frames, 320, 160, F(10),
                                extra_out=["-bf", "2" if mode == "reordered" else "0"])
     expected = insta360._Input(F(10), 10, F(0), None, ColorContract("bt709", "bt709", "bt709", "tv", 8))
+    if mode == "multiple-audio":
+        output = tmp_path / "multiple-audio.mp4"
+        mux = tools.run(tools.ffmpeg_argv(
+            "-i", str(video), "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+            "-map", "0:v", "-map", "1:a", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", str(output),
+        ), timeout_s=15)
+        assert mux.returncode == 0
+        video = output
+        expected = insta360._Input(F(10), 10, F(0), (F(0), F(1)), expected.color)
+        with pytest.raises(insta360.X6ImportError, match="at most one audio track"):
+            insta360._validate_master(video, expected, 320, tools, lambda: 15, None, strip_sdk_tail=True)
+        return
     if mode != "repeated":
         diagnostic = "reordered video" if mode == "reordered" else "differs from the preceding frame"
         with pytest.raises(insta360.X6ImportError, match=diagnostic):
