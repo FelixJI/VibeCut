@@ -147,37 +147,44 @@ def _remove_sdk_tail(path, video, tools, remaining, cancel_event):
     if step.denominator != 1 or abs(extra_pts) >= 2**53:
         raise X6ImportError("SDK tail is not on an exact representable packet grid")
     seek_time = max(Fraction(0), last_source_pts * video.time_base - 1)
-    width, height = 192, 96
+    # Difference before averaging, so fine changes cannot cancel when scaled.
+    difference = (
+        f"[0:v:0]select=gte(pts\\,{int(last_source_pts)}),tblend=all_mode=difference,split=2[native][local];"
+        "[native]signalstats,metadata=mode=add:key=vibecut.stats:value=native,"
+        "metadata=mode=print:file=-[full];"
+        "[local]scale=trunc(iw/8)*2:trunc(ih/8)*2:flags=area:in_range=full:out_range=full,"
+        "signalstats,metadata=mode=add:key=vibecut.stats:value=local,metadata=mode=print:file=-[blocks]"
+    )
     sample = tools.run(
         tools.ffmpeg_argv("-xerror", "-err_detect", "explode", "-copyts",
                          "-seek_timestamp", "1", "-ss", f"{float(seek_time):.6f}", "-i", str(path),
-                         "-map", "0:v:0", "-an", "-vf",
-                         f"select=gte(pts\\,{int(last_source_pts)}),"
-                         f"scale={width}:{height}:flags=area,format=yuv420p",
-                         "-frames:v", "2", "-fps_mode", "passthrough", "-c:v", "rawvideo",
-                         "-threads", "1", "-f", "rawvideo", "-"),
+                         "-an", "-filter_complex", difference, "-map", "[full]", "-map", "[blocks]",
+                         "-frames:v:0", "1", "-frames:v:1", "1", "-f", "null", "-"),
         timeout_s=remaining(), cancel_event=cancel_event,
     )
     remaining()
-    frame_bytes = width * height * 3 // 2
-    if (sample.returncode != 0 or sample.stderr_tail or not sample.pipes_drained
-            or len(sample.stdout_tail) != 2 * frame_bytes):
+    if sample.returncode != 0 or sample.stderr_tail or not sample.pipes_drained:
         raise X6ImportError("could not verify the extra SDK display frame")
-    differences = [abs(a - b) for a, b in zip(sample.stdout_tail[:frame_bytes], sample.stdout_tail[frame_bytes:])]
-    # Allow mild codec error in a repeated frame. Two small YUV frames fit the bounded stdout buffer.
-    if sum(differences) > frame_bytes or max(differences) > 12:
+    summaries = {}
+    for record in re.split(r"(?m)^frame:", sample.stdout_tail.decode("ascii", "replace"))[1:]:
+        if not re.match(rf"0\s+pts:{int(extra_pts)}\s", record):
+            raise X6ImportError("could not verify the extra SDK display frame PTS")
+        fields = dict(line.split("=", 1) for line in record.splitlines()[1:] if "=" in line)
+        name = fields.get("vibecut.stats")
+        if name not in ("native", "local") or name in summaries:
+            raise X6ImportError("invalid SDK display frame comparison")
+        summaries[name] = fields
+    try:
+        # Full-frame statistics detect high pixel differences. 4x4 averages retain local changes.
+        averages = [float(summaries["native"][f"lavfi.signalstats.{plane}AVG"]) for plane in "YUV"]
+        peaks = [float(summaries["native"][f"lavfi.signalstats.{plane}MAX"]) for plane in "YUV"]
+        local_peaks = [float(summaries["local"][f"lavfi.signalstats.{plane}MAX"]) for plane in "YUV"]
+    except (KeyError, ValueError) as exc:
+        raise X6ImportError("incomplete SDK display frame comparison") from exc
+    if (not all(0 <= value <= 2 for value in averages)
+            or not all(0 <= value <= 64 for value in peaks)
+            or not all(0 <= value <= 24 for value in local_peaks)):
         raise X6ImportError("extra SDK display frame differs from the preceding frame")
-    # The global mean can hide localized changes. Compare small blocks in all three planes.
-    offset = 0
-    for plane_width, plane_height in ((width, height), (width // 2, height // 2), (width // 2, height // 2)):
-        for y in range(0, plane_height, 8):
-            for x in range(0, plane_width, 8):
-                first = offset + y * plane_width + x
-                block = sum(sum(differences[row:row + 8])
-                            for row in range(first, first + 8 * plane_width, plane_width))
-                if block > 3 * 8 * 8:
-                    raise X6ImportError("extra SDK display frame differs from the preceding frame")
-        offset += plane_width * plane_height
     target = path.with_name("trimmed.mp4")
     remux = tools.run(
         tools.ffmpeg_argv("-xerror", "-copyts", "-i", str(path), "-map", "0:v:0", "-map", "0:a?",

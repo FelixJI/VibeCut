@@ -215,7 +215,7 @@ def test_sdk_extra_terminal_packet_is_removed_only_when_safe(tmp_path, tools, mo
     if mode == "isolated-change":
         tail = bytearray(frames[-1])
         for y in range(10, 27):
-            tail[y * 320 + 20:y * 320 + 37] = bytes([210] * 17)
+            tail[y * 320 + 20:y * 320 + 37] = bytes([246] * 17)
         frames[-1] = bytes(tail)
     video = _encode_gray_video(tools, tmp_path / "video.mp4", frames, 320, 160, F(10),
                                extra_out=["-bf", "2" if mode == "reordered" else "0"])
@@ -243,3 +243,20 @@ def test_sdk_extra_terminal_packet_is_removed_only_when_safe(tmp_path, tools, mo
     assert (result.video.nb_frames, result.video.start_pts, result.video.fps) == (10, 0, F(10))
     with pytest.raises(insta360.X6ImportError, match="frame count"):
         insta360._validate_master(video, expected, 320, tools, lambda: 15, None)
+
+
+@requires_ffmpeg
+def test_sdk_tail_compares_local_detail_before_resizing(tmp_path, tools):
+    width, height = 3840, 1920
+    same = bytes([128]) * (width * height)
+    changed = bytearray(same)
+    # Each 20x20 area averages to the same luma as the otherwise flat frame.
+    for y in range(920, 1000):
+        for x in range(1880, 1960):
+            changed[y * width + x] = 24 if (y // 10 + x // 10) % 2 else 232
+    video = _encode_gray_video(tools, tmp_path / "detail.mp4", [same, same, bytes(changed)],
+                               width, height, F(10), extra_out=["-bf", "0", "-preset", "ultrafast"])
+    expected = insta360._Input(F(10), 2, F(0), None, ColorContract("bt709", "bt709", "bt709", "tv", 8))
+    with pytest.raises(insta360.X6ImportError, match="differs from the preceding frame"):
+        insta360._validate_master(video, expected, width, tools, lambda: 20, None, strip_sdk_tail=True)
+    assert not (tmp_path / "trimmed.mp4").exists()
