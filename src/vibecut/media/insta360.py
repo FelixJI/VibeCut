@@ -305,7 +305,7 @@ def ensure_x6_master(
     key = normalized_key(source_fingerprint=fingerprint, source_projection="x6-dual-lens",
                          tool_identity=identity + f" | SDK {SDK_VERSION}",
                          kind="canonical", color=expected.color.to_json(),
-                         config={"pipeline": "x6-sdk-v2", "width": width, "bitrate": bitrate,
+                         config={"pipeline": "x6-sdk-v3", "width": width, "bitrate": bitrate,
                                  "stitch": "optflow", "flowstate": True, "direction_lock": direction_lock,
                                  "accessory": accessory, "sdk_files": sdk_files})
     try:

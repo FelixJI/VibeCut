@@ -162,3 +162,5 @@ uv run vibecut add-x6 ./project ./originals/sample.insv ./project/master.mp4 --s
 ```
 
 使用用户本机已有的 MediaSDKTest 3.1.5 和模型目录。默认查找程序同目录下的 `models`，也可用 `--model-root` 指定。一个带两条视频轨的 X6 INSV 即可。输入须为明确标记的 BT.709/tv SDR，已验证的母版保存到指定输出目录，命令输出精简的 SDK 验证结果。宽度可用 `--master-width` 调整，超过 4096 时请求 HEVC。拼接后用实际 SDK 状态、帧 PTS、解码和音频检查验证母版，再登记工程并生成代理。启用 `--direction-lock` 时必须观察到 SDK 报告已启用。原文件和已有输出受保全检查。
+
+附件模式默认为 `--accessory auto`，由 SDK 根据输入元数据尝试识别。确定采用裸机模式时可以指定 `--accessory bare`。SDK 若在原有显示帧之后附加一帧，VibeCut 仅在该帧通过重复帧检查时去掉对应的视频包并重新验证母版。
