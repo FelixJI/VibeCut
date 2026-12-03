@@ -323,6 +323,7 @@ def probe_source(
     *,
     declared_projection: Optional[str] = None,
     timeout_s: float = PROBE_TIMEOUT_S,
+    cancel_event: Optional[threading.Event] = None,
 ) -> MediaSource:
     """Build a MediaSource for a monocular equirectangular SDR MP4/MOV."""
     path = Path(path)
@@ -331,9 +332,19 @@ def probe_source(
     if declared_projection is not None and declared_projection != "equirect":
         raise UnsupportedSourceError(f"unsupported declared projection: {declared_projection}")
 
-    fingerprint = content_fingerprint(path)
+    deadline = time.monotonic() + timeout_s
 
-    probe = _ffprobe_json(tools, path, ["-show_format", "-show_streams"])
+    def remaining():
+        _check_probe_cancel(cancel_event)
+        available = deadline - time.monotonic()
+        if available <= 0:
+            raise ProbeTimeoutError("source probe timed out")
+        return available
+
+    remaining()
+    fingerprint = content_fingerprint(path)
+    probe = _ffprobe_json(tools, path, ["-show_format", "-show_streams"],
+                          timeout_s=remaining(), cancel_event=cancel_event)
     fmt = probe.get("format", {})
     container = str(fmt.get("format_name", ""))
     if not any(c in container for c in ("mp4", "mov")):
@@ -360,7 +371,10 @@ def probe_source(
         if "dolby vision" in sd_type or "dvc c" in sd_type or sd_type.startswith("dovi"):
             raise UnsupportedSourceError("Dolby Vision side data detected; HDR-derived sources are out of scope")
         if "stereo 3d" in sd_type or "stereoscopic" in sd_type:
-            raise UnsupportedSourceError("stereoscopic 3D side data detected; only planar mono video is supported")
+            # FFprobe also uses this side-data class for explicit, non-inverted 2D.
+            if (sd.get("type") != "2D" or sd.get("inverted") != 0
+                    or sd.get("view") not in (None, "packed")):
+                raise UnsupportedSourceError("stereoscopic 3D side data detected; only planar mono video is supported")
 
     time_base = parse_frac(vs.get("time_base") or "0", name="time_base")
     if time_base <= 0:
@@ -368,9 +382,11 @@ def probe_source(
     avg_rate = parse_frac(vs.get("avg_frame_rate") or "0", name="avg_frame_rate")
 
     # frame timing verified from real packet PTS (not rate metadata alone)
-    packet_pts = _video_packet_pts(tools, path, int(vs["index"]))
+    packet_pts = _video_packet_pts(tools, path, int(vs["index"]), timeout_s=remaining(),
+                                   cancel_event=cancel_event)
     stream_start_pts = int(vs["start_pts"]) if vs.get("start_pts") not in (None, "N/A") else None
-    first_display_pts, exact_fps = _verify_cfr(packet_pts, time_base, avg_rate, stream_start_pts)
+    first_display_pts, exact_fps = _verify_cfr(packet_pts, time_base, avg_rate, stream_start_pts,
+                                              cancel_event=cancel_event, timeout_s=remaining())
 
     color = _check_color(vs)
 
@@ -414,8 +430,10 @@ def probe_source(
         nb_frames=len(packet_pts),
     )
 
+    remaining()
     if content_fingerprint(path) != fingerprint:
         raise ProbeError(f"source changed while probing: {path}")
+    remaining()
     origin = Fraction(0)
     raw_start = fmt.get("start_time")
     if raw_start not in (None, "N/A", "-"):
@@ -472,12 +490,14 @@ def validate_output(
     expect_audio: bool,
     tolerance_frames: float = 1.0,
     timeout_s: float = PROBE_TIMEOUT_S,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, Any]:
     """Probe a rendered artifact and assert the export contract.
 
     Must pass before an artifact is committed or a success event published.
     """
-    probe = _ffprobe_json(tools, path, ["-show_format", "-show_streams"])
+    probe = _ffprobe_json(tools, path, ["-show_format", "-show_streams"],
+                          timeout_s=timeout_s, cancel_event=cancel_event)
     streams = probe.get("streams", [])
     video = [s for s in streams if s.get("codec_type") == "video"]
     audio = [s for s in streams if s.get("codec_type") == "audio"]

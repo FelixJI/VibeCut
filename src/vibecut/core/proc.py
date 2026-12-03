@@ -208,6 +208,7 @@ def run_bounded(
     pipe_join_s: float = 2.0,
     hard_kill_after_s: float = 3.0,
     stdout_file: Optional[BinaryIO] = None,
+    stderr_file: Optional[BinaryIO] = None,
 ) -> ProcResult:
     """Run ``argv`` with bounded lifetime, bounded pipe memory and tree kill.
 
@@ -216,6 +217,7 @@ def run_bounded(
     Descendants are reclaimed even if the direct child has already exited.
     ``stdout_file`` redirects large output to a caller-owned binary file;
     its handle remains caller-owned and stdout_tail is empty in that mode.
+    stderr_file works the same way for standard error.
     """
     argv = tuple(str(a) for a in argv)
     if not argv:
@@ -230,7 +232,7 @@ def run_bounded(
         raise ProcessError("tail_limit must be a non-negative integer")
     popen_kwargs: dict = dict(
         stdout=stdout_file if stdout_file is not None else subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=stderr_file if stderr_file is not None else subprocess.PIPE,
         stdin=subprocess.DEVNULL,
         cwd=cwd,
         env=dict(env) if env is not None else None,
