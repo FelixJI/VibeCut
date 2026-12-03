@@ -62,11 +62,15 @@ def build_sequence_argv(sources, plan: SequencePlan, config, tmp_out: Path, dire
         frames = int(clip.duration_rel * plan.project_fps)
         commands = directory / f"camera-{i}.txt"
         with commands.open("w", encoding="utf-8", newline="\n") as fh:
+            previous_opts = None
             for n in range(frames):
                 check_preparation()
                 t = Fraction(n) / plan.project_fps
                 view = clip.path.evaluate(clip.cut_in_rel + t)
                 opts = v360_args(view, config.out_width, config.out_height)
+                if opts == previous_opts:
+                    continue  # The filter holds the last absolute orientation and FOV.
+                previous_opts = opts
                 # reset_rot=1 makes each command an absolute orientation; rorder is initialization-only.
                 fh.write(_dec(t) + " " + ", ".join(f"v360@cam{i} {k} {opts[k]}" for k in ("yaw", "pitch", "roll", "h_fov", "v_fov")) + ";\n")
         check_preparation()

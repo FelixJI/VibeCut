@@ -37,6 +37,25 @@ def test_dense_camera_lookup_does_not_scan_all_keys():
     print("DENSE_LOOKUP_EVIDENCE comparisons",CountedTime.comparisons,"queries",3600)
 
 
+def test_held_camera_emits_only_changes_and_resets_for_each_clip(tmp_path):
+    from types import SimpleNamespace
+    from vibecut.render.dynamic import build_sequence_argv
+
+    a, b = CameraView(), CameraView(h_fov_deg=60)
+    cuts = (F(1, 3), F(2, 3))
+    camera = path("asset", F(1), keys=((F(0), a), (cuts[0], b), (cuts[1], a), (F(1), a)), cuts=cuts)
+    clip = SequenceClip("asset", F(0), F(1), camera)
+    plan = SequencePlan((clip, clip), F(30), audio=False)
+    source = SimpleNamespace(path="synthetic.mp4", video=SimpleNamespace(index=0), audio=None,
+                             cut_window_absolute=lambda start, end: (start, end))
+    build_sequence_argv({"asset": source}, plan, StaticRenderConfig(), tmp_path / "out.mp4", tmp_path)
+    for i in range(2):
+        lines = (tmp_path / f"camera-{i}.txt").read_text().splitlines()
+        assert [line.split()[0] for line in lines] == ["0.000000", "0.333333", "0.666666"]
+        for line, fov in zip(lines, (90, 60, 90), strict=True):
+            assert f"v360@cam{i} h_fov {fov:.6f}," in line
+
+
 @pytest.mark.parametrize("mode",["cancel","timeout"])
 def test_command_preparation_is_interruptible_after_it_started(tmp_path,monkeypatch,mode):
     from types import SimpleNamespace
