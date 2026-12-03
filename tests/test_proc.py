@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 import pytest
+from conftest import expire_process_timeout_when_ready
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -145,7 +146,7 @@ def test_argv_only_no_shell():
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-def test_fast_spawn_tree_cleanup_preserves_unrelated_process(tmp_path, cancel):
+def test_fast_spawn_tree_cleanup_preserves_unrelated_process(tmp_path, monkeypatch, cancel):
     unrelated = subprocess.Popen([PY, "-c", "import time; time.sleep(60)"])
     pidfile = tmp_path / "owned.pid"
     script = (
@@ -159,6 +160,7 @@ def test_fast_spawn_tree_cleanup_preserves_unrelated_process(tmp_path, cancel):
     )
     event = threading.Event()
     watcher = None
+    timeout_s = 5
     try:
         if cancel:
             def cancel_after_spawn():
@@ -168,8 +170,10 @@ def test_fast_spawn_tree_cleanup_preserves_unrelated_process(tmp_path, cancel):
                 event.set()
             watcher = threading.Thread(target=cancel_after_spawn)
             watcher.start()
+        else:
+            expire_process_timeout_when_ready(monkeypatch, pidfile, timeout_s)
         started = time.monotonic()
-        res = run_bounded([PY, "-c", script], timeout_s=5 if cancel else 0.8,
+        res = run_bounded([PY, "-c", script], timeout_s=timeout_s,
                           cancel_event=event)
         assert time.monotonic() - started < 10
         assert res.killed and res.returncode is not None
