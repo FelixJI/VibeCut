@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import threading
 import time
 from fractions import Fraction
@@ -48,8 +49,8 @@ SELECT_PROMPT_VERSION = "select-v3-image-evidence"
 SELECTION_ALGORITHM_VERSION = "consume-evidenced-union-v2"
 
 _CHAT_PATH = "/v1/chat/completions"
-_OOM_MARKERS = ("out of memory", "oom", "not enough memory")
-_NO_VISION_MARKERS = ("image", "vision", "multimodal")
+_OOM_MESSAGE = re.compile(r"\b(?:oom|out of memory|not enough memory)\b")
+_NO_VISION_MARKERS = ("image input", "images", "vision", "multimodal")
 
 
 def _obj(props: dict, required: list[str]) -> dict:
@@ -279,12 +280,12 @@ class ModelClient:
             elif err is not None:
                 message = str(err)
         low = message.lower()
-        if any(marker in low for marker in _OOM_MARKERS):
+        if _OOM_MESSAGE.search(low.replace("_", " ")):
             return ModelOOMError(f"model server OOM: {message[:200]}")
         if any(marker in low for marker in _NO_VISION_MARKERS) and any(
-            w in low for w in ("not support", "unsupported", "does not", "unable", "invalid")
+            w in low for w in ("not support", "unsupported", "does not accept")
         ):
-            return NoVisionError(f"model rejected image input: {message[:200]}")
+            return NoVisionError(f"model rejected image input: {message[:200]}", stage="model-request")
         return ModelAPIError(f"chat completions http {code}: {message[:200]}", code="api-error")
 
     @staticmethod
