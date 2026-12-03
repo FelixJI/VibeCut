@@ -76,8 +76,8 @@ def _extract_terms_after(text: str, prefixes: tuple[str, ...]) -> tuple[str, ...
     for prefix in prefixes:
         idx = text.find(prefix)
         while idx >= 0:
-            rest = text[idx + len(prefix):]
-            term = _SPLIT_RE.split(rest, maxsplit=1)[0].strip("：:!?！？的与和及 ")
+            rest = text[idx + len(prefix):].lstrip(" \t\u3000：:")
+            term = _SPLIT_RE.split(rest, maxsplit=1)[0].strip("：:!?！？")
             if term and len(term) <= MAX_TERM_LEN and term not in terms:
                 terms.append(term)
             if len(terms) >= MAX_TERMS:

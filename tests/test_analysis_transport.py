@@ -11,7 +11,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from analysis_offline_server import OfflineLM
 
-from vibecut.analysis.errors import AIUnavailableError, EndpointError, ModelCancelledError, ModelTimeoutError
+from vibecut.analysis.errors import (
+    AIUnavailableError,
+    EndpointError,
+    ModelAPIError,
+    ModelCancelledError,
+    ModelTimeoutError,
+)
 from vibecut.analysis.transport import LoopbackTransport, validate_endpoint
 
 
@@ -154,3 +160,43 @@ def test_post_is_not_repeated_after_request_reset(monkeypatch):
         assert len(attempts) == 1
     finally:
         lm.stop()
+
+
+# -- Issue #22: truncated Content-Length bodies and explicit port 0 --------------
+
+
+def test_truncated_content_length_is_connection_error_even_with_json_prefix():
+    lm = OfflineLM().start()
+    try:
+        # The server declares 4096 bytes, sends a *complete* JSON document, then closes.
+        lm.chat_script.append({"raw": '{"selections": []}', "content_length": 4096})
+        t = LoopbackTransport(lm.base_url, request_timeout_s=5.0)
+        with pytest.raises(ModelAPIError) as exc:
+            t.post_json("/v1/chat/completions", {"messages": []})
+        assert exc.value.code == "connection-error"
+        assert len(lm.chat_calls) == 1  # an accepted POST is never repeated
+    finally:
+        lm.stop()
+
+
+@pytest.mark.parametrize("label, script, expected_body", [
+    ("complete", {"raw": '{"selections": []}'}, b'{"selections": []}'),
+    ("zero-length-body", {"raw": ""}, b""),
+    ("undeclared-length", {"raw": '{"selections": []}', "content_length": None}, b'{"selections": []}'),
+])
+def test_complete_responses_are_not_misjudged_as_truncation(label, script, expected_body):
+    lm = OfflineLM().start()
+    try:
+        lm.chat_script.append(dict(script))
+        status, _headers, body = LoopbackTransport(lm.base_url, request_timeout_s=5.0).request(
+            "POST", "/v1/chat/completions", b"{}")
+        assert (status, body) == (200, expected_body)
+    finally:
+        lm.stop()
+
+
+def test_explicit_port_zero_is_bad_port():
+    # Regression: port 0 passed validation and the falsy port fell back to 80.
+    with pytest.raises(EndpointError) as exc:
+        LoopbackTransport("http://127.0.0.1:0")
+    assert exc.value.code == "bad-port"
