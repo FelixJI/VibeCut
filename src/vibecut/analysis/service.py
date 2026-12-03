@@ -149,14 +149,13 @@ def analyze(
 
         with _StageTimer(metering, "asset"):
             if asset is None:
+                from vibecut.media.probe import ArtifactValidationError, ProbeError
                 from vibecut.media.proxy import ensure_proxy
                 from vibecut.render.static import ExportError
 
                 try:
                     asset = ensure_proxy(source, tools, cache, cancel_event=cancel_event)
-                except ModelCancelledError:
-                    raise
-                except (ExportError, OSError) as exc:
+                except (ExportError, ArtifactValidationError, ProbeError, OSError) as exc:
                     if cancel_event.is_set():
                         raise ModelCancelledError("cancelled while preparing proxy") from exc
                     raise ExtractionError(f"proxy unavailable: {exc}") from exc
