@@ -32,6 +32,56 @@ def test_version_and_help(capsys):
     assert exc.value.code == 0
 
 
+@requires_ffmpeg
+def test_export_reports_committed_file_when_job_save_fails(tools, tmp_path, monkeypatch, capsys):
+    from vibecut.core import project as project_module
+
+    project_dir = tmp_path / "project"
+    assert run_cli(monkeypatch, tmp_path, "init", project_dir) == 0
+    src = make_marker_equirect(tools, tmp_path / "pano.mp4", yaw_deg=0, pitch_deg=0)
+    requested = tmp_path / "movie.mp4"
+    requested.write_bytes(b"previous export")
+    write = project_module.write_json_atomic
+
+    def fail_job_save(path, payload):
+        if any(job["status"] == "succeeded" for job in payload["jobs"]):
+            raise OSError("disk full while saving project")
+        write(path, payload)
+
+    monkeypatch.setattr(project_module, "write_json_atomic", fail_job_save)
+    rc = run_cli(monkeypatch, tmp_path, "export", project_dir, src, requested,
+                 "--projection", "equirect", "--unique-suffix")
+    committed = tmp_path / "movie-1.mp4"
+    assert rc == 4
+    assert committed.is_file() and requested.read_bytes() == b"previous export"
+    assert project_module.Project.load(project_dir / project_module.PROJECT_FILENAME).jobs == []
+    error = capsys.readouterr().err
+    assert str(committed) in error and "disk full while saving project" in error
+    assert "render failed" not in error
+
+
+@pytest.mark.parametrize(("status", "error", "expected_code"), [
+    ("cancelled", None, 4),
+    ("failed", "OutputExistsError: busy", 5),
+])
+def test_job_save_conflict_preserves_render_diagnostic(tmp_path, monkeypatch, capsys, status, error, expected_code):
+    from vibecut.cli import _record_result
+    from vibecut.core.project import Project, StaleRevisionError
+    from vibecut.render.static import RenderResult
+
+    project = Project.create(tmp_path)
+    project.save()
+
+    def reject_save():
+        raise StaleRevisionError("project revision changed")
+
+    monkeypatch.setattr(project, "save", reject_save)
+    result = RenderResult("job", status, error=error)
+    assert _record_result(project, result, result.job_id) == expected_code
+    stderr = capsys.readouterr().err
+    assert "project revision changed" in stderr and (error or "cancelled") in stderr
+
+
 def test_missing_tools_reports_exit_3(tmp_path, monkeypatch):
     monkeypatch.setenv("VIBECUT_FFMPEG", str(tmp_path / "nonexistent-ffmpeg"))
     rc = run_cli(monkeypatch, tmp_path, "inspect", str(tmp_path / "whatever.mp4"))
@@ -60,7 +110,7 @@ def test_full_static_export_flow(tools, tmp_path, monkeypatch):
     assert run_cli(monkeypatch, tmp_path, "add-source", proj_dir, src, "--projection", "equirect") == 0
 
     rc = run_cli(monkeypatch, tmp_path, "export", proj_dir, src, out,
-                 "--projection", "equirect", "--yaw", "90", "--hfov", "90")
+                 "--projection", "equirect", "--yaw", "90", "--hfov", "90", "--in", "0", "--timeout", "60")
     assert rc == 0, f"export failed with exit {rc}"
     assert out.is_file()
 
@@ -169,3 +219,33 @@ sys.exit(main(["export", {str(project.path)!r}, {str(src)!r},
     finally:
         stdout, stderr = owner.communicate(timeout=15)
     assert owner.returncode == 4, (stdout, stderr)
+
+
+@pytest.mark.parametrize("argv", [
+    ["init", "proj", "--fps", "1/0"],
+    ["init", "proj", "--fps", "0"],
+    ["export", "proj", "src.mp4", "out.mp4", "--fps", "-1"],
+    ["export", "proj", "src.mp4", "out.mp4", "--in", "1/0"],
+    ["export", "proj", "src.mp4", "out.mp4", "--out", "0/0"],
+    ["analyze", "proj", "src.mp4", "--focus", "人物", "--target-duration", "1/0"],
+    ["export", "proj", "src.mp4", "out.mp4", "--timeout", "0"],
+    ["render-sequence", "proj", "seq.json", "out.mp4", "--timeout", "-5"],
+    ["analyze", "proj", "src.mp4", "--focus", "人物", "--timeout", "nan"],
+    ["export", "proj", "src.mp4", "out.mp4", "--timeout", "inf"],
+], ids=lambda argv: "=".join(argv[-2:]))
+def test_invalid_numeric_option_is_usage_error(monkeypatch, tmp_path, capsys, argv):
+    option, value = argv[-2:]
+    with pytest.raises(SystemExit) as exc:
+        run_cli(monkeypatch, tmp_path, *argv)
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err.startswith("usage: vibecut")
+    diagnostic = captured.err.split("error: ", 1)[-1]
+    assert option in diagnostic and value in diagnostic
+    assert list(tmp_path.iterdir()) == []  # rejected before any handler: nothing created
+
+
+def test_init_accepts_exact_rational_fps(monkeypatch, tmp_path):
+    assert run_cli(monkeypatch, tmp_path, "init", "proj", "--fps", "60000/1001") == 0
+    payload = json.loads((tmp_path / "proj" / "vibecut.project.json").read_text(encoding="utf-8"))
+    assert payload["fps"] == "60000/1001"
