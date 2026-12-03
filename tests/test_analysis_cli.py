@@ -26,16 +26,25 @@ def test_analyze_help_lists_options():
     assert exc.value.code == 0
 
 
-def test_analyze_rejects_public_endpoint(monkeypatch, tmp_path):
+def test_analyze_rejects_public_endpoint(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tmp_path / "missing-ffmpeg"))
     rc = run_cli(monkeypatch, tmp_path, "analyze", tmp_path / "nope", tmp_path / "x.mp4",
                  "--focus", "人物优先", "--endpoint", "http://8.8.8.8:1234")
     assert rc == 2  # usage: non-loopback endpoint rejected before any connection
+    assert "loopback" in capsys.readouterr().err
 
 
-def test_analyze_rejects_bad_focus(monkeypatch, tmp_path):
+def test_analyze_rejects_bad_focus(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tmp_path / "missing-ffmpeg"))
     rc = run_cli(monkeypatch, tmp_path, "analyze", tmp_path / "nope", tmp_path / "x.mp4",
                  "--focus", "   ")
     assert rc == 2
+    assert "--focus" in capsys.readouterr().err
+
+
+def test_analyze_valid_arguments_require_media_tools(monkeypatch, tmp_path):
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tmp_path / "missing-ffmpeg"))
+    assert run_cli(monkeypatch, tmp_path, "analyze", "project", "input.mp4", "--focus", "人物") == 3
 
 
 @requires_ffmpeg
@@ -116,6 +125,58 @@ def test_noclobber_link_failure_never_exposes_partial_json(tmp_path, monkeypatch
         _write_result_noclobber(out, {"complete": True})
     assert not out.exists()
     assert not list(tmp_path.iterdir())
+
+
+def _deny_temp_unlink(monkeypatch, reason: str) -> None:
+    real_unlink = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self.suffix == ".tmp":
+            raise PermissionError(reason)
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+
+def _leftover_warning(tmp_path, capsys, keep) -> str:
+    """stderr must name the one leftover temp file so the user can remove it."""
+    leftover, = [p for p in tmp_path.iterdir() if p != keep]
+    err = capsys.readouterr().err
+    assert leftover.name in err
+    return err
+
+
+def test_noclobber_temp_cleanup_failure_keeps_published_result(tmp_path, monkeypatch, capsys):
+    from vibecut.cli import _write_result_noclobber
+    out = tmp_path / "result.json"
+    _deny_temp_unlink(monkeypatch, "temp file locked")
+    assert _write_result_noclobber(out, {"complete": True}) is True
+    assert json.loads(out.read_text(encoding="utf-8")) == {"complete": True}
+    assert "temp file locked" in _leftover_warning(tmp_path, capsys, out)
+
+
+def test_noclobber_temp_cleanup_failure_keeps_conflict(tmp_path, monkeypatch, capsys):
+    from vibecut.cli import _write_result_noclobber
+    out = tmp_path / "result.json"
+    out.write_text("original", encoding="utf-8")
+    _deny_temp_unlink(monkeypatch, "temp file locked")
+    assert _write_result_noclobber(out, {"complete": True}) is False
+    assert out.read_text(encoding="utf-8") == "original"
+    assert "temp file locked" in _leftover_warning(tmp_path, capsys, out)
+
+
+def test_noclobber_temp_cleanup_failure_keeps_link_error(tmp_path, monkeypatch, capsys):
+    import os
+    from vibecut.cli import _write_result_noclobber
+    out = tmp_path / "result.json"
+    def fail(*args):
+        raise PermissionError("filesystem denies atomic publication")
+    monkeypatch.setattr(os, "link", fail)
+    _deny_temp_unlink(monkeypatch, "temp file locked")
+    with pytest.raises(PermissionError, match="filesystem denies atomic publication"):
+        _write_result_noclobber(out, {"complete": True})
+    assert not out.exists()
+    assert "temp file locked" in _leftover_warning(tmp_path, capsys, out)
 
 
 def test_analysis_holds_project_lock_and_rejects_stale_delivery(tmp_path, monkeypatch):

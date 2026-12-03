@@ -17,6 +17,7 @@ artifact is ever committed and no success event is emitted.
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import tempfile
@@ -33,7 +34,7 @@ from vibecut.core.sequence import SequencePlan
 from vibecut.core.geometry import v360_filter
 from vibecut.core.proc import run_bounded
 from vibecut.media.ffmpeg import FFmpegTools
-from vibecut.media.probe import ArtifactValidationError, content_fingerprint, validate_output
+from vibecut.media.probe import ArtifactValidationError, ProbeCancelledError, ProbeError, ProbeTimeoutError, content_fingerprint, validate_output
 
 
 class ExportError(RuntimeError):
@@ -114,6 +115,13 @@ def _no_free_name(final: Path) -> OutputExistsError:
     )
 
 
+def _remove_temp_artifact(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logging.getLogger(__name__).warning("Could not remove temporary artifact %s: %s", path, exc)
+
+
 def commit_artifact(tmp: Path, final: Path) -> Path:
     """No-clobber commit via hard link.
 
@@ -131,7 +139,8 @@ def commit_artifact(tmp: Path, final: Path) -> Path:
             f"atomic no-clobber commit unavailable on this filesystem ({exc}); "
             "refusing to risk overwriting an existing artifact"
         ) from exc
-    tmp.unlink(missing_ok=True)
+    # The final name is already published. A busy temporary link is only a cleanup error.
+    _remove_temp_artifact(tmp)
     return final
 
 
@@ -225,6 +234,35 @@ def render_config_identity(config: StaticRenderConfig, plan: EditPlan | Sequence
     }
 
 
+def _check_cached_preview(payload: Path, validate, decode_to_eof) -> tuple[str, str]:
+    """Probe and decode the immutable input only after its remuxed output failed."""
+    probe_note = ""
+    try:
+        validate(payload)
+    except (ProbeTimeoutError, ProbeCancelledError) as exc:
+        return "cache-unverified", str(exc)
+    except ArtifactValidationError as exc:
+        return "cache-corrupt", f"{type(exc).__name__}: {exc}"
+    except ProbeError as exc:  # ambiguous: bad media or a probe that could not open it - the decode decides
+        probe_note = f"probe: {exc}; "
+    except Exception as exc:
+        return "cache-unverified", f"payload probe did not run: {exc}"
+    try:
+        decoded = decode_to_eof(payload)
+    except Exception as exc:
+        return "cache-unverified", f"payload decode did not run: {exc}"
+    if decoded.cancelled or decoded.timed_out:
+        return "cache-unverified", "payload decode " + ("cancelled" if decoded.cancelled else "timed out")
+    if decoded.returncode != 0 or decoded.stderr_tail.strip():
+        diagnostic = decoded.stderr_tail.decode("utf-8", "replace").strip()
+        # FFmpeg also exits nonzero for filesystem and runtime failures. Evict
+        # only for explicit MP4/H.264 or invalid-input diagnostics.
+        media_errors = ("invalid data found when processing input", "invalid nal unit size", "moov atom not found")
+        event = "cache-corrupt" if any(error in diagnostic.lower() for error in media_errors) else "cache-unverified"
+        return event, probe_note + "cached payload did not completely decode: " + diagnostic[-400:]
+    return ("cache-kept" if not probe_note else "cache-unverified"), probe_note + f"all streams to EOF seconds={decoded.duration_s:.4f}"
+
+
 def render_static(
     plan: EditPlan | SequencePlan,
     source: MediaSource | dict[str, MediaSource],
@@ -241,16 +279,10 @@ def render_static(
     job_id = job_id or uuid.uuid4().hex
     events: list[tuple[str, str]] = []
     cache_key = None
-    cache_hit = False
 
     def _fail(err: Exception, status: str = "failed") -> RenderResult:
         if cancel_event is not None and cancel_event.is_set():
             status = "cancelled"
-        if status == "failed" and cache_hit and cache is not None and cache_key is not None:
-            try:
-                cache.invalidate(cache_key)
-            except OSError:
-                pass
         events.append((status, str(err)))
         return RenderResult(job_id=job_id, status=status, error=f"{type(err).__name__}: {err}", events=tuple(events))
 
@@ -305,9 +337,74 @@ def render_static(
     except OSError as exc:
         return _fail(ExportError(f"cannot exclusively create temp artifact: {exc}"))
     command_dir = None
+    final = None
     try:
+        # Artifact acceptance bar, shared by the output and - on demand - the cached payload.
+        def _validate(path: Path) -> None:
+            validate_output(
+                path,
+                tools,
+                expected_width=config.out_width,
+                expected_height=config.out_height,
+                expected_fps=plan.project_fps,
+                expected_duration_s=float(plan.duration_rel),
+                expect_audio=plan.audio if dynamic else plan.audio and source.audio is not None,
+            )
+
+        def _decode_to_eof(path: Path):
+            # ffmpeg_argv pins -loglevel error, so any stderr line is error-level evidence
+            return tools.run(tools.ffmpeg_argv("-xerror", "-err_detect", "explode", "-i", str(path),
+                                               "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"),
+                             timeout_s=config.timeout_s, cancel_event=cancel_event)
+
+        # cache key: source content + tool + render config + colour contract (never edit revision).
+        # The tool identity (one -version run per executable) is read exactly once per render.
+        cached_payload: Optional[Path] = None
+        if cache is not None:
+            tool_identity = tools.identity()
+            nkeys = [normalized_key(
+                source_fingerprint=item.content_fingerprint,
+                source_projection=item.projection,
+                tool_identity=tool_identity,
+                kind="none",
+                config={"space": "canonical-equirect-mono", "stabilization_provenance": item.stabilization_provenance},
+                color=item.color.to_json(),
+            ) for item in sources.values()]
+            cache_key = render_key(normalized="|".join(nkeys), config_identity=render_config_identity(config, plan))
+            if dynamic and config.preview:
+                hit = cache.get(cache_key)
+                if hit is not None and hit[1] is not None:
+                    cached_payload = hit[1]
+
+        def _fail_hot(err: Exception) -> RenderResult:
+            """Remux/validate/decode failed: blame the cache only on proof, never guess."""
+            if cancel_event is not None and cancel_event.is_set():
+                return _fail(err, "cancelled")
+            if cached_payload is not None:
+                verdict, detail = _check_cached_preview(cached_payload, _validate, _decode_to_eof)
+                if verdict == "cache-corrupt":
+                    reason = "cancellation arrived" if cancel_event is not None and cancel_event.is_set() else None
+                    if reason is None:
+                        try:
+                            # Only this proven-bad payload goes: a newer generation published under the
+                            # same key is never touched, and a stale manifest is just a miss (overwritten next).
+                            cached_payload.unlink()
+                        except OSError as exc:
+                            reason = f"removal failed: {exc}"
+                    if reason is not None:
+                        verdict, detail = "cache-unverified", f"payload appears defective ({detail}) but {reason}; entry kept"
+                events.append((verdict, detail))
+            return _fail(err)
+
         nvdec = nvenc = False
-        if dynamic:
+        if cached_payload is not None:
+            # Hot path: remux an immutable cached preview through the same bounded/validated
+            # transaction - no backend probes, command directory or per-frame compilation.
+            argv = tools.ffmpeg_argv("-xerror", "-i", str(cached_payload), "-map", "0", "-c", "copy",
+                                     "-map_metadata", "-1", "-movflags", "+faststart", "-f", "mp4", "-y", str(tmp_out))
+            events.append(("cache-hit", cache_key))
+            events.append(("backend", "cached-preview remux=cpu-copy; no projection/encoding"))
+        elif dynamic:
             from vibecut.render.dynamic import build_sequence_argv, probe_backends
             command_dir = tempfile.TemporaryDirectory(prefix=".vibecut-camera-", dir=out_path.parent)
             if config.backend == "auto":
@@ -317,29 +414,6 @@ def render_static(
             argv = tools.ffmpeg_argv(*build_sequence_argv(sources, plan, config, tmp_out, Path(command_dir.name), nvdec=nvdec, nvenc=nvenc, cancel_event=cancel_event))
         else:
             argv = tools.ffmpeg_argv(*build_ffmpeg_argv(source, plan, config, tmp_out))
-
-        # cache key: source content + tool + render config + colour contract (never edit revision)
-        cache_key: Optional[str] = None
-        if cache is not None:
-            nkeys = [normalized_key(
-                source_fingerprint=item.content_fingerprint,
-                source_projection=item.projection,
-                tool_identity=tools.identity(),
-                kind="none",
-                config={"space": "canonical-equirect-mono", "stabilization_provenance": item.stabilization_provenance},
-                color=item.color.to_json(),
-            ) for item in sources.values()]
-            cache_key = render_key(normalized="|".join(nkeys), config_identity=render_config_identity(config, plan))
-            if dynamic and config.preview:
-                hit = cache.get(cache_key)
-                if hit is not None and hit[1] is not None:
-                    # Remux an immutable cached preview through the same bounded/validated transaction.
-                    argv = tools.ffmpeg_argv("-xerror", "-i", str(hit[1]), "-map", "0", "-c", "copy",
-                                             "-map_metadata", "-1", "-f", "mp4", "-y", str(tmp_out))
-                    nvdec = nvenc = False
-                    cache_hit = True
-                    events.append(("cache-hit", cache_key))
-                    events.append(("backend", "cached-preview remux=cpu-copy; no projection/encoding"))
 
         # 3-4. run and wait for the REAL process exit
         res = tools.run(argv, timeout_s=config.timeout_s, cancel_event=cancel_event)
@@ -354,10 +428,12 @@ def render_static(
         # ffmpeg_argv pins -loglevel error, so any stderr line is error-level
         # evidence: some builds (6.1.x) exit rc=0 after decoder errors.
         tail = res.stderr_tail.decode("utf-8", "replace").strip()[-800:]
-        if res.timed_out or res.returncode != 0 or tail:
-            return _fail(ArtifactProcessError(f"ffmpeg exited rc={res.returncode}: {tail}"))
+        if res.timed_out:  # a deadline is no evidence about the cache: no attribution
+            return _fail(ArtifactProcessError(f"ffmpeg timed out after {config.timeout_s}s"))
+        if res.returncode != 0 or tail:
+            return _fail_hot(ArtifactProcessError(f"ffmpeg exited rc={res.returncode}: {tail}"))
         if not tmp_out.exists():
-            return _fail(ArtifactProcessError("ffmpeg exited 0 but no artifact was produced"))
+            return _fail_hot(ArtifactProcessError("ffmpeg exited 0 but no artifact was produced"))
         events.append(("process-exit", f"rc=0 duration={res.duration_s:.2f}s"))
 
         # cancellation between exit and validation must not publish success
@@ -367,30 +443,20 @@ def render_static(
 
         # 5. probe-validate BEFORE any commit
         try:
-            validate_output(
-                tmp_out,
-                tools,
-                expected_width=config.out_width,
-                expected_height=config.out_height,
-                expected_fps=plan.project_fps,
-                expected_duration_s=float(plan.duration_rel),
-                expect_audio=plan.audio if dynamic else plan.audio and source.audio is not None,
-            )
+            _validate(tmp_out)
         except ArtifactValidationError as exc:
-            if dynamic and config.preview and cache is not None and cache_key is not None:
-                cache.invalidate(cache_key)
-            return _fail(exc)
+            return _fail_hot(exc)
         except Exception as exc:  # probe infrastructure failure - still a clean abort
             return _fail(ExportError(f"validation did not run cleanly: {exc}"))
         events.append(("validated", "probe contract ok"))
 
-        decoded = tools.run(tools.ffmpeg_argv("-xerror", "-err_detect", "explode", "-i", str(tmp_out),
-                                             "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"),
-                            timeout_s=config.timeout_s, cancel_event=cancel_event)
+        decoded = _decode_to_eof(tmp_out)
         if decoded.cancelled:
             return _fail(ExportError("cancelled during complete output decode"), "cancelled")
-        if decoded.returncode != 0 or decoded.timed_out or decoded.stderr_tail.strip():
-            return _fail(ArtifactProcessError("output did not completely decode: " + decoded.stderr_tail.decode("utf-8", "replace")[-800:]))
+        if decoded.timed_out:  # a deadline is no evidence about the cache: no attribution
+            return _fail(ArtifactProcessError(f"output decode timed out after {config.timeout_s}s"))
+        if decoded.returncode != 0 or decoded.stderr_tail.strip():
+            return _fail_hot(ArtifactProcessError("output did not completely decode: " + decoded.stderr_tail.decode("utf-8", "replace")[-800:]))
         events.append(("decoded", f"all streams to EOF seconds={decoded.duration_s:.4f}"))
 
         # 6. source immutability (post)
@@ -408,6 +474,8 @@ def render_static(
             final = (_commit_unique(tmp_out, out_path, cancel_event=cancel_event) if on_exists == "unique"
                      else commit_artifact(tmp_out, out_path))
         except (OutputExistsError, ExportError) as exc:
+            if cached_payload is not None:
+                events.append(("cache-kept", "cached preview validated and decoded; commit failed on the output side"))
             return _fail(exc)
         if final is None:  # cancelled between candidate commits
             events.append(("cancelled", "before unique commit retry"))
@@ -417,7 +485,7 @@ def render_static(
         events.append(("committed", str(final)))
 
         # 8. Fresh renders publish a cache generation; hits retain the immutable manifest/payload.
-        if cache is not None and cache_key is not None and not cache_hit:
+        if cache is not None and cache_key is not None and cached_payload is None:
             try:
                 cache.put_atomic(
                     cache_key,
@@ -432,6 +500,10 @@ def render_static(
     except Exception as exc:
         return _fail(exc)
     finally:
-        tmp_out.unlink(missing_ok=True)
+        if final is None:
+            _remove_temp_artifact(tmp_out)
         if command_dir is not None:
-            command_dir.cleanup()
+            try:
+                command_dir.cleanup()
+            except OSError as exc:
+                logging.getLogger(__name__).warning("Could not remove camera directory %s: %s", command_dir.name, exc)

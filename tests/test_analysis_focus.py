@@ -28,6 +28,18 @@ def test_scenery_priority_minutes():
     assert f.exclude_terms == ("游客",)
 
 
+def test_spaced_preferences_preserve_names():
+    focus = parse_focus("重点拍： 和平广场，排除 和平饭店")
+    assert focus.include_terms == ("和平广场",)
+    assert focus.exclude_terms == ("和平饭店",)
+
+
+def test_empty_preference_stops_at_clause_boundary():
+    focus = parse_focus("包含： ；排除：\t夜景")
+    assert focus.include_terms == ()
+    assert focus.exclude_terms == ("夜景",)
+
+
 def test_explicit_args_win():
     f = parse_focus("人物优先 剪出45秒", priority="scenery", target_duration_s=Fraction(10))
     assert f.priority == "scenery"
