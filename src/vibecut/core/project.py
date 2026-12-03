@@ -58,6 +58,16 @@ class ProjectLockedError(ProjectError):
     pass
 
 
+def _load_sources(records: list[dict[str, Any]]) -> dict[str, MediaSource]:
+    sources: dict[str, MediaSource] = {}
+    for record in records:
+        source = MediaSource.from_json(record)
+        existing = sources.setdefault(source.source_id, source)
+        if existing != source:
+            raise ValueError(f"conflicting source records for {source.source_id!r}")
+    return sources
+
+
 class Project:
     """In-memory view of a project file; mutations are saved via :meth:`save`."""
 
@@ -121,7 +131,7 @@ class Project:
                 project_id=raw["project_id"],
                 revision=raw["revision"],
                 fps=parse_frac(raw["fps"], name="fps"),
-                sources={s["source_id"]: MediaSource.from_json(s) for s in raw.get("sources", [])},
+                sources=_load_sources(raw.get("sources", [])),
                 assets=[NormalizedAsset.from_json(a) for a in raw.get("assets", [])],
                 plans={k: EditPlan.from_json(v) for k, v in raw.get("plans", {}).items()},
                 jobs=[JobEvent.from_json(e) for e in raw.get("jobs", [])],
