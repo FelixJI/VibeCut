@@ -190,7 +190,8 @@ def test_invalid_numeric_option_is_usage_error(monkeypatch, tmp_path, capsys, ar
     assert exc.value.code == 2
     captured = capsys.readouterr()
     assert captured.out == "" and captured.err.startswith("usage: vibecut")
-    assert f"vibecut {argv[0]}: error: argument {option}: " in captured.err and value in captured.err
+    diagnostic = captured.err.split("error: ", 1)[-1]
+    assert option in diagnostic and value in diagnostic
     assert list(tmp_path.iterdir()) == []  # rejected before any handler: nothing created
 
 

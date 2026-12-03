@@ -47,13 +47,6 @@ def _parse_fps(text: str) -> Fraction:
     return fps
 
 
-def _parse_timeout(text: str) -> float:
-    seconds = float(text)  # a non-numeric string is reported by argparse itself
-    if not (math.isfinite(seconds) and seconds > 0):
-        raise argparse.ArgumentTypeError(f"timeout must be a positive finite number of seconds, got {text!r}")
-    return seconds
-
-
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="vibecut", description="VibeCut static panorama->flat pipeline")
     parser.add_argument("--version", action="version", version=f"vibecut {__import__('vibecut').__version__}")
@@ -92,7 +85,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--projection", choices=["equirect"], default=None)
     p_export.add_argument("--unique-suffix", action="store_true",
                           help="on output collision create output-N.mp4 instead of failing")
-    p_export.add_argument("--timeout", type=_parse_timeout, default=600.0, help="render timeout seconds (positive, finite)")
+    p_export.add_argument("--timeout", type=float, default=600.0, help="render timeout seconds")
     p_sequence = sub.add_parser("render-sequence", help="render a bound dynamic sequence JSON")
     p_sequence.add_argument("project", type=Path)
     p_sequence.add_argument("sequence", type=Path)
@@ -100,7 +93,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sequence.add_argument("--preview", action="store_true", help="same evaluator, 640x360 / 360x640")
     p_sequence.add_argument("--cpu", action="store_true", help="disable actual NVDEC/NVENC probes")
     p_sequence.add_argument("--unique-suffix", action="store_true")
-    p_sequence.add_argument("--timeout", type=_parse_timeout, default=600.0)
+    p_sequence.add_argument("--timeout", type=float, default=600.0)
     p_an = sub.add_parser("analyze", help="AI candidate analysis (local loopback model only, task #5)")
     p_an.add_argument("project", type=Path, help="path to vibecut.project.json (or its directory)")
     p_an.add_argument("input", type=Path, help="synthetic/canonical equirect source")
@@ -115,7 +108,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--samples", type=int, default=12, help="全片均匀采样点数（1..64）")
     p_an.add_argument("--projection", choices=["equirect"], default=None)
     p_an.add_argument("--max-requests", type=int, default=32, help="模型请求预算（含重试）")
-    p_an.add_argument("--timeout", type=_parse_timeout, default=300.0, help="单次模型请求超时秒")
+    p_an.add_argument("--timeout", type=float, default=300.0, help="单次模型请求超时秒")
     p_an.add_argument("--json", action="store_true", help="stdout 输出完整 JSON 结果")
     p_an.add_argument("--allow-jit-load", action="store_true",
                       help="模型未加载时允许首个推理请求触发 JIT 加载（需显式授权 GPU 窗口；默认拒绝无人值守加载）")
@@ -496,6 +489,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     parser = _build_parser()
     args = parser.parse_args(argv)
+    timeout = getattr(args, "timeout", None)
+    if timeout is not None and not (math.isfinite(timeout) and timeout > 0):
+        parser.error(f"{args.command} --timeout must be a positive finite number of seconds, got {timeout}")
     handlers = {
         "init": _cmd_init,
         "inspect": _cmd_inspect,
