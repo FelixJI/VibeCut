@@ -249,6 +249,44 @@ def test_selection_plan_duration_and_evidence(luma_source, lm, tools, tmp_path):
 
 
 @requires_ffmpeg
+@pytest.mark.parametrize("damage", ["missing-observations", "invalid-subject"])
+def test_observation_cache_repairs_only_invalid_batch(luma_source, lm, tools, tmp_path, damage):
+    import json
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(luma_source, tools, cache)
+    config, focus = _config(samples=1), parse_focus("人物优先")
+    transport = LoopbackTransport(lm.base_url)
+    fill_observe_script(lm, 1)
+    lm.chat_script.append({"content": {"selections": []}})
+    original = analyze(luma_source, asset, tools, cache, config, focus, transport=transport)
+    assert original.status == "succeeded" and len(original.observations) == 14
+    for path in cache.root.glob("*.json"):
+        item = json.loads(path.read_text(encoding="utf-8"))
+        if item.get("kind") != "analysis-observation-batch":
+            continue
+        rows = item["observations"]
+        if rows[0]["img_id"] == original.observations[0].img_id:
+            lm.chat_script.append({"content": observe_payload([row["img_id"] for row in rows])})
+            if damage == "missing-observations":
+                del item["observations"]
+            else:
+                rows[0]["subjects"] = [""]
+        else:
+            rows[0].update(time_rel="999/1", view_id="wrong-view")
+        path.write_text(json.dumps(item), encoding="utf-8")
+
+    recovered = analyze(luma_source, asset, tools, cache, config, focus, transport=transport)
+    assert recovered.status == "succeeded" and recovered.observations == original.observations
+    assert recovered.metering.cache["observation_batches_hit"] == 1
+    assert recovered.metering.cache["observation_batches_miss"] == 1
+    assert recovered.metering.request_count == 1 and recovered.metering.cache["selection"] == "hit"
+    hot = analyze(luma_source, asset, tools, cache, config, focus, transport=transport)
+    assert hot.observations == original.observations and hot.metering.request_count == 0
+
+
+@requires_ffmpeg
 def test_rejected_model_text_never_leaks_into_results(luma_source, lm, tools, tmp_path):
     cache = Cache(tmp_path / "cache")
     from vibecut.media.proxy import ensure_proxy

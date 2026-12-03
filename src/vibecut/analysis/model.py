@@ -359,16 +359,7 @@ class ModelClient:
         ]
 
         def to_observations(raw):
-            items = validate.validate_observations(raw, frozenset(img_ids))
-            out = []
-            for item in items:
-                t, view_id = meta[item["img_id"]]
-                out.append(Observation(
-                    img_id=item["img_id"], time_rel=t, view_id=view_id,
-                    subjects=tuple(item["subjects"]), scene=item["scene"],
-                    quality=item["quality"], motion_hint=item["motion_hint"],
-                ))
-            return out
+            return validate.observations_for_batch(raw, {img_id: meta[img_id] for img_id in img_ids})
 
         return self._chat_with_repair(
             messages, OBSERVE_RESPONSE_SCHEMA, "view_observations",
