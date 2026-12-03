@@ -11,14 +11,26 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from vibecut.media.ffmpeg import FFmpegTools  # noqa: E402
+
+
+def expire_process_timeout_when_ready(monkeypatch, ready: Path, timeout_s: float) -> None:
+    """Advance only the process monitor's clock once its real child signals readiness."""
+    from vibecut.core import proc
+
+    def monotonic():
+        return time.monotonic() + (timeout_s if ready.exists() else 0.0)
+
+    monkeypatch.setattr(proc, "time", SimpleNamespace(monotonic=monotonic, sleep=time.sleep))
 
 
 def _which_all() -> tuple[bool, bool]:
