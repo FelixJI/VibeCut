@@ -392,9 +392,6 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     from vibecut.analysis.transport import validate_endpoint
     from vibecut.core.cache import Cache
 
-    tools = _resolve_tools()
-    if tools is None:
-        return EXIT_TOOLS
     try:
         validate_endpoint(args.endpoint)
     except AnalysisError as exc:
@@ -406,6 +403,9 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     except FocusError as exc:
         print(f"error: --focus: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    tools = _resolve_tools()
+    if tools is None:
+        return EXIT_TOOLS
     if args.out is not None and Path(args.out).exists():
         # fail fast: never spend GPU time just to discover the target exists
         print(f"error: output already exists (never overwritten): {args.out}", file=sys.stderr)
