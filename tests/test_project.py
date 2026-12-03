@@ -282,6 +282,45 @@ def test_cross_process_lock_blocks_second_writer(tmp_path):
         pass
 
 
+@pytest.mark.parametrize("timeout_s", [float("nan"), float("inf"), -1])
+def test_invalid_lock_timeout_creates_no_sidecar(tmp_path, timeout_s):
+    project = Project.create(tmp_path)
+    with pytest.raises(ValueError, match="timeout"):
+        with project.exclusive_lock(timeout_s=timeout_s):
+            pass
+    assert not project.lock_path.exists()
+
+
+def test_lock_io_error_preserves_cause_and_closes_fd(tmp_path, monkeypatch):
+    import errno
+    import os
+
+    project = Project.create(tmp_path)
+    descriptors = []
+
+    def fail_lock(fd, *args):
+        descriptors.append(fd)
+        raise OSError(errno.EIO, "lock service unavailable")
+
+    if os.name == "nt":
+        import msvcrt
+        monkeypatch.setattr(msvcrt, "locking", fail_lock)
+    else:
+        import fcntl
+        monkeypatch.setattr(fcntl, "flock", fail_lock)
+
+    with pytest.raises(OSError) as error:
+        with project.exclusive_lock(timeout_s=0):
+            pass
+    assert error.value.errno == errno.EIO
+    assert Path(error.value.filename) == project.lock_path
+    assert error.value.strerror == "lock service unavailable"
+    assert len(descriptors) == 1
+    with pytest.raises(OSError) as closed:
+        os.fstat(descriptors[0])
+    assert closed.value.errno == errno.EBADF
+
+
 def test_lockfile_created_next_to_project(tmp_path):
     p = make_project(tmp_path)
     with p.exclusive_lock(timeout_s=2.0):

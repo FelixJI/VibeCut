@@ -16,7 +16,9 @@ Safety model:
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
+import math
 import os
 import time
 import threading
@@ -168,6 +170,8 @@ class Project:
     @contextlib.contextmanager
     def exclusive_lock(self, timeout_s: float = 5.0) -> Iterator[int]:
         """Hold the cross-process project write lock for a bounded time."""
+        if not math.isfinite(timeout_s) or timeout_s < 0:
+            raise ValueError("project lock timeout must be finite and non-negative")
         if self._lock_owner == threading.get_ident():
             yield self._lock_fd
             return
@@ -189,12 +193,17 @@ class Project:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     acquired = True
                     break
-                except OSError:
-                    if time.monotonic() >= deadline:
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                        if exc.filename is None:
+                            exc.filename = str(lock_path)
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
                         raise ProjectLockedError(
                             f"project {self.path} is locked by another writer"
                         )
-                    time.sleep(0.05)
+                    time.sleep(min(0.05, remaining))
             try:
                 os.lseek(fd, 0, os.SEEK_SET)
                 os.write(fd, uuid.uuid4().hex[:8].encode("ascii"))
