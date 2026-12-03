@@ -8,10 +8,11 @@ standard-library pure Python and bounded by construction.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from fractions import Fraction
 
-from vibecut.analysis.sampling import SamplingPlan
+from vibecut.analysis.sampling import FEATURE_BINNING_NEAREST, SamplingPlan
 
 SECTOR_COUNT = 6
 SECTOR_YAW_CENTERS = tuple(-180.0 + (s + 0.5) * (360.0 / SECTOR_COUNT) for s in range(SECTOR_COUNT))
@@ -85,10 +86,24 @@ def compute_features(raw: bytes, width: int, height: int, plan: SamplingPlan, st
     bins: list[list[tuple[float, float, int]]] = [[] for _ in range(len(plan.times))]
     duration = plan.duration_s
     step = Fraction(1) / Fraction(stream_fps)
+    if plan.feature_binning == FEATURE_BINNING_NEAREST:
+        # Experiment A (non-uniform samples): bin each decoded frame at the
+        # midpoints between the *actual* sample times (ties -> later sample),
+        # so adjacent hard-cut sides never share a bin. Exact Fractions, O(log n).
+        midpoints = [(a + b) / 2 for a, b in zip(plan.times, plan.times[1:])]
+
+        def bin_of(t: Fraction) -> int:
+            return min(len(plan.times) - 1, bisect_right(midpoints, t))
+    else:
+        midpoints = None
+
+        def bin_of(t: Fraction) -> int:
+            # nearest-sample bin over the whole timeline (historical uniform rule)
+            return min(len(plan.times) - 1, int(Fraction(len(plan.times)) * t / duration))
+
     for idx in range(n_frames):
         t = Fraction(idx) * step
-        # nearest-sample bin over the whole timeline
-        bin_idx = min(len(plan.times) - 1, int(Fraction(len(plan.times)) * t / duration))
+        bin_idx = bin_of(t)
         acc: list[tuple[float, float, int]] = [None] * SECTOR_COUNT  # type: ignore[list-item]
         base = idx * frame_size
         frame = raw[base:base + frame_size]
@@ -122,10 +137,11 @@ def compute_features(raw: bytes, width: int, height: int, plan: SamplingPlan, st
         else:
             merged = [SectorStats(0.0, 0.0, 0) for _ in range(SECTOR_COUNT)]
         means = tuple(st.mean for st in merged)
-        if prev_means is None:
+        if prev_means is None or (plan.feature_binning == FEATURE_BINNING_NEAREST and not frames):
             motion = (0.0,) * SECTOR_COUNT
         else:
             motion = tuple(abs(means[s] - prev_means[s]) / 255.0 for s in range(SECTOR_COUNT))
         out.append(SampleFeatures(index=i, time=t, sectors=tuple(merged), motion=motion))
-        prev_means = means
+        # An empty experimental bin is unknown, so it cannot anchor a motion difference.
+        prev_means = means if frames or plan.feature_binning != FEATURE_BINNING_NEAREST else None
     return tuple(out)
