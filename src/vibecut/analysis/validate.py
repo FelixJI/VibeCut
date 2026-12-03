@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import json
 import math
+from fractions import Fraction
 from typing import Any, Iterable
 
 from vibecut.analysis.errors import StructuredOutputError, ValidationFailureError
+from vibecut.analysis.plan import Observation
 
 MAX_REASON_LEN = 200
 MAX_SUBJECTS = 8
@@ -121,6 +123,20 @@ def validate_observations(raw: Any, provided_img_ids: frozenset[str]) -> list[di
     if len(returned_ids) != len(set(returned_ids)) or set(returned_ids) != provided_img_ids:
         raise ValidationFailureError("observations must describe every provided img_id exactly once")
     return out
+
+
+def observations_for_batch(raw: Any, frames: dict[str, tuple[Fraction, str]]) -> list[Observation]:
+    """Bind validated descriptions to the times and views of the supplied images."""
+    observations = []
+    for item in validate_observations(raw, frozenset(frames)):
+        img_id = item["img_id"]
+        time_rel, view_id = frames[img_id]
+        observations.append(Observation(
+            img_id=img_id, time_rel=time_rel, view_id=view_id,
+            subjects=tuple(item["subjects"]), scene=item["scene"],
+            quality=item["quality"], motion_hint=item["motion_hint"],
+        ))
+    return observations
 
 
 def validate_selections(raw: Any, candidates: dict[str, tuple], evidence: dict[str, dict]) -> tuple[list[dict], list[str]]:

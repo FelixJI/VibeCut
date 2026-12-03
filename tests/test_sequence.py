@@ -396,6 +396,41 @@ def test_sequence_cli_persists_and_rerenders(tools,tmp_path,monkeypatch):
 
 
 @requires_ffmpeg
+def test_camera_cleanup_runs_even_if_partial_cleanup_fails(tools, tmp_path, monkeypatch, caplog):
+    import tempfile
+    from pathlib import Path
+    import vibecut.render.dynamic as dynamic
+
+    src = make_marker_equirect(tools, tmp_path / "src.mp4", yaw_deg=0, pitch_deg=0)
+    source = probe_source(src, tools, declared_projection="equirect")
+    output = tmp_path / "out.mp4"
+    partial = tmp_path / ".out.mp4.tmp-busy.partial"
+    unlink = Path.unlink
+    cleanup = tempfile.TemporaryDirectory.cleanup
+
+    def fail_preparation(*args, **kwargs):
+        raise OSError("camera preparation failed")
+
+    def busy_file(path, *args, **kwargs):
+        if path == partial:
+            raise PermissionError("partial is busy")
+        return unlink(path, *args, **kwargs)
+
+    def busy_directory(directory):
+        cleanup(directory)
+        raise PermissionError("camera directory is busy")
+
+    monkeypatch.setattr(dynamic, "build_sequence_argv", fail_preparation)
+    monkeypatch.setattr(Path, "unlink", busy_file)
+    monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", busy_directory)
+    result = render_sequence(sequence(source), {source.source_id: source}, tools, output,
+                             StaticRenderConfig(backend="cpu"), job_id="busy")
+    assert result.status == "failed" and "camera preparation failed" in result.error
+    assert result.artifact is None and not output.exists()
+    assert "partial is busy" in caplog.text and "camera directory is busy" in caplog.text
+
+
+@requires_ffmpeg
 def test_dynamic_output_path_survives_both_filter_escape_layers(tools, tmp_path):
     directory = tmp_path / "中文 single'quote space,semi;[brackets]"
     directory.mkdir()
@@ -511,3 +546,283 @@ def test_mixed_source_fps_and_distinct_origins_keep_av_boundaries(tools, tmp_pat
                          "video_frame": index, "expected_frame": float(expected), "audio_onset": audio,
                          "expected_audio": expected_audio})
     print("MIXED_CLOCK_EVIDENCE", observed)
+
+
+@pytest.fixture
+def cached_preview(tools, tmp_path):
+    src = make_marker_equirect(tools, tmp_path / "source.mp4", yaw_deg=0, pitch_deg=0, frames=6)
+    source = probe_source(src, tools, declared_projection="equirect")
+    plan = sequence(source)
+    cache = Cache(tmp_path / "cache")
+    config = StaticRenderConfig(out_width=320, out_height=180, preview=True)
+
+    def render(output, **kwargs):
+        return render_sequence(plan, {source.source_id: source}, tools, output, config, cache=cache, **kwargs)
+
+    first = render(tmp_path / "preview0.mp4")
+    assert first.status == "succeeded", first.error
+    return src, cache, first, render
+
+
+_VERDICTS = ("cache-corrupt", "cache-kept", "cache-unverified")
+
+
+@requires_ffmpeg
+def test_preview_cache_hit_skips_cold_path_work_and_reads_tool_identity_once(tools, tmp_path, monkeypatch):
+    from vibecut.media.ffmpeg import FFmpegTools
+    import vibecut.render.dynamic as dynamic
+    import vibecut.render.static as renderer
+
+    sources = []
+    for n, yaw in enumerate((0, 90)):
+        src = make_marker_equirect(tools, tmp_path / f"source{n}.mp4", yaw_deg=yaw, pitch_deg=0, frames=4)
+        sources.append(probe_source(src, tools, declared_projection="equirect"))
+    plan = SequencePlan(
+        tuple(sequence(s).clips[0] for s in sources), F(30)
+    )  # two sources: still one identity read
+    cache = Cache(tmp_path / "cache")
+    config = StaticRenderConfig(out_width=320, out_height=180, preview=True, backend="auto")
+    calls = {"probe": 0, "command_dir": 0, "build": 0, "identity": 0}
+    decodes = []
+    real_identity, real_run = FFmpegTools.identity, FFmpegTools.run
+
+    def counting_identity(self, **kwargs):
+        calls["identity"] += 1
+        return real_identity(self, **kwargs)
+
+    def counting_run(self, argv, **kwargs):
+        if "null" in argv:
+            decodes.append(argv)
+        return real_run(self, argv, **kwargs)
+
+    monkeypatch.setattr(FFmpegTools, "identity", counting_identity)
+    monkeypatch.setattr(FFmpegTools, "run", counting_run)
+    by_source = {s.source_id: s for s in sources}
+    first = render_sequence(plan, by_source, tools, tmp_path / "preview0.mp4", config, cache=cache)
+    assert first.status == "succeeded", first.error
+    assert any(name == "nvdec-probe" for name, _ in first.events)
+    assert calls["identity"] == 1
+
+    def forbidden(name):
+        def refuse(*args, **kwargs):
+            calls[name] += 1
+            raise AssertionError(f"{name} must not run on a hot preview cache")
+
+        return refuse
+
+    monkeypatch.setattr(dynamic, "probe_backends", forbidden("probe"))
+    monkeypatch.setattr(renderer.tempfile, "TemporaryDirectory", forbidden("command_dir"))
+    monkeypatch.setattr(dynamic, "build_sequence_argv", forbidden("build"))
+    decodes.clear()
+    hit = render_sequence(plan, by_source, tools, tmp_path / "preview1.mp4", config, cache=cache)
+    assert hit.status == "succeeded", hit.error
+    assert [n for n, _ in hit.events if n in ("cache-hit", "validated", "decoded", "committed")] == [
+        "cache-hit",
+        "validated",
+        "decoded",
+        "committed",
+    ]
+    assert calls == {"probe": 0, "command_dir": 0, "build": 0, "identity": 2}
+    assert len(decodes) == 1 and all(
+        str(cache.root) not in " ".join(a) for a in decodes
+    )  # a healthy hit: one EOF decode, of the output only
+    movie = hit.artifact.read_bytes()
+    assert movie.index(b"moov") < movie.index(b"mdat")
+    assert decode_gray_frames(tools, tmp_path / "preview1.mp4", 320, 180) == decode_gray_frames(
+        tools, tmp_path / "preview0.mp4", 320, 180
+    )
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize(
+    "failure,verdict",
+    [
+        ("race", "cache-kept"),
+        ("disk-full", "cache-kept"),
+        ("remux-disk-full", "cache-kept"),
+        ("remux-timeout", None),
+    ],
+)  # a deadline is no evidence: no attribution at all
+def test_output_side_failures_after_cache_hit_keep_the_good_cache(
+    cached_preview, tmp_path, monkeypatch, failure, verdict
+):
+    import errno
+    from vibecut.media.ffmpeg import FFmpegTools
+    import vibecut.render.static as renderer
+
+    src, cache, first, render = cached_preview
+    assert cache.get(first.cache_key)[1] is not None
+    snapshot = {p.name: p.read_bytes() for p in cache.root.iterdir()}
+    if failure == "race":
+
+        def collide(tmp, final):
+            final.write_bytes(
+                b"other"
+            )  # another process committed the same destination between our check and the link
+            raise renderer.OutputExistsError(f"output already exists: {final}")
+
+        monkeypatch.setattr(renderer, "commit_artifact", collide)
+    elif failure == "disk-full":
+
+        def full(*args):
+            raise OSError(errno.ENOSPC, "injected full output volume")
+
+        monkeypatch.setattr(renderer.os, "link", full)  # the real no-clobber commit wraps this as ExportError
+    else:
+        real_run = FFmpegTools.run
+
+        def interrupted(self, argv, **kwargs):
+            res = real_run(self, argv, **kwargs)
+            if "copy" not in argv:  # the cached-preview remux only
+                return res
+            return (
+                replace(res, timed_out=True)
+                if failure == "remux-timeout"
+                else replace(res, returncode=1, stderr_tail=b"No space left on device")
+            )
+
+        monkeypatch.setattr(FFmpegTools, "run", interrupted)
+    out = tmp_path / "preview1.mp4"
+    second = render(out)
+    assert second.status == "failed" and second.artifact is None
+    assert [n for n, _ in second.events if n.startswith("cache-")] == ["cache-hit"] + (
+        [verdict] if verdict else []
+    ), second.events
+    assert {p.name: p.read_bytes() for p in cache.root.iterdir()} == snapshot
+    assert not list(tmp_path.glob("*.partial"))
+    assert out.read_bytes() == b"other" if failure == "race" else not out.exists()
+    # The intact entry still serves the next request without re-rendering.
+    monkeypatch.undo()
+    third = render(tmp_path / "preview2.mp4")
+    assert third.status == "succeeded", third.error
+    assert any(name == "cache-hit" for name, _ in third.events)
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize(
+    "corruption,payload_decodes",
+    [
+        ("garbage", 1),  # unreadable container: the probe is ambiguous, the independent decode decides
+        ("wrong-media", 0),  # explicit contract failure: no decode needed
+        ("bitstream", 1),
+    ],
+)  # intact container header: only the complete decode exposes the damage
+def test_defective_cached_preview_payload_is_removed_and_the_next_request_renders_cold(
+    cached_preview, tmp_path, monkeypatch, corruption, payload_decodes
+):
+    from vibecut.media.ffmpeg import FFmpegTools
+
+    src, cache, first, render = cached_preview
+    payload = cache.get(first.cache_key)[1]
+    if corruption == "garbage":
+        payload.write_bytes(b"not an mp4")
+    elif corruption == "wrong-media":
+        payload.write_bytes(src.read_bytes())
+    else:
+        data = bytearray(payload.read_bytes())
+        start = data.rfind(b"mdat") + 4
+        lo = start + (len(data) - start) // 2
+        data[lo:] = b"\xff" * (len(data) - lo)  # faststart moov untouched; later samples' NAL units damaged
+        payload.write_bytes(data)
+    decodes = []
+    real_run = FFmpegTools.run
+
+    def counting(self, argv, **kwargs):
+        if str(payload) in argv and "null" in argv:
+            decodes.append(argv)
+        return real_run(self, argv, **kwargs)
+
+    monkeypatch.setattr(FFmpegTools, "run", counting)
+    out = tmp_path / "preview1.mp4"
+    second = render(out)
+    assert second.status == "failed" and second.artifact is None
+    notes = [e for e in second.events if e[0] in _VERDICTS]
+    assert [n for n, _ in notes] == ["cache-corrupt"], second.events
+    assert ("completely decode" in notes[0][1]) == (corruption != "wrong-media")
+    assert not payload.exists() and not cache.has(first.cache_key)  # a leftover manifest is a miss
+    assert len(decodes) == payload_decodes
+    assert not out.exists() and not list(tmp_path.glob("*.partial"))
+    # Retry: the entry is gone, so the next request renders cold.
+    monkeypatch.undo()
+    third = render(tmp_path / "preview2.mp4")
+    assert third.status == "succeeded", third.error
+    assert not any(name == "cache-hit" for name, _ in third.events) and cache.has(third.cache_key)
+
+
+@requires_ffmpeg
+def test_removing_a_defective_payload_keeps_a_newer_generation_published_under_the_same_key(
+    cached_preview, tmp_path, monkeypatch
+):
+    import shutil
+
+    src, cache, first, render = cached_preview
+    stale = cache.get(first.cache_key)[1]
+    stale.write_bytes(b"not an mp4")
+    # Another process publishes a fresh generation under the same key after we read the stale one.
+    cache.put_atomic(
+        first.cache_key,
+        meta={"kind": "render-manifest", "artifact": "newer"},
+        payload_writer=lambda t: shutil.copyfile(first.artifact, t),
+    )
+    newer = cache.get(first.cache_key)[1]
+    assert newer != stale
+    monkeypatch.setattr(Cache, "get", lambda self, key: ({"has_payload": True, "payload_name": stale.name}, stale))
+    second = render(tmp_path / "preview1.mp4")
+    assert second.status == "failed" and any(name == "cache-corrupt" for name, _ in second.events)
+    assert not stale.exists() and newer.exists()
+    monkeypatch.undo()
+    assert cache.has(first.cache_key) and cache.get(first.cache_key)[1] == newer
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("check", ["probe-cannot-run", "probe-timeout", "decode-cancelled", "cancel-during-probe",
+                                   "read-io-error"])
+def test_inconclusive_cached_payload_check_keeps_entry_without_a_verdict(
+    cached_preview, tmp_path, monkeypatch, check
+):
+    from vibecut.media.ffmpeg import FFmpegTools
+    import vibecut.render.static as renderer
+
+    src, cache, first, render = cached_preview
+    payload = cache.get(first.cache_key)[1]
+    cancel = threading.Event()
+    if check == "cancel-during-probe":
+        payload.write_bytes(src.read_bytes())  # defective on paper, but a cancellation lands while the probe runs
+        real_validate = renderer.validate_output
+
+        def validating(path, *args, **kwargs):
+            if path == payload:
+                cancel.set()
+            return real_validate(path, *args, **kwargs)
+
+        monkeypatch.setattr(renderer, "validate_output", validating)
+    snapshot = {p.name: p.read_bytes() for p in cache.root.iterdir()}
+    real_run = FFmpegTools.run
+
+    def interrupted(self, argv, **kwargs):
+        res = real_run(self, argv, **kwargs)
+        if "copy" in argv and check != "cancel-during-probe":  # the output-side failure that triggers attribution
+            return replace(res, returncode=1, stderr_tail=b"injected output-side remux failure")
+        if str(payload) in argv:
+            if check == "read-io-error":
+                return replace(res, returncode=1, stderr_tail=b"Input/output error")
+            if "null" in argv and check == "decode-cancelled":
+                return replace(res, cancelled=True)
+            if argv[0] == str(self.ffprobe):
+                if check == "probe-cannot-run":
+                    raise PermissionError("injected: environment cannot open the payload")
+                if check == "probe-timeout":
+                    return replace(res, timed_out=True)
+        return res
+
+    monkeypatch.setattr(FFmpegTools, "run", interrupted)
+    out = tmp_path / "preview1.mp4"
+    second = render(out, cancel_event=cancel)
+    assert second.artifact is None and second.status == (
+        "cancelled" if check == "cancel-during-probe" else "failed"
+    )
+    assert [n for n, _ in second.events if n.startswith("cache-")] == ["cache-hit", "cache-unverified"], (
+        second.events
+    )
+    assert {p.name: p.read_bytes() for p in cache.root.iterdir()} == snapshot
+    assert not out.exists() and not list(tmp_path.glob("*.partial"))
