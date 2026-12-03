@@ -306,16 +306,10 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
     out_dir = Path(tempfile.mkdtemp(prefix="vibecut-analysis-views-"))
     try:
         for sample_idx, t in enumerate(sampling.times):
-            if cancel_event.is_set():
-                raise ModelCancelledError("cancelled between observation batches")
-            if metering.request_count >= config.max_model_requests:
-                partial_reason = f"observation stopped: request budget {config.max_model_requests} reached"
-                break
-            if metering.model_time_s >= config.total_model_budget_s:
-                partial_reason = f"observation stopped: model time budget {config.total_model_budget_s}s reached"
-                break
             views = sampling.views
             for chunk_start in range(0, len(views), config.max_images_per_request):
+                if cancel_event.is_set():
+                    raise ModelCancelledError("cancelled between observation batches")
                 chunk = views[chunk_start:chunk_start + config.max_images_per_request]
                 img_metas = [(f"s{sample_idx:02d}.{v.view_id}", t, v) for v in chunk]
                 batch = [{"img_id": iid, "time_rel": f"{t.numerator}/{t.denominator}", "view_id": v.view_id}
@@ -333,8 +327,11 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                     continue
                 misses += 1
                 if metering.request_count >= config.max_model_requests:
-                    partial_reason = f"observation stopped: request budget {config.max_model_requests} reached"
-                    break
+                    partial_reason = f"observation skipped: request budget {config.max_model_requests} reached"
+                    continue
+                if metering.model_time_s >= config.total_model_budget_s:
+                    partial_reason = f"observation skipped: model time budget {config.total_model_budget_s}s reached"
+                    continue
                 images: list[tuple[str, bytes]] = []
                 for iid, tt, v in img_metas:
                     jpeg = extract_perspective_jpeg(
@@ -349,8 +346,6 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                     "kind": "analysis-observation-batch", "schema_version": ANALYSIS_SCHEMA_VERSION,
                     "observations": [o.to_json() for o in obs],
                 })
-            if partial_reason:
-                break
     finally:
         import shutil
 
