@@ -166,6 +166,39 @@ def test_output_has_no_spherical_metadata(tools, tmp_path):
     assert v.get("color_primaries") == "bt709"
     assert v.get("color_transfer") == "bt709"
     assert v.get("color_space") == "bt709"
+    assert v.get("color_range") in ("tv", "mpeg")
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("field,value", [
+    ("color_range", None), ("duration", None), ("duration", "0"),
+    ("duration", "NaN"), ("duration", "N/A"),
+])
+def test_short_export_requires_verified_metadata(tools, tmp_path, monkeypatch, field, value):
+    from vibecut.media import probe
+
+    src = make_luma_step_video(tools, tmp_path / "source.mp4", width=160, height=80,
+                               fps=Fraction(30), frames=3, step_frame=1)
+    source = probe_source(src, tools, declared_projection="equirect")
+    original_probe = probe._ffprobe_json
+
+    def incomplete_probe(*args, **kwargs):
+        report = original_probe(*args, **kwargs)
+        section = report["format"] if field == "duration" else report["streams"][0]
+        if value is None:
+            section.pop(field)
+        else:
+            section[field] = value
+        return report
+
+    monkeypatch.setattr(probe, "_ffprobe_json", incomplete_probe)
+    out = tmp_path / "one-frame.mp4"
+    result = render_static(make_plan(source, cut_out=Fraction(1, 30)), source, tools, out,
+                           StaticRenderConfig(out_width=160, out_height=90))
+    assert result.status == "failed"
+    assert field in result.error
+    assert not out.exists()
+    assert not list(tmp_path.glob("*.partial"))
 
 
 # ---------------------------------------------------------------- AC3: timing
