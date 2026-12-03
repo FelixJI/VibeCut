@@ -166,6 +166,39 @@ def test_output_has_no_spherical_metadata(tools, tmp_path):
     assert v.get("color_primaries") == "bt709"
     assert v.get("color_transfer") == "bt709"
     assert v.get("color_space") == "bt709"
+    assert v.get("color_range") in ("tv", "mpeg")
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("field,value", [
+    ("color_range", None), ("duration", None), ("duration", "0"),
+    ("duration", "NaN"), ("duration", "N/A"),
+])
+def test_short_export_requires_verified_metadata(tools, tmp_path, monkeypatch, field, value):
+    from vibecut.media import probe
+
+    src = make_luma_step_video(tools, tmp_path / "source.mp4", width=160, height=80,
+                               fps=Fraction(30), frames=3, step_frame=1)
+    source = probe_source(src, tools, declared_projection="equirect")
+    original_probe = probe._ffprobe_json
+
+    def incomplete_probe(*args, **kwargs):
+        report = original_probe(*args, **kwargs)
+        section = report["format"] if field == "duration" else report["streams"][0]
+        if value is None:
+            section.pop(field)
+        else:
+            section[field] = value
+        return report
+
+    monkeypatch.setattr(probe, "_ffprobe_json", incomplete_probe)
+    out = tmp_path / "one-frame.mp4"
+    result = render_static(make_plan(source, cut_out=Fraction(1, 30)), source, tools, out,
+                           StaticRenderConfig(out_width=160, out_height=90))
+    assert result.status == "failed"
+    assert field in result.error
+    assert not out.exists()
+    assert not list(tmp_path.glob("*.partial"))
 
 
 # ---------------------------------------------------------------- AC3: timing
@@ -661,6 +694,27 @@ def test_foreign_temporary_artifact_is_preserved(tools, tmp_path):
     result = render_static(make_plan(source), source, tools, out, job_id="same-job")
     assert result.status == "failed" and not out.exists()
     assert foreign.read_bytes() == b"another owner's data"
+
+
+@requires_ffmpeg
+def test_committed_export_survives_temporary_file_cleanup_failure(tools, tmp_path, monkeypatch, caplog):
+    src = make_marker_equirect(tools, tmp_path / "source.mp4", yaw_deg=0, pitch_deg=0)
+    source = probe_source(src, tools, declared_projection="equirect")
+    out = tmp_path / "export.mp4"
+    partial = tmp_path / ".export.mp4.tmp-cleanup.partial"
+    unlink = Path.unlink
+
+    def busy_file(path, *args, **kwargs):
+        if path == partial:
+            raise PermissionError("temporary file is busy")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", busy_file)
+    result = render_static(make_plan(source), source, tools, out,
+                           StaticRenderConfig(out_width=160, out_height=90), job_id="cleanup")
+    assert result.status == "succeeded" and result.artifact == out
+    assert out.is_file() and partial.samefile(out)
+    assert partial.name in caplog.text and "temporary file is busy" in caplog.text
 
 
 @requires_ffmpeg
