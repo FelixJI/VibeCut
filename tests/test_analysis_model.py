@@ -58,8 +58,9 @@ def test_probe_no_vision():
     lm = OfflineLM(vision=False).start()
     try:
         client, _ = _client(lm)
-        with pytest.raises(NoVisionError):
+        with pytest.raises(NoVisionError) as exc:
             client.probe()
+        assert exc.value.stage == "model-probe"
     finally:
         lm.stop()
 
@@ -165,8 +166,28 @@ def test_select_validates_and_maps_oom():
             client.select({"priority": "person"}, [{"candidate_id": "c0001", "observed": [{"img_id": "image", "time_rel": "1/1"}]}], {"c0001": (Fraction(0), Fraction(2))})
 
         lm.chat_script.append({"status": 400, "message": "image input is not supported by this model"})
-        with pytest.raises((NoVisionError, ModelAPIError)):
+        with pytest.raises(NoVisionError) as exc:
             client.select({"priority": "person"}, [{"candidate_id": "c0001", "observed": [{"img_id": "image", "time_rel": "1/1"}]}], {"c0001": (Fraction(0), Fraction(2))})
+        assert exc.value.stage == "model-request"
+    finally:
+        lm.stop()
+
+
+@pytest.mark.parametrize("message,code", [
+    ("invalid image data URI", "api-error"),
+    ("no room for the requested context", "api-error"),
+    ("CUDA OOM during image processing", "oom"),
+    ("this model does not support image inputs", "no-vision"),
+])
+def test_observe_reports_request_error_cause(message, code):
+    lm = OfflineLM().start()
+    try:
+        client, _ = _client(lm)
+        client.probe()
+        lm.chat_script.append({"status": 400, "message": message})
+        with pytest.raises((ModelAPIError, NoVisionError)) as exc:
+            client.observe(_observe_images(), _observe_meta())
+        assert (exc.value.stage, exc.value.code) == ("model-request", code)
     finally:
         lm.stop()
 
