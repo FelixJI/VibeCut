@@ -33,7 +33,7 @@ class OfflineLM:
         self.model_state = model_state
         self.vision = vision
         self.model_id = model_id
-        self.chat_script: list[dict] = []  # each: {"content": dict} | {"raw": str} | {"status": int} | {"delay": float}
+        self.chat_script: list[dict] = []  # each: {"content": dict} | {"raw": str[, "content_length": int | None]} | {"status": int} | {"delay": float}
         self.chat_calls: list[dict] = []  # metering-only records (counts/sizes, no content)
         self.on_served = None  # optional callable(n_served_chat_calls) after each response
         self._lock = threading.Lock()
@@ -96,7 +96,10 @@ class OfflineLM:
                     body = script["raw"].encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
+                    # "content_length": over-declare to script a truncated response; None = no header
+                    declared = script.get("content_length", len(body))
+                    if declared is not None:
+                        self.send_header("Content-Length", str(declared))
                     self.end_headers()
                     try:
                         if script.get("drip_s"):
