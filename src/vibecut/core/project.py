@@ -84,6 +84,7 @@ class Project:
         self.jobs = list(jobs)
         self.sequences = dict(sequences or {})
         self._loaded_revision = revision
+        self._on_disk_id = project_id if self.path.is_file() else None
         self._lock_owner: Optional[int] = None
         self._lock_fd: Optional[int] = None
 
@@ -94,7 +95,7 @@ class Project:
         path = Path(directory) / PROJECT_FILENAME
         if path.exists():
             raise ProjectError(f"project file already exists: {path}")
-        return cls(
+        project = cls(
             path=path,
             project_id=uuid.uuid4().hex,
             revision=0,
@@ -104,33 +105,21 @@ class Project:
             plans={},
             jobs=[],
         )
+        project._on_disk_id = None  # first save expects the path to be absent
+        return project
 
     @classmethod
     def load(cls, path: Path) -> "Project":
         path = Path(path)
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = _read_project_payload(path)
         except FileNotFoundError as exc:
             raise ProjectError(f"project file not found: {path}") from exc
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise ProjectFormatError(f"corrupt project file {path}: {exc}") from exc
-        if raw.get("project_schema_version") not in (1, PROJECT_SCHEMA_VERSION):
-            raise ProjectFormatError(
-                f"unsupported project schema_version {raw.get('project_schema_version')!r}"
-            )
-        # The payload's contract_schema_version pins the versioned contract
-        # objects nested inside (sources/assets/plans/jobs). Loading a file
-        # from an unknown contract schema and re-saving would silently
-        # downgrade it (and drop future fields), so reject it up front.
-        if raw.get("contract_schema_version") != CONTRACT_VERSION:
-            raise ProjectFormatError(
-                f"unsupported contract_schema_version {raw.get('contract_schema_version')!r}"
-            )
         try:
             project = cls(
                 path=path,
-                project_id=str(raw["project_id"]),
-                revision=int(raw["revision"]),
+                project_id=raw["project_id"],
+                revision=raw["revision"],
                 fps=parse_frac(raw["fps"], name="fps"),
                 sources={s["source_id"]: MediaSource.from_json(s) for s in raw.get("sources", [])},
                 assets=[NormalizedAsset.from_json(a) for a in raw.get("assets", [])],
@@ -138,9 +127,10 @@ class Project:
                 jobs=[JobEvent.from_json(e) for e in raw.get("jobs", [])],
                 sequences={k: SequencePlan.from_json(v) for k, v in raw.get("sequences", {}).items()},
             )
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
             raise ProjectFormatError(f"invalid project content in {path}: {exc}") from exc
-        project._loaded_revision = project.revision
+        # Bind to the file we actually read, even if it moved during parsing.
+        project._on_disk_id = raw["project_id"]
         return project
 
     # -- serialisation ---------------------------------------------------
@@ -226,9 +216,8 @@ class Project:
     def save(self) -> int:
         """Atomically persist the project, guarding against stale revisions.
 
-        The on-disk file is re-read under the exclusive lock; if its revision
-        has advanced past ``_loaded_revision``, this writer is stale and is
-        rejected. Returns the new on-disk revision.
+        Recheck the project ID, schema and revision under the write lock.
+        The first save of a new project expects its path to be absent.
         """
         with self.exclusive_lock():
             self.check_revision()
@@ -238,14 +227,22 @@ class Project:
             write_json_atomic(self.path, payload)
             self.revision = new_revision
             self._loaded_revision = new_revision
+            self._on_disk_id = self.project_id
         return new_revision
 
     def check_revision(self) -> None:
         """Call under the project lock before beginning a long-running job."""
-        on_disk = _read_on_disk_revision(self.path)
-        if on_disk is not None and on_disk != self._loaded_revision:
+        try:
+            raw = _read_project_payload(self.path)
+        except FileNotFoundError:
+            if self._on_disk_id is None:
+                return
+            raise StaleRevisionError(f"project file disappeared: {self.path}") from None
+        if raw["project_id"] != self._on_disk_id:
+            raise StaleRevisionError(f"another project occupies {self.path}; refusing stale write")
+        if raw["revision"] != self._loaded_revision:
             raise StaleRevisionError(
-                f"project moved from revision {self._loaded_revision} to {on_disk}; refusing stale write"
+                f"project moved from revision {self._loaded_revision} to {raw['revision']}; refusing stale write"
             )
 
     # -- domain helpers ----------------------------------------------------
@@ -273,11 +270,22 @@ class Project:
             del self.jobs[:-MAX_JOB_EVENTS]
 
 
-def _read_on_disk_revision(path: Path) -> Optional[int]:
+def _read_project_payload(path: Path) -> dict[str, Any]:
+    """Read the same versioned header for loads and lock-held save checks."""
     try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        return int(raw.get("revision", -1))
-    except FileNotFoundError:
-        return None
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError) as exc:
-        raise ProjectFormatError(f"cannot read current project revision: {path}") from exc
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ProjectFormatError(f"corrupt project file {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ProjectFormatError(f"expected a project object in {path}")
+    project_schema = raw.get("project_schema_version")
+    if type(project_schema) is not int or project_schema not in (1, PROJECT_SCHEMA_VERSION):
+        raise ProjectFormatError(f"unsupported project schema_version {raw.get('project_schema_version')!r}")
+    contract_schema = raw.get("contract_schema_version")
+    if type(contract_schema) is not int or contract_schema != CONTRACT_VERSION:
+        raise ProjectFormatError(f"unsupported contract_schema_version {raw.get('contract_schema_version')!r}")
+    if not isinstance(raw.get("project_id"), str) or not raw["project_id"]:
+        raise ProjectFormatError(f"invalid project ID in {path}")
+    if type(raw.get("revision")) is not int or raw["revision"] < 0:
+        raise ProjectFormatError(f"invalid project revision in {path}")
+    return raw
