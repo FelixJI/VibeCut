@@ -166,6 +166,39 @@ def test_output_has_no_spherical_metadata(tools, tmp_path):
     assert v.get("color_primaries") == "bt709"
     assert v.get("color_transfer") == "bt709"
     assert v.get("color_space") == "bt709"
+    assert v.get("color_range") in ("tv", "mpeg")
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("field,value", [
+    ("color_range", None), ("duration", None), ("duration", "0"),
+    ("duration", "NaN"), ("duration", "N/A"),
+])
+def test_short_export_requires_verified_metadata(tools, tmp_path, monkeypatch, field, value):
+    from vibecut.media import probe
+
+    src = make_luma_step_video(tools, tmp_path / "source.mp4", width=160, height=80,
+                               fps=Fraction(30), frames=3, step_frame=1)
+    source = probe_source(src, tools, declared_projection="equirect")
+    original_probe = probe._ffprobe_json
+
+    def incomplete_probe(*args, **kwargs):
+        report = original_probe(*args, **kwargs)
+        section = report["format"] if field == "duration" else report["streams"][0]
+        if value is None:
+            section.pop(field)
+        else:
+            section[field] = value
+        return report
+
+    monkeypatch.setattr(probe, "_ffprobe_json", incomplete_probe)
+    out = tmp_path / "one-frame.mp4"
+    result = render_static(make_plan(source, cut_out=Fraction(1, 30)), source, tools, out,
+                           StaticRenderConfig(out_width=160, out_height=90))
+    assert result.status == "failed"
+    assert field in result.error
+    assert not out.exists()
+    assert not list(tmp_path.glob("*.partial"))
 
 
 # ---------------------------------------------------------------- AC3: timing
@@ -401,6 +434,124 @@ def test_output_collision_never_overwrites(tools, tmp_path):
     res2 = render_static(make_plan(source), source, tools, out, StaticRenderConfig(), on_exists="unique")
     assert res2.status == "succeeded" and res2.artifact == out.with_name("existing-1.mp4")
     assert out.read_bytes() == b"pre-existing artifact - must survive"
+
+
+def _claim_after_decode(monkeypatch, claims: dict[Path, bytes]) -> list[str]:
+    """Create competing files after the real decode and record the FFmpeg calls."""
+    real_run = FFmpegTools.run
+    outputs: list[str] = []
+
+    def run(self, argv, **kwargs):
+        result = real_run(self, argv, **kwargs)
+        if str(argv[0]) == str(self.ffmpeg):
+            outputs.append(str(argv[-1]))
+            if str(argv[-1]) == "-":  # our full decode just finished
+                for path, payload in claims.items():
+                    path.write_bytes(payload)
+        return result
+
+    monkeypatch.setattr(FFmpegTools, "run", run)
+    return outputs
+
+
+@pytest.fixture
+def collision_source(tools, tmp_path):
+    src = make_luma_step_video(tools, tmp_path / "s.mp4", width=160, height=80,
+                               fps=Fraction(30), frames=3, step_frame=1)
+    return probe_source(src, tools, declared_projection="equirect")
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("mode", ["fail", "unique"])
+def test_late_output_collision(tools, tmp_path, monkeypatch, mode, collision_source):
+    out = tmp_path / "race.mp4"
+    claims = {out.with_name(n): b"other job's " + n.encode() for n in ("race.mp4", "race-1.mp4")}
+    outputs = _claim_after_decode(monkeypatch, claims)
+
+    res = render_static(make_plan(collision_source), collision_source, tools, out,
+                        StaticRenderConfig(out_width=160, out_height=90), on_exists=mode)
+
+    # exactly one encode and one decode: a collision never repeats work
+    assert len(outputs) == 2 and outputs[0].endswith(".partial") and outputs[1] == "-", outputs
+    for path, payload in claims.items():
+        assert path.read_bytes() == payload, "another job's artifact must survive untouched"
+    assert not list(tmp_path.glob("*.partial"))
+    if mode == "fail":
+        assert res.status == "failed" and res.error.startswith("OutputExistsError")
+        assert not out.with_name("race-2.mp4").exists()
+        return
+    assert res.status == "succeeded", res.error
+    assert res.artifact == out.with_name("race-2.mp4")
+    v = [s for s in run_ffprobe_json(tools, res.artifact)["streams"] if s["codec_type"] == "video"][0]
+    assert (v["width"], v["height"]) == (160, 90)
+    assert ("unique-output", str(res.artifact)) in res.events
+    assert res.events[-1] == ("committed", str(res.artifact))
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["race-1.mp4", "race-2.mp4", "race.mp4", "s.mp4"]
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("failure", ["cancelled", "io-error"])
+def test_unique_non_collision_commit_stops_retry(tools, tmp_path, monkeypatch, failure, collision_source):
+    import errno
+    import threading
+    import vibecut.render.static as renderer
+    out = tmp_path / "stop.mp4"
+    cancel = threading.Event()
+    tried: list[str] = []
+    if failure == "cancelled":
+        out.write_bytes(b"other job's artifact")  # attempt 1 collides for real
+        real_commit = renderer.commit_artifact
+
+        def commit(tmp, final):
+            tried.append(Path(final).name)
+            try:
+                return real_commit(tmp, final)
+            finally:
+                cancel.set()  # lands between attempt 1 and attempt 2
+
+        monkeypatch.setattr(renderer, "commit_artifact", commit)
+    else:
+        def refuse(tmp, final):
+            tried.append(Path(final).name)
+            raise OSError(errno.EPERM, "injected: hard links unsupported")
+
+        monkeypatch.setattr(renderer.os, "link", refuse)
+
+    res = render_static(make_plan(collision_source), collision_source, tools, out,
+                        StaticRenderConfig(out_width=160, out_height=90), on_exists="unique", cancel_event=cancel)
+    assert tried == ["stop.mp4"] and not out.with_name("stop-1.mp4").exists()
+    assert not list(tmp_path.glob("*.partial")) and all(s != "committed" for s, _ in res.events)
+    if failure == "cancelled":
+        assert res.status == "cancelled" and res.artifact is None and res.error is None
+        assert out.read_bytes() == b"other job's artifact"
+    else:
+        assert res.status == "failed" and res.error.startswith("ExportError")
+        assert "no-clobber commit unavailable" in res.error
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("when", ["before-render", "during-render"])
+def test_unique_exhaustion_bounded(tools, tmp_path, monkeypatch, when, collision_source):
+    import vibecut.render.static as renderer
+    monkeypatch.setattr(renderer, "_MAX_UNIQUE_SUFFIX", 3)
+    out = tmp_path / "full.mp4"
+    names = ["full.mp4", "full-1.mp4", "full-2.mp4", "full-3.mp4"]
+    claims = {tmp_path / n: b"" for n in names}
+    if when == "before-render":
+        for path in claims:
+            path.touch()
+    outputs = _claim_after_decode(monkeypatch, claims if when == "during-render" else {})
+
+    res = render_static(make_plan(collision_source), collision_source, tools, out,
+                        StaticRenderConfig(out_width=160, out_height=90), on_exists="unique")
+
+    assert res.status == "failed" and res.error.startswith("OutputExistsError"), res.error
+    assert not (tmp_path / "full-4.mp4").exists() and not list(tmp_path.glob("*.partial"))
+    assert all(path.is_file() and path.stat().st_size == 0 for path in claims)
+    if when == "before-render":
+        assert outputs == [], "exhaustion known up front must not encode"
+    else:
+        assert len(outputs) == 2, "one encode and one decode"
 
 
 @requires_ffmpeg
@@ -661,6 +812,27 @@ def test_foreign_temporary_artifact_is_preserved(tools, tmp_path):
     result = render_static(make_plan(source), source, tools, out, job_id="same-job")
     assert result.status == "failed" and not out.exists()
     assert foreign.read_bytes() == b"another owner's data"
+
+
+@requires_ffmpeg
+def test_committed_export_survives_temporary_file_cleanup_failure(tools, tmp_path, monkeypatch, caplog):
+    src = make_marker_equirect(tools, tmp_path / "source.mp4", yaw_deg=0, pitch_deg=0)
+    source = probe_source(src, tools, declared_projection="equirect")
+    out = tmp_path / "export.mp4"
+    partial = tmp_path / ".export.mp4.tmp-cleanup.partial"
+    unlink = Path.unlink
+
+    def busy_file(path, *args, **kwargs):
+        if path == partial:
+            raise PermissionError("temporary file is busy")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", busy_file)
+    result = render_static(make_plan(source), source, tools, out,
+                           StaticRenderConfig(out_width=160, out_height=90), job_id="cleanup")
+    assert result.status == "succeeded" and result.artifact == out
+    assert out.is_file() and partial.samefile(out)
+    assert partial.name in caplog.text and "temporary file is busy" in caplog.text
 
 
 @requires_ffmpeg

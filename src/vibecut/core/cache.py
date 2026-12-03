@@ -89,6 +89,8 @@ class Cache:
         name = meta.get("payload_name", f"{key}.bin")
         if not isinstance(name, str) or Path(name).name != name:
             raise CacheError("invalid cache payload reference")
+        if name != f"{key}.bin" and not (name.startswith(f"{key}.payload-") and name.endswith(".bin")):
+            raise CacheError("payload does not belong to this cache key")
         return self.root / name
 
     def has(self, key: str) -> bool:

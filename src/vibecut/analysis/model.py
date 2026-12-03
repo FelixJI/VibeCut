@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import threading
 import time
 from fractions import Fraction
@@ -48,8 +49,8 @@ SELECT_PROMPT_VERSION = "select-v3-image-evidence"
 SELECTION_ALGORITHM_VERSION = "consume-evidenced-union-v2"
 
 _CHAT_PATH = "/v1/chat/completions"
-_OOM_MARKERS = ("out of memory", "oom", "not enough memory")
-_NO_VISION_MARKERS = ("image", "vision", "multimodal")
+_OOM_MESSAGE = re.compile(r"\b(?:oom|out of memory|not enough memory)\b")
+_NO_VISION_MARKERS = ("image input", "images", "vision", "multimodal")
 
 
 def _obj(props: dict, required: list[str]) -> dict:
@@ -279,12 +280,12 @@ class ModelClient:
             elif err is not None:
                 message = str(err)
         low = message.lower()
-        if any(marker in low for marker in _OOM_MARKERS):
+        if _OOM_MESSAGE.search(low.replace("_", " ")):
             return ModelOOMError(f"model server OOM: {message[:200]}")
         if any(marker in low for marker in _NO_VISION_MARKERS) and any(
-            w in low for w in ("not support", "unsupported", "does not", "unable", "invalid")
+            w in low for w in ("not support", "unsupported", "does not accept")
         ):
-            return NoVisionError(f"model rejected image input: {message[:200]}")
+            return NoVisionError(f"model rejected image input: {message[:200]}", stage="model-request")
         return ModelAPIError(f"chat completions http {code}: {message[:200]}", code="api-error")
 
     @staticmethod
@@ -359,16 +360,7 @@ class ModelClient:
         ]
 
         def to_observations(raw):
-            items = validate.validate_observations(raw, frozenset(img_ids))
-            out = []
-            for item in items:
-                t, view_id = meta[item["img_id"]]
-                out.append(Observation(
-                    img_id=item["img_id"], time_rel=t, view_id=view_id,
-                    subjects=tuple(item["subjects"]), scene=item["scene"],
-                    quality=item["quality"], motion_hint=item["motion_hint"],
-                ))
-            return out
+            return validate.observations_for_batch(raw, {img_id: meta[img_id] for img_id in img_ids})
 
         return self._chat_with_repair(
             messages, OBSERVE_RESPONSE_SCHEMA, "view_observations",
@@ -400,30 +392,30 @@ class ModelClient:
             {"role": "user", "content": [{"type": "text", "text": text}]},
         ]
 
-        dropped_all: list[str] = []
+        rejected_attempts: list[str] = []
 
         def to_selections(raw):
             valid, dropped = validate.validate_selections(raw, candidate_windows, evidence)
-            dropped_all.extend(dropped)
             if not valid and dropped:
                 # every returned item was invalid -> bounded repair retry;
                 # a well-formed EMPTY list is a legitimate "no matches"
                 # answer (zero-match policy, AC4) and is never retried.
                 from vibecut.analysis.errors import ValidationFailureError
 
+                rejected_attempts.extend(dropped)
                 raise ValidationFailureError("no valid selections after validation: " + "; ".join(dropped[:3]))
-            return valid
+            return valid, dropped
 
         try:
-            items, repair_errors = self._chat_with_repair(
+            (items, dropped), repair_errors = self._chat_with_repair(
                 messages, SELECT_RESPONSE_SCHEMA, "candidate_selection",
                 kind="select", validator=to_selections, images=0, max_tokens=self.selection_max_tokens, cancel_event=cancel_event,
             )
         except AnalysisError as exc:
-            if dropped_all:
+            if rejected_attempts:
                 # preserve confirmed-invalid items for diagnostics even when
                 # the stage fails (AC3/AC5: rejection stays observable)
-                exc.dropped_items = list(dropped_all)
+                exc.dropped_items = rejected_attempts
             raise
         selections = [
             ModelSelection(
@@ -433,4 +425,4 @@ class ModelClient:
             )
             for i in items
         ]
-        return selections, repair_errors, dropped_all
+        return selections, repair_errors, dropped

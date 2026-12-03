@@ -148,6 +148,24 @@ def test_corrupt_meta_treated_as_absent(tmp_path):
     assert cache.get("c" * 32) is None
 
 
+def test_payload_reference_must_belong_to_its_own_key(tmp_path):
+    import json
+    from vibecut.core.cache import CacheError
+
+    cache = Cache(tmp_path)
+    legacy = tmp_path / "old.bin"
+    legacy.write_bytes(b"old format")
+    manifest = tmp_path / "old.json"
+    manifest.write_text(json.dumps({"has_payload": True}), encoding="utf-8")
+    assert cache.get("old")[1] == legacy
+
+    other = cache.put_atomic("other", {}, lambda path: path.write_bytes(b"other preview"))
+    manifest.write_text(json.dumps({"has_payload": True, "payload_name": other.name}), encoding="utf-8")
+    with pytest.raises(CacheError):
+        cache.invalidate("old")
+    assert other.read_bytes() == b"other preview"
+
+
 def test_put_atomic_validator_failure_preserves_previous_entry(tmp_path):
     """Failure injection: a rejected payload must not disturb a valid entry."""
     cache = Cache(tmp_path / "cache")
