@@ -7,7 +7,11 @@ Rules (task #5 contract):
     within a <=1 s tolerance;
   * no material is fabricated and nothing loops to pad duration - if the
     available relevant material is short, the plan is *short* with an
-    explicit reason; zero matches yield an *empty* plan for manual review.
+    explicit reason; zero matches yield an *empty* plan for manual review;
+  * every retained segment keeps, within its <= 4 evidence entries, the exact
+    anchor (candidate + image) that placed it and supplied its reason: the
+    original order is kept and the anchor only displaces the last entry when
+    the cap would cut it off.
 """
 
 from __future__ import annotations
@@ -88,7 +92,7 @@ def build_selection_plan(
                             options.append((sel.weight, index, cand, sel, iid, t))
             if not options:
                 break  # no actual image supports another retained segment
-            _, index, anchor, selected, _, time_rel = max(options, key=lambda option: option[0])
+            _, index, anchor, selected, anchor_img, time_rel = max(options, key=lambda option: option[0])
             lo, hi = intervals.pop(index)
             take = min(hi - lo, params.max_segment_s, remaining)
             if take < min(params.min_take_s, duration_s):
@@ -100,6 +104,10 @@ def build_selection_plan(
                     for iid, t in zip(sel.img_ids, sel.times_rel) if start <= t < end]
             if not refs:
                 continue
+            refs = refs[:4]
+            anchor_ref = (anchor, selected, anchor_img, time_rel)
+            if anchor_ref not in refs:
+                refs[-1] = anchor_ref
             chosen.append((start, end, anchor, selected, refs))
             total += end - start
             intervals.extend((a, b) for a, b in ((lo, start), (end, hi)) if a < b)
@@ -111,7 +119,7 @@ def build_selection_plan(
         evidence = tuple(EvidenceRef(candidate_id=cand.candidate_id, time_rel=t, view_id=cand.view_id,
                                      img_id=iid, source_id=cand.source_id,
                                      direction=direction_of(cand, sel) if direction_of else None)
-                         for cand, sel, iid, t in refs[:4])
+                         for cand, sel, iid, t in refs)
         segments.append(SegmentDraft(segment_id=f"seg{index + 1:03d}", source_id=anchor.source_id,
                                      cut_in_rel=start, cut_out_rel=end, view_id=anchor.view_id,
                                      reason=selected.reason, evidence=evidence,

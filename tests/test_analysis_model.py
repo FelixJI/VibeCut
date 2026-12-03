@@ -276,3 +276,58 @@ def test_one_observed_image_cannot_be_moved_to_another_time_or_bbox():
         assert selections[0].img_ids == ("actual-image",)
     finally:
         lm.stop()
+
+
+# -- issue #18: dropped items describe the final response; retry diagnostics stay
+
+
+def _item(cid, iid, reason="x"):
+    return {"candidate_id": cid, "img_ids": [iid], "relevance": 0.9, "confidence": 0.8, "reason": reason}
+
+
+def _three_candidates():
+    from fractions import Fraction
+
+    windows = {"c0001": (Fraction(0), Fraction(2)), "c0002": (Fraction(5), Fraction(8)), "c0003": (Fraction(9), Fraction(12))}
+    payload = [{"candidate_id": cid, "observed": [{"img_id": iid, "time_rel": time}]}
+               for cid, iid, time in (("c0001", "a", "1/1"), ("c0002", "b", "6/1"), ("c0003", "c", "10/1"))]
+    return windows, payload
+
+
+@pytest.mark.parametrize("final_items, dropped_cid", [
+    ([_item("c0002", "b", "风景好")], None),  # clean retry: nothing dropped
+    ([_item("c0002", "b", "风景好"), _item("c0003", "not-provided")], "c0003"),  # only this response's drop
+], ids=["clean-retry", "retry-with-drop"])
+def test_select_successful_retry_reports_only_the_final_response_drops(final_items, dropped_cid):
+    windows, payload = _three_candidates()
+    lm = OfflineLM().start()
+    try:
+        client, metering = _client(lm)
+        lm.chat_script.append({"content": select_payload([_item("cXXXX", "a")])})  # round 1: all invalid
+        lm.chat_script.append({"content": select_payload(final_items)})
+        sels, repairs, dropped = client.select({"priority": "scenery"}, payload, windows)
+        assert [s.candidate_id for s in sels] == ["c0002"]
+        assert len(repairs) == 1 and metering.retry_count == 1  # retry diagnostic kept
+        if dropped_cid is None:
+            assert dropped == []
+        else:
+            assert len(dropped) == 1 and dropped[0].startswith(dropped_cid + ":")
+    finally:
+        lm.stop()
+
+
+def test_select_final_failure_still_attaches_every_confirmed_invalid_item():
+    from vibecut.analysis.errors import ValidationFailureError
+
+    windows, payload = _three_candidates()
+    lm = OfflineLM().start()
+    try:
+        client, _ = _client(lm)
+        lm.chat_script.append({"content": select_payload([_item("cXXXX", "a")])})
+        lm.chat_script.append({"content": select_payload([_item("c0001", "not-provided")])})
+        with pytest.raises(ValidationFailureError) as exc:
+            client.select({"priority": "person"}, payload, windows)
+        dropped = getattr(exc.value, "dropped_items", [])
+        assert len(dropped) == 2 and dropped[-1].startswith("c0001:")  # both rounds stay observable
+    finally:
+        lm.stop()

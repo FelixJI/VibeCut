@@ -26,16 +26,25 @@ def test_analyze_help_lists_options():
     assert exc.value.code == 0
 
 
-def test_analyze_rejects_public_endpoint(monkeypatch, tmp_path):
+def test_analyze_rejects_public_endpoint(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tmp_path / "missing-ffmpeg"))
     rc = run_cli(monkeypatch, tmp_path, "analyze", tmp_path / "nope", tmp_path / "x.mp4",
                  "--focus", "人物优先", "--endpoint", "http://8.8.8.8:1234")
     assert rc == 2  # usage: non-loopback endpoint rejected before any connection
+    assert "loopback" in capsys.readouterr().err
 
 
-def test_analyze_rejects_bad_focus(monkeypatch, tmp_path):
+def test_analyze_rejects_bad_focus(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tmp_path / "missing-ffmpeg"))
     rc = run_cli(monkeypatch, tmp_path, "analyze", tmp_path / "nope", tmp_path / "x.mp4",
                  "--focus", "   ")
     assert rc == 2
+    assert "--focus" in capsys.readouterr().err
+
+
+def test_analyze_valid_arguments_require_media_tools(monkeypatch, tmp_path):
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tmp_path / "missing-ffmpeg"))
+    assert run_cli(monkeypatch, tmp_path, "analyze", "project", "input.mp4", "--focus", "人物") == 3
 
 
 @requires_ffmpeg
