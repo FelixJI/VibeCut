@@ -26,11 +26,11 @@ class BoundCameraPath:
     schema_version: int = 1
 
     def __post_init__(self):
-        _check(self.schema_version == 1, "unsupported bound camera schema")
+        _check(self.schema_version in (1, 2), "unsupported bound camera schema")
         _check(self.geometry_revision == GEOMETRY_REVISION, "stale geometry revision")
         _check(self.aspect in ("16:9", "9:16"), "aspect must be 16:9 or 9:16")
         _check(bool(self.asset_id), "camera asset binding missing")
-        _check(self.camera.provenance == "user", "dynamic camera requires user locks")
+        _check(self.camera.provenance == ("user" if self.schema_version == 1 else "derived"), "camera provenance disagrees with bound path version")
         times = [t for t, _ in self.camera.keys]
         _check(all(isinstance(t, Fraction) and t >= 0 for t in times), "camera times must be nonnegative Fractions")
         _check(all(isinstance(t, Fraction) for t in self.cuts), "cut times must be Fractions")
@@ -60,7 +60,7 @@ class BoundCameraPath:
                           arc(a.roll_deg, b.roll_deg), a.h_fov_deg + (b.h_fov_deg - a.h_fov_deg) * f)
 
     def to_json(self):
-        return {"schema_version": 1, "geometry_revision": self.geometry_revision, "asset_id": self.asset_id,
+        return {"schema_version": self.schema_version, "geometry_revision": self.geometry_revision, "asset_id": self.asset_id,
                 "aspect": self.aspect, "camera": self.camera.to_json(), "cuts": [frac_str(t) for t in self.cuts]}
 
     @classmethod

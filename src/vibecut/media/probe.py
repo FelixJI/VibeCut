@@ -477,7 +477,7 @@ def validate_output(
 
     Must pass before an artifact is committed or a success event published.
     """
-    probe = _ffprobe_json(tools, path, ["-show_format", "-show_streams"])
+    probe = _ffprobe_json(tools, path, ["-show_format", "-show_streams"], timeout_s=timeout_s)
     streams = probe.get("streams", [])
     video = [s for s in streams if s.get("codec_type") == "video"]
     audio = [s for s in streams if s.get("codec_type") == "audio"]
