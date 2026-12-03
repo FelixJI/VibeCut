@@ -199,6 +199,37 @@ def _source_json(schema_version=CONTRACT_VERSION) -> dict:
     }
 
 
+@pytest.mark.parametrize("schema_version", [1, PROJECT_SCHEMA_VERSION])
+def test_load_rejects_conflicting_records_for_one_source(tmp_path, schema_version):
+    project = make_project(tmp_path)
+    source = _source_json()
+    payload = project.to_payload()
+    payload["project_schema_version"] = schema_version
+    payload["sources"] = [source, {**source, "path": "another.mp4"}]
+    original = json.dumps(payload)
+    project.path.write_text(original, encoding="utf-8")
+
+    with pytest.raises(ProjectFormatError, match=source["source_id"]):
+        Project.load(project.path)
+    assert project.path.read_text(encoding="utf-8") == original
+
+
+def test_load_keeps_distinct_sources_and_accepts_equivalent_duplicates(tmp_path):
+    project = make_project(tmp_path)
+    first = _source_json()
+    fingerprint = "cd" * 32
+    second = {**first, "source_id": f"v1:{fingerprint[:16]}",
+              "content_fingerprint": fingerprint, "path": "second.mp4"}
+    payload = project.to_payload()
+    payload["sources"] = [first, second, {**first, "timeline_origin": "0/1"}]
+    project.path.write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = Project.load(project.path)
+    assert [source.path for source in loaded.sources.values()] == [first["path"], second["path"]]
+    loaded.save()
+    assert Project.load(project.path).sources == loaded.sources
+
+
 def test_load_rejects_nested_unknown_contract_versions(tmp_path):
     """Unknown versions nested inside sources/assets/plans(camera)/jobs are
     rejected at load, and the file is left exactly as it was."""
