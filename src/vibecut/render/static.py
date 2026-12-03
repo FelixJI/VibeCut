@@ -7,7 +7,8 @@ Pipeline order (invariant - never reordered):
   4. run ffmpeg via bounded process management and wait for the real exit;
   5. probe-validate the temp artifact (contract assertions);
   6. re-verify the source fingerprint (detect mid-render source mutation);
-  7. commit with a no-clobber link (atomic on both Windows and POSIX);
+  7. commit with a no-clobber link (atomic on both Windows and POSIX); in
+       "unique" mode that link result picks the ``stem-N`` sibling;
   8. only then report success (the caller publishes the succeeded JobEvent).
 
 Cancellation, timeouts and non-zero exits abort before step 5 - no partial
@@ -97,15 +98,21 @@ def _dec(f: Fraction, digits: int = 6) -> str:
     return f"{sign}{scaled // scale}.{scaled % scale:0{digits}d}"
 
 
-def _unique_destination(final: Path) -> Path:
-    """First free ``stem-N.ext`` name next to ``final`` (never overwrite)."""
-    if not final.exists():
-        return final
-    for i in range(1, 1000):
-        cand = final.with_name(f"{final.stem}-{i}{final.suffix}")
-        if not cand.exists():
-            return cand
-    raise ExportError(f"cannot find a free unique name next to {final}")
+_MAX_UNIQUE_SUFFIX = 999  # the requested name plus stem-1 .. stem-999
+
+
+def _unique_candidates(final: Path):
+    """``final`` itself, then ``stem-N.ext`` for N = 1.._MAX_UNIQUE_SUFFIX."""
+    yield final
+    for i in range(1, _MAX_UNIQUE_SUFFIX + 1):
+        yield final.with_name(f"{final.stem}-{i}{final.suffix}")
+
+
+def _no_free_name(final: Path) -> OutputExistsError:
+    return OutputExistsError(
+        f"cannot find a free unique name next to {final} "
+        f"(the requested name and -1..-{_MAX_UNIQUE_SUFFIX} are all taken)"
+    )
 
 
 def _remove_temp_artifact(path: Path) -> None:
@@ -135,6 +142,18 @@ def commit_artifact(tmp: Path, final: Path) -> Path:
     # The final name is already published. A busy temporary link is only a cleanup error.
     _remove_temp_artifact(tmp)
     return final
+
+
+def _commit_unique(tmp: Path, requested: Path, *, cancel_event: Optional[threading.Event] = None) -> Optional[Path]:
+    """Claim the first available name atomically. Return None on cancellation."""
+    for cand in _unique_candidates(requested):
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        try:
+            return commit_artifact(tmp, cand)
+        except OutputExistsError:
+            continue
+    raise _no_free_name(requested)
 
 
 def build_ffmpeg_argv(
@@ -303,11 +322,10 @@ def render_static(
     except OSError as exc:
         return _fail(ExportError(f"output directory unavailable: {exc}"))
     if out_path.exists():
-        if on_exists == "unique":
-            out_path = _unique_destination(out_path)
-            events.append(("unique-output", str(out_path)))
-        else:
+        if on_exists != "unique":
             return _fail(OutputExistsError(f"output already exists: {out_path}"))
+        if all(candidate.exists() for candidate in _unique_candidates(out_path)):
+            return _fail(_no_free_name(out_path))
 
     # 2. build argv; temp file in the OUTPUT directory (same volume -> atomic).
     # The temp name carries the FULL job_id (uuid) and is exclusively ours:
@@ -451,13 +469,19 @@ def render_static(
             events.append(("cancelled", "before commit"))
             return RenderResult(job_id=job_id, status="cancelled", cache_key=cache_key, events=tuple(events))
 
-        # 7. no-clobber commit
+        # 7. Commit the validated file without replacing another job's output.
         try:
-            final = commit_artifact(tmp_out, out_path)
+            final = (_commit_unique(tmp_out, out_path, cancel_event=cancel_event) if on_exists == "unique"
+                     else commit_artifact(tmp_out, out_path))
         except (OutputExistsError, ExportError) as exc:
             if cached_payload is not None:
                 events.append(("cache-kept", "cached preview validated and decoded; commit failed on the output side"))
             return _fail(exc)
+        if final is None:  # cancelled between candidate commits
+            events.append(("cancelled", "before unique commit retry"))
+            return RenderResult(job_id=job_id, status="cancelled", cache_key=cache_key, events=tuple(events))
+        if final != out_path:
+            events.append(("unique-output", str(final)))
         events.append(("committed", str(final)))
 
         # 8. Fresh renders publish a cache generation; hits retain the immutable manifest/payload.
