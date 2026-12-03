@@ -360,7 +360,8 @@ def _write_result_noclobber(out: Path, payload: dict) -> bool:
     Write to a unique temp file in the target directory, fsync it, then
     publish via ``os.link`` (an atomic no-clobber create): readers either see
     the previous file or the complete new one - never a half-written JSON.
-    Returns False when the target already exists.
+    Returns False when the target already exists. Temp-file cleanup failures
+    are reported separately from publication errors.
     """
     import os
     import tempfile
@@ -379,7 +380,10 @@ def _write_result_noclobber(out: Path, payload: dict) -> bool:
         except FileExistsError:
             return False
     finally:
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"warning: could not remove temporary file {tmp}: {exc}", file=sys.stderr)
 
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
