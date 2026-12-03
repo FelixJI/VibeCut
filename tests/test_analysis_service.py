@@ -11,6 +11,7 @@ import sys
 import threading
 from fractions import Fraction
 from pathlib import Path
+from shutil import copyfile
 
 import pytest
 from conftest import make_luma_step_video, requires_ffmpeg
@@ -100,6 +101,26 @@ def _views():
     from vibecut.analysis.views import default_view_set
 
     return default_view_set()
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("corruption,reason", [("truncated", "ffprobe"), ("wrong_dimensions", "resolution")])
+def test_invalid_cached_proxy_returns_analysis_failure(luma_source, tools, tmp_path, lm, corruption, reason):
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    proxy = ensure_proxy(luma_source, tools, cache)
+    if corruption == "truncated":
+        Path(proxy.path).write_bytes(b"incomplete synthetic proxy")
+    else:
+        copyfile(luma_source.path, proxy.path)
+
+    result = analyze(luma_source, None, tools, cache, _config(), parse_focus("人物"),
+                     transport=LoopbackTransport(lm.base_url))
+    assert result.status == "failed" and result.plan is None
+    assert result.metering.requests == []
+    diagnostic, = result.diagnostics
+    assert diagnostic["stage"] == "extraction" and reason in diagnostic["message"]
 
 
 @requires_ffmpeg

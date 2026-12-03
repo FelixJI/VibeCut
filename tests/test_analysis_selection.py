@@ -155,3 +155,25 @@ def test_adjacent_windows_with_different_views_keep_separate_camera_segments():
     assert [(s.cut_in_rel, s.cut_out_rel, s.view_id) for s in result.segments] == [
         (Fraction(0), Fraction(4), "eq-150"), (Fraction(4), Fraction(8), "eq+30")]
     assert all(e.view_id == s.view_id for s in result.segments for e in s.evidence)
+
+
+# -- issue #18: the anchor (candidate + image) that decided a segment stays traceable
+
+
+def test_merged_windows_keep_the_anchor_image_that_decided_the_segment():
+    # five intersecting same-view windows merge; the highest-weight candidate
+    # (c5) places the window and supplies the reason, yet the four earlier
+    # images used to push its anchor out of the <=4 evidence entries
+    cands = tuple(_cand(cid, start, start + 4) for cid, start in zip(("c1", "c2", "c3", "c4", "c5"), range(5)))
+    sels = tuple(_sel(cid, relevance=0.5) for cid in ("c1", "c2", "c3", "c4")) + (
+        _sel("c5", relevance=0.9, reason="c5 决定了这个片段"),)
+    plan = build_selection_plan(cands, sels, _focus(duration=30), Fraction(60))
+    assert len(plan.segments) == 1
+    seg = plan.segments[0]
+    assert (seg.cut_in_rel, seg.cut_out_rel) == (Fraction(0), Fraction(8))
+    assert seg.reason == "c5 决定了这个片段" and seg.relevance == 0.9
+    # original order kept, capped at 4; the anchor only displaces the last entry
+    assert [(e.candidate_id, e.img_id, e.time_rel) for e in seg.evidence] == [
+        ("c1", "c1.image", Fraction(2)), ("c2", "c2.image", Fraction(3)),
+        ("c3", "c3.image", Fraction(4)), ("c5", "c5.image", Fraction(6))]
+    assert all(seg.cut_in_rel <= e.time_rel < seg.cut_out_rel for e in seg.evidence)
