@@ -317,24 +317,23 @@ def _cmd_sequence(args):
 
 def _record_result(project, result, job_id):
     import vibecut.core.jobs as jobs
-    from vibecut.core.project import ProjectError, StaleRevisionError
+    from vibecut.core.project import ProjectError
 
+    succeeded = result.status == "succeeded"
+    event = jobs.make_event(job_id, project.revision, result.status,
+                            artifact=str(result.artifact) if succeeded else None, error=result.error)
     try:
-        if result.status == "succeeded":
-            project.add_job_event(jobs.make_event(
-                job_id, project.revision, "succeeded", artifact=str(result.artifact)
-            ))
-            project.save()
+        project.add_job_event(event)
+        project.save()
+    except (ProjectError, OSError) as exc:
+        print(f"could not save job {job_id[:8]} to {project.path}: {exc}", file=sys.stderr)
+        if succeeded:
+            print(f"output committed: {result.artifact}", file=sys.stderr)
+            return EXIT_RENDER
+    else:
+        if succeeded:
             print(f"succeeded: {result.artifact} (job {job_id[:8]})")
             return EXIT_OK
-        project.add_job_event(jobs.make_event(
-            job_id, project.revision, result.status, error=result.error
-        ))
-        project.save()
-    except StaleRevisionError:
-        pass  # late event: never overwrite a newer project revision
-    except ProjectError as exc:
-        print(f"warning: could not persist project state: {exc}", file=sys.stderr)
 
     if result.status == "cancelled":
         print("cancelled", file=sys.stderr)

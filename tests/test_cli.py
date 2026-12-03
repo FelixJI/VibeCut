@@ -32,6 +32,56 @@ def test_version_and_help(capsys):
     assert exc.value.code == 0
 
 
+@requires_ffmpeg
+def test_export_reports_committed_file_when_job_save_fails(tools, tmp_path, monkeypatch, capsys):
+    from vibecut.core import project as project_module
+
+    project_dir = tmp_path / "project"
+    assert run_cli(monkeypatch, tmp_path, "init", project_dir) == 0
+    src = make_marker_equirect(tools, tmp_path / "pano.mp4", yaw_deg=0, pitch_deg=0)
+    requested = tmp_path / "movie.mp4"
+    requested.write_bytes(b"previous export")
+    write = project_module.write_json_atomic
+
+    def fail_job_save(path, payload):
+        if any(job["status"] == "succeeded" for job in payload["jobs"]):
+            raise OSError("disk full while saving project")
+        write(path, payload)
+
+    monkeypatch.setattr(project_module, "write_json_atomic", fail_job_save)
+    rc = run_cli(monkeypatch, tmp_path, "export", project_dir, src, requested,
+                 "--projection", "equirect", "--unique-suffix")
+    committed = tmp_path / "movie-1.mp4"
+    assert rc == 4
+    assert committed.is_file() and requested.read_bytes() == b"previous export"
+    assert project_module.Project.load(project_dir / project_module.PROJECT_FILENAME).jobs == []
+    error = capsys.readouterr().err
+    assert str(committed) in error and "disk full while saving project" in error
+    assert "render failed" not in error
+
+
+@pytest.mark.parametrize(("status", "error", "expected_code"), [
+    ("cancelled", None, 4),
+    ("failed", "OutputExistsError: busy", 5),
+])
+def test_job_save_conflict_preserves_render_diagnostic(tmp_path, monkeypatch, capsys, status, error, expected_code):
+    from vibecut.cli import _record_result
+    from vibecut.core.project import Project, StaleRevisionError
+    from vibecut.render.static import RenderResult
+
+    project = Project.create(tmp_path)
+    project.save()
+
+    def reject_save():
+        raise StaleRevisionError("project revision changed")
+
+    monkeypatch.setattr(project, "save", reject_save)
+    result = RenderResult("job", status, error=error)
+    assert _record_result(project, result, result.job_id) == expected_code
+    stderr = capsys.readouterr().err
+    assert "project revision changed" in stderr and (error or "cancelled") in stderr
+
+
 def test_missing_tools_reports_exit_3(tmp_path, monkeypatch):
     monkeypatch.setenv("VIBECUT_FFMPEG", str(tmp_path / "nonexistent-ffmpeg"))
     rc = run_cli(monkeypatch, tmp_path, "inspect", str(tmp_path / "whatever.mp4"))
