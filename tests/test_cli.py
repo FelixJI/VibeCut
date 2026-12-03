@@ -60,7 +60,7 @@ def test_full_static_export_flow(tools, tmp_path, monkeypatch):
     assert run_cli(monkeypatch, tmp_path, "add-source", proj_dir, src, "--projection", "equirect") == 0
 
     rc = run_cli(monkeypatch, tmp_path, "export", proj_dir, src, out,
-                 "--projection", "equirect", "--yaw", "90", "--hfov", "90")
+                 "--projection", "equirect", "--yaw", "90", "--hfov", "90", "--in", "0", "--timeout", "60")
     assert rc == 0, f"export failed with exit {rc}"
     assert out.is_file()
 
@@ -169,3 +169,32 @@ sys.exit(main(["export", {str(project.path)!r}, {str(src)!r},
     finally:
         stdout, stderr = owner.communicate(timeout=15)
     assert owner.returncode == 4, (stdout, stderr)
+
+
+@pytest.mark.parametrize("argv", [
+    ["init", "proj", "--fps", "1/0"],
+    ["init", "proj", "--fps", "0"],
+    ["export", "proj", "src.mp4", "out.mp4", "--fps", "-1"],
+    ["export", "proj", "src.mp4", "out.mp4", "--in", "1/0"],
+    ["export", "proj", "src.mp4", "out.mp4", "--out", "0/0"],
+    ["analyze", "proj", "src.mp4", "--focus", "人物", "--target-duration", "1/0"],
+    ["export", "proj", "src.mp4", "out.mp4", "--timeout", "0"],
+    ["render-sequence", "proj", "seq.json", "out.mp4", "--timeout", "-5"],
+    ["analyze", "proj", "src.mp4", "--focus", "人物", "--timeout", "nan"],
+    ["export", "proj", "src.mp4", "out.mp4", "--timeout", "inf"],
+], ids=lambda argv: "=".join(argv[-2:]))
+def test_invalid_numeric_option_is_usage_error(monkeypatch, tmp_path, capsys, argv):
+    option, value = argv[-2:]
+    with pytest.raises(SystemExit) as exc:
+        run_cli(monkeypatch, tmp_path, *argv)
+    assert exc.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err.startswith("usage: vibecut")
+    assert f"vibecut {argv[0]}: error: argument {option}: " in captured.err and value in captured.err
+    assert list(tmp_path.iterdir()) == []  # rejected before any handler: nothing created
+
+
+def test_init_accepts_exact_rational_fps(monkeypatch, tmp_path):
+    assert run_cli(monkeypatch, tmp_path, "init", "proj", "--fps", "60000/1001") == 0
+    payload = json.loads((tmp_path / "proj" / "vibecut.project.json").read_text(encoding="utf-8"))
+    assert payload["fps"] == "60000/1001"
