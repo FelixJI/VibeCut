@@ -11,6 +11,7 @@ from fractions import Fraction as F
 from pathlib import Path
 
 import pytest
+from conftest import expire_process_timeout_when_ready
 from vibecut.analysis.extract import probe_asset_timing
 from vibecut.analysis.errors import ModelCancelledError, ExtractionError
 from vibecut.core.proc import run_bounded
@@ -21,6 +22,9 @@ from vibecut.media import probe
 @pytest.mark.parametrize("mode", ["cancel", "timeout"])
 def test_asset_probe_aborts_blocked_child_and_cleans_temp(tmp_path,monkeypatch,phase,mode):
     ready = tmp_path / "ready"
+    timeout_s = 5
+    if mode == "timeout":
+        expire_process_timeout_when_ready(monkeypatch, ready, timeout_s)
     cancel = threading.Event()
     children = []
     original_popen, original_mkstemp = subprocess.Popen, tempfile.mkstemp
@@ -46,7 +50,13 @@ def test_asset_probe_aborts_blocked_child_and_cleans_temp(tmp_path,monkeypatch,p
             packets = "-show_packets" in args
             blocked = packets == (phase == "packets")
             if blocked:
-                script = f"from pathlib import Path; import time; Path({str(ready)!r}).touch(); time.sleep(20)"
+                script = (
+                    f"from pathlib import Path; import time; ready = Path({str(ready)!r})\n"
+                    "tmp = ready.with_suffix('.tmp')\n"
+                    "tmp.write_text(str(time.monotonic()))\n"
+                    "tmp.replace(ready)\n"
+                    "time.sleep(20)"
+                )
             elif packets:
                 script = "print('pts=0|flags=K_\\npts=1|flags=__')"
             else:
@@ -61,10 +71,11 @@ def test_asset_probe_aborts_blocked_child_and_cleans_temp(tmp_path,monkeypatch,p
     start = time.monotonic()
     with pytest.raises(ModelCancelledError if mode == "cancel" else ExtractionError) as raised:
         probe_asset_timing(Tools(),"synthetic.mp4",expected_fps=F(1),expected_frames=2,
-                           cancel_event=cancel,timeout_s=5 if mode == "cancel" else .8)
+                           cancel_event=cancel,timeout_s=timeout_s)
     assert raised.value.stage == "asset-timing"
     assert raised.value.code == ("cancelled" if mode == "cancel" else "timeout")
-    assert ready.exists() and time.monotonic()-start < 3
+    assert ready.exists() and time.monotonic()-start < timeout_s + 3
+    assert time.monotonic() - float(ready.read_text()) < 3
     assert children and all(child.returncode is not None for child in children)
     assert not list(tmp_path.glob("vibecut-ffprobe-*"))
 
