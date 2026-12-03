@@ -108,6 +108,27 @@ def test_put_atomic_commit_and_validation_abort(tmp_path):
     assert cache.get("k2" * 16) is None
 
 
+@pytest.mark.parametrize("has_old_entry", [False, True])
+def test_invalidate_during_publication_preserves_writer(tmp_path, monkeypatch, has_old_entry):
+    cache = Cache(tmp_path / "cache")
+    key = "preview"
+    old = cache.put_atomic(key, {"v": 1}, lambda p: p.write_bytes(b"old")) if has_old_entry else None
+    replace = os.replace
+
+    def invalidate_before_replace(src, dst):
+        assert cache.invalidate(key) is has_old_entry
+        assert cache.get(key) is None
+        if old is not None:
+            assert not old.exists()
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", invalidate_before_replace)
+    new = cache.put_atomic(key, {"v": 2}, lambda p: p.write_bytes(b"new"))
+    meta, payload = cache.get(key)
+    assert meta["v"] == 2 and payload == new and payload.read_bytes() == b"new"
+    assert not list(cache.root.glob(f"{key}.meta-*"))
+
+
 def test_meta_only_entries(tmp_path):
     cache = Cache(tmp_path / "cache")
     cache.put_atomic("m" * 32, meta={"kind": "render-manifest"})
