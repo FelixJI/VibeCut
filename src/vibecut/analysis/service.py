@@ -299,6 +299,8 @@ def _cheap_features(source, asset, tools, cache, sampling, config, cancel_event,
 def _observe(source, asset, tools, cache, client, config, sampling, metering, cancel_event, observations, asset_timing):
     """Per-sample batches of perspective JPEGs; cached per batch (prompt-free)."""
     from vibecut.analysis.extract import extract_perspective_jpeg
+    from vibecut.analysis.errors import ValidationFailureError
+    from vibecut.analysis.validate import observations_for_batch
 
     hits = misses = 0
     partial_reason: Optional[str] = None
@@ -319,11 +321,17 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                     model_id=client.model_id or "", batch=batch,
                     inference_parameters={"temperature": config.temperature, "max_tokens": client.max_tokens},
                 )
+                meta = {iid: (tt, v.view_id) for iid, tt, v in img_metas}
                 hit = cache.get(key)
                 if hit is not None:
-                    hits += 1
-                    observations.extend(_observations_from_meta(hit[0]["observations"]))
-                    continue
+                    try:
+                        cached = observations_for_batch(hit[0], meta)
+                    except ValidationFailureError:
+                        pass  # Rebuild this derived batch through the normal request budget.
+                    else:
+                        hits += 1
+                        observations.extend(cached)
+                        continue
                 misses += 1
                 if metering.request_count >= config.max_model_requests:
                     partial_reason = f"observation skipped: request budget {config.max_model_requests} reached"
@@ -338,7 +346,6 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                         cancel_event=cancel_event, timing=asset_timing, timeout_s=config.ffmpeg_timeout_s,
                     )
                     images.append((iid, jpeg.read_bytes()))
-                meta = {iid: (t, v.view_id) for iid, t, v in img_metas}
                 obs, _repair = client.observe(images, meta, cancel_event=cancel_event)
                 observations.extend(obs)
                 cache.put_atomic(key, meta={
@@ -354,17 +361,6 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
         metering.cache["observation_batches_hit"] = hits
         metering.cache["observation_batches_miss"] = misses
     return observations, partial_reason
-
-
-def _observations_from_meta(items: list[dict]) -> list[Observation]:
-    return [
-        Observation(
-            img_id=str(i["img_id"]), time_rel=Fraction(str(i["time_rel"])), view_id=str(i["view_id"]),
-            subjects=tuple(i["subjects"]), scene=str(i["scene"]),
-            quality=str(i["quality"]), motion_hint=str(i["motion_hint"]),
-        )
-        for i in items
-    ]
 
 
 def _select(source, asset, cache, client, config, focus, candidates, observations, sampling, metering, cancel_event, selection_params):
