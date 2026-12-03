@@ -6,7 +6,9 @@ Network boundary (task #5 contract):
     before any socket is opened;
   * redirects are NEVER followed (a 3xx reply is an error);
   * there is no cloud fallback path anywhere in this module;
-  * requests are bounded by an overall deadline and a max response size.
+  * requests are bounded by an overall deadline and a max response size;
+    a body that ends before its declared Content-Length is a connection
+    error, never a shorter-but-usable response.
 
 Cancellation is honoured before connecting and during the
 response; a server that hangs mid-body is bounded by the request deadline.
@@ -66,6 +68,9 @@ def validate_endpoint(base_url: str) -> str:
         raise EndpointError("invalid endpoint port", code="bad-port") from exc
     if port is None:
         raise EndpointError("endpoint needs an explicit port", code="no-port")
+    # parts.port already rejects out-of-range values; 0 is the only non-connectable survivor.
+    if port == 0:
+        raise EndpointError("endpoint port 0 is not a connectable port", code="bad-port")
     host_str = f"[{host}]" if ":" in host else host
     return f"http://{host_str}:{port}"
 
@@ -115,7 +120,7 @@ class LoopbackTransport:
         self.request_timeout_s = float(request_timeout_s)
         parts = urlsplit(self.base_url)
         self._host = parts.hostname or ""
-        self._port = parts.port or 80
+        self._port = parts.port
 
     def request(
         self,
@@ -172,6 +177,14 @@ class LoopbackTransport:
                 if size > _MAX_RESPONSE_BYTES:
                     raise EndpointError("response exceeds bounded size", code="response-too-large")
                 chunks.append(chunk)
+            # http.client reports a Content-Length body cut short by EOF as b"",
+            # not IncompleteRead, and leaves the unread remainder in resp.length;
+            # a prefix that happens to be complete JSON must still be an error.
+            if resp.length is not None and resp.length > 0:
+                raise ModelAPIError(
+                    f"loopback model response truncated: {resp.length} declared bytes never arrived",
+                    code="connection-error",
+                )
             return resp.status, {k.lower(): v for k, v in resp.getheaders()}, b"".join(chunks)
         except socket.timeout as exc:
             check_abort()
