@@ -161,6 +161,31 @@ def test_full_static_export_flow(tools, tmp_path, monkeypatch):
     assert project_file.read_bytes() == before
 
 
+@pytest.mark.parametrize(("option", "value"), [
+    ("--yaw", "nan"), ("--pitch", "inf"), ("--roll", "-inf"),
+    ("--hfov", "nan"), ("--hfov", "0"), ("--hfov", "180"),
+])
+def test_invalid_export_camera_precedes_tool_discovery(tmp_path, monkeypatch, capsys, option, value):
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tmp_path / "unavailable"))
+    rc = run_cli(monkeypatch, tmp_path, "export", tmp_path, "source.mp4", "out.mp4", f"{option}={value}")
+    assert rc == 2
+    assert option in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+@requires_ffmpeg
+def test_invalid_fov_preserves_project(tools, tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    assert run_cli(monkeypatch, tmp_path, "init", project) == 0
+    source = make_marker_equirect(tools, tmp_path / "source.mp4", yaw_deg=0, pitch_deg=0)
+    project_file = project / "vibecut.project.json"
+    before = project_file.read_bytes()
+    out = tmp_path / "out.mp4"
+    rc = run_cli(monkeypatch, tmp_path, "export", project, source, out, "--projection", "equirect", "--hfov", 180)
+    assert project_file.read_bytes() == before
+    assert rc == 2 and not out.exists()
+
+
 @requires_ffmpeg
 def test_unsupported_source_exit_2(tools, tmp_path, monkeypatch):
     monkeypatch.setenv("VIBECUT_FFMPEG", str(tools.ffmpeg))

@@ -226,6 +226,11 @@ def _cmd_add_source(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
+    for name in ("yaw", "pitch", "roll"):
+        if not math.isfinite(getattr(args, name)):
+            raise ValueError(f"--{name} must be finite")
+    if not 0 < args.hfov < 180:
+        raise ValueError("--hfov must be in (0, 180) degrees")
     tools = _resolve_tools()
     if tools is None:
         return EXIT_TOOLS
