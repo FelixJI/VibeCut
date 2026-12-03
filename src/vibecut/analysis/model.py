@@ -401,30 +401,30 @@ class ModelClient:
             {"role": "user", "content": [{"type": "text", "text": text}]},
         ]
 
-        dropped_all: list[str] = []
+        rejected_attempts: list[str] = []
 
         def to_selections(raw):
             valid, dropped = validate.validate_selections(raw, candidate_windows, evidence)
-            dropped_all.extend(dropped)
             if not valid and dropped:
                 # every returned item was invalid -> bounded repair retry;
                 # a well-formed EMPTY list is a legitimate "no matches"
                 # answer (zero-match policy, AC4) and is never retried.
                 from vibecut.analysis.errors import ValidationFailureError
 
+                rejected_attempts.extend(dropped)
                 raise ValidationFailureError("no valid selections after validation: " + "; ".join(dropped[:3]))
-            return valid
+            return valid, dropped
 
         try:
-            items, repair_errors = self._chat_with_repair(
+            (items, dropped), repair_errors = self._chat_with_repair(
                 messages, SELECT_RESPONSE_SCHEMA, "candidate_selection",
                 kind="select", validator=to_selections, images=0, max_tokens=self.selection_max_tokens, cancel_event=cancel_event,
             )
         except AnalysisError as exc:
-            if dropped_all:
+            if rejected_attempts:
                 # preserve confirmed-invalid items for diagnostics even when
                 # the stage fails (AC3/AC5: rejection stays observable)
-                exc.dropped_items = list(dropped_all)
+                exc.dropped_items = rejected_attempts
             raise
         selections = [
             ModelSelection(
@@ -434,4 +434,4 @@ class ModelClient:
             )
             for i in items
         ]
-        return selections, repair_errors, dropped_all
+        return selections, repair_errors, dropped
