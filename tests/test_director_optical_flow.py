@@ -72,6 +72,15 @@ def test_flow_does_not_drift_when_points_return_to_their_seed():
         assert (point.yaw, point.pitch) == pytest.approx((points[0].yaw, points[0].pitch))
 
 
+def test_gradually_separating_groups_require_a_new_seed():
+    split = [(-1, 0)] * 3 + [(1, 0)] * 3
+    points = _track(FakeFlow(*([split] * 5)), VIEW, frames(6), BBOX)
+    assert [point.status for point in points] == [
+        "seed", "tracked", "tracked", "tracked", "lost", "needs-seed",
+    ]
+    assert all(point.yaw is None and point.pitch is None for point in points[-2:])
+
+
 def test_flow_validates_frames_after_loss():
     observations = frames(3)
     observations[-1] = (observations[-1][0], b"bad")

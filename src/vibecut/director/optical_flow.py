@@ -137,6 +137,18 @@ def _track(
                 # Estimate from the original seed so changing inliers cannot accumulate translation.
                 offset_x = median(point[0] - origin[0] for origin, point in zip(origins, points))
                 offset_y = median(point[1] - origin[1] for origin, point in zip(origins, points))
+                # Frame-to-frame agreement is not enough: when the seed points split between two similarly
+                # textured objects moving apart (per-frame shifts stay within the 2 px band) the cumulative
+                # offsets disagree. Keep only the points whose cumulative offset agrees with the median.
+                tolerance = max(3.0, 0.1 * min(right - left, bottom - top))
+                agreeing = [i for i, (origin, point) in enumerate(zip(origins, points))
+                            if math.hypot(point[0] - origin[0] - offset_x, point[1] - origin[1] - offset_y) <= tolerance]
+                if len(agreeing) >= required and len(agreeing) < len(points):
+                    origins = [origins[i] for i in agreeing]
+                    points = [points[i] for i in agreeing]
+                    offset_x = median(point[0] - origin[0] for origin, point in zip(origins, points))
+                    offset_y = median(point[1] - origin[1] for origin, point in zip(origins, points))
+                inliers = agreeing
             if len(inliers) < required or not (
                 0 <= left + offset_x and right + offset_x <= width
                 and 0 <= top + offset_y and bottom + offset_y <= height
