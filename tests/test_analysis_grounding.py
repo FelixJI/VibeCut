@@ -46,6 +46,15 @@ def test_custom_camera_pitches_do_not_collapse_coverage_to_the_midpoint():
     assert {int(c.start_rel * 3 / plan.duration_s) for c in candidates} == {0, 1, 2}
 
 
+def test_sparse_pitches_share_coverage_alongside_a_full_ring():
+    ring = plan_sampling(Fraction(120), samples=12).views[:6]
+    custom = tuple(ViewSpec(f"extra{i}", yaw_deg=i * 60, pitch_deg=10 + i) for i in range(3))
+    plan = plan_sampling(Fraction(120), samples=12, views=ring + custom)
+    candidates = discover_candidates((), plan, source_id="source")
+    extra = [c for c in candidates if c.view_id in {v.view_id for v in custom}]
+    assert {int(c.start_rel * 3 / plan.duration_s) for c in extra} == {0, 1, 2}
+
+
 def test_selection_cannot_borrow_same_view_evidence_from_another_window(tmp_path):
     sampling = plan_sampling(Fraction(120), samples=12)
     candidates = discover_candidates((), sampling, source_id="source")
