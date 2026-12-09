@@ -45,7 +45,7 @@ from vibecut.analysis.errors import (
 from vibecut.analysis.plan import MeteringReport, ModelSelection, Observation
 
 OBSERVE_PROMPT_VERSION = "observe-v2-text-limits"
-SELECT_PROMPT_VERSION = "select-v4-scenery-ranking"
+SELECT_PROMPT_VERSION = "select-v5-person-ranking"
 SELECTION_ALGORITHM_VERSION = "window-endpoints-evidenced-union-v3"
 
 _CHAT_PATH = "/v1/chat/completions"
@@ -392,6 +392,15 @@ class ModelClient:
                 "relevance 表示画面符合用户具体取景重点的程度，confidence 表示引用的观察对该判断的支撑程度。"
                 "时长有限时优先保留两者乘积大的候选，给不同候选评分时使用同一尺度。"
                 "同视角多个时刻的一致观察可支撑持续性，单次清晰观察也能支撑短暂景物，不要推测未观察到的内容。"
+            )
+        elif focus_payload.get("priority") == "person":
+            ranking = (
+                "逐个比较候选的 observed：哪些观察直接表明画面以清晰可辨的人物或其动作为主体，符合用户的具体重点？"
+                "远处路人、背景中的人或海报上的人物仅说明画面有人物元素；主体不明时保留不确定性。"
+                "清楚的背影、姿态或动作也能支持人物取景，无须看见或检测到面孔。"
+                "relevance 表示与用户具体重点的匹配程度，confidence 表示引用的观察直接支撑该判断的程度。"
+                "按同一尺度比较候选；时长有限时，应用优先保留两者乘积大的候选。"
+                "只引用支撑该判断的图像；一个清楚的瞬间即可支持短动作，多个时刻的观察才支持持续性。"
             )
         text = (
             f"只返回符合重点且足够覆盖目标时长的少量候选，不逐一评分所有候选。{ranking}"

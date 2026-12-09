@@ -157,7 +157,7 @@ def test_malformed_content_json_fails_after_one_retry():
 
 
 @pytest.mark.parametrize("priority", ["scenery", "person", "balanced"])
-def test_selection_scenery_ranking_reaches_the_model(monkeypatch, priority):
+def test_selection_focus_ranking_reaches_the_model(monkeypatch, priority):
     client = ModelClient(LoopbackTransport("http://127.0.0.1:1234"), MODEL, metering=MeteringReport())
     focus = {"priority": priority}
     candidates = [{"candidate_id": "c0001", "observed": [{"img_id": "image", "time_rel": "1"}]}]
@@ -169,7 +169,8 @@ def test_selection_scenery_ranking_reaches_the_model(monkeypatch, priority):
         assert json.loads(focus_json) == focus
         assert json.loads(candidates_json) == candidates
         for term in ("relevance", "confidence", "乘积"):
-            assert (term in instructions) == (priority == "scenery")
+            assert (term in instructions) == (priority in {"scenery", "person"})
+        assert ("面孔" in instructions) == (priority == "person")
         return validator({"selections": []}), []
 
     monkeypatch.setattr(client, "_chat_with_repair", inspect_request)

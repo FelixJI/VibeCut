@@ -8,6 +8,7 @@ from vibecut.analysis.focus import parse_focus
 from vibecut.analysis.plan import MeteringReport, ModelSelection, Observation
 from vibecut.analysis.sampling import SamplingPlan, plan_sampling
 from vibecut.analysis.service import AnalysisConfig, _select
+from vibecut.analysis.views import ViewSpec
 from vibecut.core.cache import Cache
 
 
@@ -35,6 +36,14 @@ def test_clustered_samples_preserve_coverage_across_time_for_each_pitch_ring():
         anchors = {time for c in candidates if c.view_id in view_ids
                    for time in times if c.start_rel <= time < c.end_rel}
         assert {int(t * 3 / plan.duration_s) for t in anchors} == {0, 1, 2}
+
+
+def test_custom_camera_pitches_do_not_collapse_coverage_to_the_midpoint():
+    views = tuple(ViewSpec(f"custom{i}", yaw_deg=i * 45, pitch_deg=i * 3) for i in range(8))
+    plan = plan_sampling(Fraction(120), samples=12, views=views)
+    candidates = discover_candidates((), plan, source_id="source")
+    assert {c.view_id for c in candidates} == {v.view_id for v in views}
+    assert {int(c.start_rel * 3 / plan.duration_s) for c in candidates} == {0, 1, 2}
 
 
 def test_selection_cannot_borrow_same_view_evidence_from_another_window(tmp_path):
