@@ -19,7 +19,8 @@ from vibecut.analysis.errors import (
     NoVisionError,
     StructuredOutputError,
 )
-from vibecut.analysis.model import ModelClient
+from vibecut.analysis import validate
+from vibecut.analysis.model import ModelClient, OBSERVE_RESPONSE_SCHEMA
 from vibecut.analysis.plan import MeteringReport
 from vibecut.analysis.transport import LoopbackTransport
 
@@ -86,6 +87,15 @@ def _observe_meta():
     from fractions import Fraction
 
     return {"s00.eq+030": (Fraction("1/2"), "eq+030"), "s00.eq-030": (Fraction("1/2"), "eq-030")}
+
+
+def test_observe_schema_advertises_the_validators_text_limits():
+    fields = OBSERVE_RESPONSE_SCHEMA["properties"]["observations"]["items"]["properties"]
+    subjects = fields["subjects"]
+    assert subjects["maxItems"] == validate.MAX_SUBJECTS
+    assert subjects["items"]["minLength"] == fields["scene"]["minLength"] == 1
+    assert subjects["items"]["maxLength"] == validate.MAX_SUBJECT_LEN
+    assert fields["scene"]["maxLength"] == validate.MAX_SCENE_LEN
 
 
 def test_observe_happy_path_meters_images():

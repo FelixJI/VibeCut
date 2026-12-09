@@ -44,7 +44,7 @@ from vibecut.analysis.errors import (
 )
 from vibecut.analysis.plan import MeteringReport, ModelSelection, Observation
 
-OBSERVE_PROMPT_VERSION = "observe-v1"
+OBSERVE_PROMPT_VERSION = "observe-v2-text-limits"
 SELECT_PROMPT_VERSION = "select-v3-image-evidence"
 SELECTION_ALGORITHM_VERSION = "consume-evidenced-union-v2"
 
@@ -64,8 +64,11 @@ OBSERVE_RESPONSE_SCHEMA = _obj(
             "items": _obj(
                 {
                     "img_id": {"type": "string"},
-                    "subjects": {"type": "array", "items": {"type": "string"}},
-                    "scene": {"type": "string"},
+                    "subjects": {
+                        "type": "array", "maxItems": validate.MAX_SUBJECTS,
+                        "items": {"type": "string", "minLength": 1, "maxLength": validate.MAX_SUBJECT_LEN},
+                    },
+                    "scene": {"type": "string", "minLength": 1, "maxLength": validate.MAX_SCENE_LEN},
                     "quality": {"type": "string", "enum": ["good", "acceptable", "poor"]},
                     "motion_hint": {"type": "string", "enum": ["static", "slight", "strong"]},
                 },
@@ -349,6 +352,8 @@ class ModelClient:
             + ", ".join(img_ids)
             + "。对每张图像输出一条观察：可见主体(subjects)、场景(scene)、画质(quality)、"
               "画面内运动迹象(motion_hint)。只能使用上面列出的 img_id，不得虚构；"
+              f"subjects 最多 {validate.MAX_SUBJECTS} 项，每项用不超过 {validate.MAX_SUBJECT_LEN} 个字符的短语，"
+              f"没有可见主体时用空列表。scene 用不超过 {validate.MAX_SCENE_LEN} 个字符的非空短句。"
               "文本中不要出现 URL、路径或命令。仅输出 JSON。"
         )
         content: list[dict] = [{"type": "text", "text": text}]
