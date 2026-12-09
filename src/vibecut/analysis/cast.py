@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from fractions import Fraction
-from itertools import islice
+from itertools import groupby, islice
 
 
 MAX_SIGHTINGS = 512
@@ -77,6 +77,23 @@ def _can_share(a: _Prepared, b: _Prepared) -> bool:
     return a.item.view_id != b.item.view_id and math.dist(a.direction, b.direction) <= OVERLAP_CHORD
 
 
+def _similarity(left: _Prepared, right: _Prepared) -> float:
+    return sum(a * b for a, b in zip(left.unit, right.unit))
+
+
+def _competing_sightings(frame, groups, same_threshold, different_threshold):
+    # Resolve claims on prior sightings before adding anyone at this timestamp.
+    disputed = set()
+    for group in groups:
+        possible = [seen for seen in frame
+                    if any(_similarity(seen, member) >= different_threshold for member in group)]
+        for i, left in enumerate(possible):
+            for right in possible[i + 1:]:
+                if not _can_share(left, right) or _similarity(left, right) < same_threshold:
+                    disputed.update((_key(left.item), _key(right.item)))
+    return disputed
+
+
 def rank_cast(sightings, *, same_threshold: float = 0.50, different_threshold: float = 0.363) -> CastReport:
     """Suggest all groups recurring in at least two verified windows.
 
@@ -96,23 +113,30 @@ def rank_cast(sightings, *, same_threshold: float = 0.50, different_threshold: f
 
     groups: list[list[_Prepared]] = []
     unresolved = []
-    for seen in sorted(observations, key=lambda entry: _key(entry.item)):
-        matching = []
-        ambiguous = False
-        for group in groups:
-            if any(not _can_share(member, seen) for member in group):
+    ordered = sorted(observations, key=lambda entry: _key(entry.item))
+    for _, at_time in groupby(ordered, key=lambda entry: (entry.item.source_id, entry.item.time)):
+        frame = tuple(at_time)
+        disputed = _competing_sightings(frame, groups, same_threshold, different_threshold) if len(frame) > 1 else set()
+        for seen in frame:
+            if _key(seen.item) in disputed:
+                unresolved.append(seen.item)
                 continue
-            similarities = [sum(a * b for a, b in zip(seen.unit, member.unit)) for member in group]
-            if min(similarities) >= same_threshold:
-                matching.append(group)
-            elif max(similarities) >= different_threshold:
-                ambiguous = True
-        if ambiguous or len(matching) > 1:
-            unresolved.append(seen.item)
-        elif matching:
-            matching[0].append(seen)
-        else:
-            groups.append([seen])
+            matching = []
+            ambiguous = False
+            for group in groups:
+                if any(not _can_share(member, seen) for member in group):
+                    continue
+                similarities = [_similarity(seen, member) for member in group]
+                if min(similarities) >= same_threshold:
+                    matching.append(group)
+                elif max(similarities) >= different_threshold:
+                    ambiguous = True
+            if ambiguous or len(matching) > 1:
+                unresolved.append(seen.item)
+            elif matching:
+                matching[0].append(seen)
+            else:
+                groups.append([seen])
 
     candidates = []
     for group in groups:

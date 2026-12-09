@@ -43,6 +43,15 @@ def test_distinct_coobserved_people_make_a_later_lookalike_unresolved(second):
     assert report.unresolved == (later,)
 
 
+def test_coobserved_lookalikes_do_not_compete_by_face_index():
+    first = sight(0, "one", (1, 0))
+    left = sight(4, "two", (1, 0))
+    right = sight(4, "two", (1, 0), face=1)
+    report = rank_cast((first, right, left))
+    assert report.candidates == ()
+    assert report.unresolved == (left, right)
+
+
 def test_complete_link_does_not_bridge_two_different_endpoints():
     first = sight(0, "one", (1, 0))
     bridge = sight(1, "two", (0.8, 0.6))

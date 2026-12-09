@@ -337,7 +337,7 @@ def compare_rounds(
     model_b = (result_b.model_info or {}).get("id")
     if model_a and model_b and model_a != model_b:
         raise EvaluationError("two rounds used different models")
-    conditions_verified = bool(model_a and model_b and budget_a == budget_b and "observation_views" in budget_a)
+    conditions_verified = bool(model_a and model_b and budget_a == budget_b and {"observation_views", "selection_params"} <= budget_a.keys())
     events = tuple(events)  # consumed by both rounds; never drain a generator
     round_a, round_b = evaluate_round(result_a, events), evaluate_round(result_b, events)
     comparison = {

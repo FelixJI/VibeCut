@@ -24,7 +24,7 @@ import math
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Optional
@@ -203,6 +203,11 @@ def analyze(
             metering.budget["sampling_plan"] = "explicit"
             metering.budget["feature_binning"] = sampling.feature_binning
             metering.budget["observation_views"] = [view.to_json() for view in sampling.views]
+        selection_params = selection_params or SelectionParams()
+        metering.budget["selection_params"] = {
+            name: str(value) if isinstance(value, Fraction) else value
+            for name, value in asdict(selection_params).items()
+        }
         metering.budget["effective_samples"] = len(sampling.times)
 
         with _StageTimer(metering, "cheap-features"):
@@ -300,7 +305,7 @@ def _validate_explicit_plan(plan, *, duration: Fraction, fps: Fraction, config: 
         raise ExtractionError("explicit sampling plan duration does not match the verified source duration")
     if not 1 <= len(plan.times) <= config.samples:
         raise ExtractionError(f"explicit sampling plan exceeds the configured sample budget of {config.samples}")
-    from vibecut.analysis.views import default_view_set
+    from vibecut.analysis.views import default_view_set, equatorial_views
 
     if len(plan.views) > len(default_view_set()) or len({view.view_id for view in plan.views}) != len(plan.views):
         raise ExtractionError("explicit sampling plan needs unique view IDs within the default view count")
@@ -312,6 +317,8 @@ def _validate_explicit_plan(plan, *, duration: Fraction, fps: Fraction, config: 
         if not (0 < v.width <= config.image_width and 0 < v.height <= config.image_height):
             raise ExtractionError(f"explicit sampling plan view {v.view_id} exceeds the configured image size budget")
     batches_per_sample = (len(plan.views) + config.max_images_per_request - 1) // config.max_images_per_request
+    if not equatorial_views(plan.views):
+        raise ExtractionError("explicit sampling plan requires an equatorial view")
     needed = len(plan.times) * batches_per_sample + 2  # selection + one repair, as in the default flow
     if needed > config.max_model_requests:
         raise BudgetExhaustedError(

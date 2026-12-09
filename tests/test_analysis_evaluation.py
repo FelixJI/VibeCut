@@ -165,10 +165,13 @@ def test_comparison_requires_shared_model_view_and_budget():
     base = replace(make_result(), model_info={"id": "fixture"})
     assert not compare_rounds([], base, base)["conditions_verified"]
     base.metering.budget.update(observation_views=[{"view_id": "eq+030"}], max_model_requests=50)
+    assert not compare_rounds([], base, base)["conditions_verified"]
+    base.metering.budget["selection_params"] = {"max_segment_s": "2"}
     assert compare_rounds([], base, base)["conditions_verified"]
     with pytest.raises(EvaluationError, match="different models"):
         compare_rounds([], base, replace(base, model_info={"id": "other"}))
-    for budget in ({"observation_views": [{"view_id": "eq-030"}]}, {"max_model_requests": 51}):
+    for budget in ({"observation_views": [{"view_id": "eq-030"}]}, {"max_model_requests": 51},
+                   {"selection_params": {"max_segment_s": "10"}}):
         other = replace(base, metering=MeteringReport(budget={**base.metering.budget, **budget}))
         with pytest.raises(EvaluationError, match="comparison conditions"):
             compare_rounds([], base, other)

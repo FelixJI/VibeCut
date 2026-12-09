@@ -268,6 +268,10 @@ def test_explicit_plans_are_gated_against_verified_source_and_budgets(monkeypatc
     result, probes, _ = _stubbed_analyze(monkeypatch, tmp_path, plan=SamplingPlan(times=(F(1),), views=views, duration_s=DURATION + 1))
     assert result.status == "failed" and probes == [] and "duration" in result.diagnostics[0]["message"]
 
+    polar = SamplingPlan(times=(F(1),), views=views[6:], duration_s=DURATION)
+    result, probes, _ = _stubbed_analyze(monkeypatch, tmp_path, plan=polar)
+    assert result.status == "failed" and probes == [] and "equatorial" in result.diagnostics[0]["message"]
+
     off_grid = SamplingPlan(times=(F(1), F(3) + F(1, 60)), views=views, duration_s=DURATION)  # 90.5 frames
     result, probes, _ = _stubbed_analyze(monkeypatch, tmp_path, plan=off_grid)
     assert result.status == "failed" and probes == [] and "frame grid" in result.diagnostics[0]["message"]
