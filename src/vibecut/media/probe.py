@@ -25,7 +25,7 @@ import threading
 import time
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 from vibecut.core.contracts import (
     CONTRACT_VERSION,
@@ -328,32 +328,50 @@ def _check_color(vs: dict[str, Any]) -> ColorContract:
     return color
 
 
+_DEFAULT_PROBE_TIMEOUT = object()  # sentinel: the caller set no total deadline
+
+
 def probe_source(
     path: Path,
     tools: FFmpegTools,
     *,
     declared_projection: Optional[str] = None,
-    timeout_s: float = PROBE_TIMEOUT_S,
+    timeout_s: Union[float, object] = _DEFAULT_PROBE_TIMEOUT,
     cancel_event: Optional[threading.Event] = None,
 ) -> MediaSource:
-    """Build a MediaSource for a monocular equirectangular SDR MP4/MOV."""
+    """Build a MediaSource for a monocular equirectangular SDR MP4/MOV.
+
+    An explicit ``timeout_s`` is a total deadline for the whole probe, the
+    two content fingerprints included (the X6 import passes its remaining
+    time, so large sources are bounded end to end). Without it every step
+    keeps its own 30 s - each ffprobe subprocess, the packet scan - while
+    the fingerprints are only cancel-checked: hashing a large source takes
+    as long as the disk needs and nothing is shared or counted.
+    """
     path = Path(path)
     if not path.is_file():
         raise ProbeError(f"source file not found: {path}")
     if declared_projection is not None and declared_projection != "equirect":
         raise UnsupportedSourceError(f"unsupported declared projection: {declared_projection}")
 
-    deadline = time.monotonic() + timeout_s
+    explicit = timeout_s is not _DEFAULT_PROBE_TIMEOUT
+    deadline = time.monotonic() + float(timeout_s) if explicit else None  # type: ignore[arg-type]
 
     def remaining():
         _check_probe_cancel(cancel_event)
+        if deadline is None:
+            return PROBE_TIMEOUT_S
         available = deadline - time.monotonic()
         if available <= 0:
             raise ProbeTimeoutError("source probe timed out")
         return available
 
+    def fingerprint_step() -> str:
+        # Only an explicit total deadline bounds this IO (chunk by chunk).
+        return content_fingerprint(path, cancel_event=cancel_event, check=remaining if explicit else None)
+
     remaining()
-    fingerprint = content_fingerprint(path, cancel_event=cancel_event, check=remaining)
+    fingerprint = fingerprint_step()
     probe = _ffprobe_json(tools, path, ["-show_format", "-show_streams"],
                           timeout_s=remaining(), cancel_event=cancel_event)
     fmt = probe.get("format", {})
@@ -442,7 +460,7 @@ def probe_source(
     )
 
     remaining()
-    if content_fingerprint(path, cancel_event=cancel_event, check=remaining) != fingerprint:
+    if fingerprint_step() != fingerprint:
         raise ProbeError(f"source changed while probing: {path}")
     remaining()
     origin = Fraction(0)

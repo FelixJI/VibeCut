@@ -8,6 +8,7 @@ stale object handed in after the file changed cannot produce a false hit.
 
 from __future__ import annotations
 
+import math
 import threading
 import os
 import tempfile
@@ -16,7 +17,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Optional
 
-from vibecut.core.cache import Cache, copy_file_checked, normalized_key
+from vibecut.core.cache import Cache, CacheError, copy_file_checked, normalized_key
 from vibecut.core.contracts import CONTRACT_VERSION, ColorContract, MediaSource, NormalizedAsset, TimeMap
 from vibecut.media.ffmpeg import FFmpegMissingError, FFmpegTools
 from vibecut.media.probe import ProbeCancelledError, ProbeTimeoutError, content_fingerprint, validate_output
@@ -42,13 +43,39 @@ def _proxy_key(source: MediaSource, tool_identity: str, width: int, height: int)
     )
 
 
+PROXY_WIDTH, PROXY_HEIGHT = 960, 480
+# Disk-budget estimate for one proxy payload. libx264 CRF 23 veryfast on a
+# bicubic-downscaled equirect picture averages roughly 0.08-0.15 bit/pixel;
+# 0.2 is the assumed upper-typical value (CRF is quality-based, so a noisy
+# source can exceed it - the estimate is a planning hint, never a cap).
+PROXY_BITS_PER_PIXEL = Fraction(1, 5)
+PROXY_CONTAINER_OVERHEAD_BYTES = 1024**2
+
+
+def estimate_proxy_bytes(frame_count: int, width: int = PROXY_WIDTH, height: int = PROXY_HEIGHT) -> int:
+    """Estimated size of one proxy payload: pixels x frames x assumed bits/pixel,
+    1 % container overhead and 1 MiB of headers/index (the proxy has no audio)."""
+    video = Fraction(width * height) * frame_count * PROXY_BITS_PER_PIXEL / 8
+    return math.ceil(video * Fraction(101, 100)) + PROXY_CONTAINER_OVERHEAD_BYTES
+
+
+def proxy_is_cached(source: MediaSource, tool_identity: str, cache: Cache, *,
+                    width: int = PROXY_WIDTH, height: int = PROXY_HEIGHT) -> bool:
+    """True when this exact source/tool/config proxy already has a payload (no rebuild IO)."""
+    try:
+        hit = cache.get(_proxy_key(source, tool_identity, width, height))
+    except CacheError:
+        return False
+    return hit is not None and hit[1] is not None
+
+
 def ensure_proxy(
     source: MediaSource,
     tools: FFmpegTools,
     cache: Cache,
     *,
-    width: int = 960,
-    height: int = 480,
+    width: int = PROXY_WIDTH,
+    height: int = PROXY_HEIGHT,
     timeout_s: float = 300.0,
     cancel_event: Optional[threading.Event] = None,
 ) -> NormalizedAsset:

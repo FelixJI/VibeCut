@@ -21,6 +21,7 @@ from vibecut.media.probe import (
     ArtifactValidationError, ProbeError, UnsupportedSourceError,
     _check_color, _ffprobe_json, _verify_cfr, _video_packet_pts, content_fingerprint, probe_source,
 )
+from vibecut.media.proxy import estimate_proxy_bytes, proxy_is_cached
 
 
 SDK_VERSION = "3.1.5"
@@ -30,8 +31,15 @@ ACCESSORY_CODES = {"auto": "-1", "bare": "0"}  # Media SDK CameraAccessoryType r
 ACCESSORY_AUTO_LINE = re.compile(r"\[accessory\] finally choose accessory type:\s*(-?\d+)")
 ACCESSORY_UNDETERMINED = 100  # SDK value when auto selection found no certain type.
 ACCESSORY_DETERMINED = range(0, 21)  # Concrete CameraAccessoryType codes; -1 is only the auto *request*.
-PROXY_ALLOWANCE_BYTES = 128 * 1024**2  # 960x480 CRF23 proxy temporary + published payload.
-SLACK_BYTES = 64 * 1024**2  # container/audio overhead and small temporaries.
+SLACK_BYTES = 64 * 1024**2  # small temporaries and metadata.
+# Master estimate: the SDK's AAC track is not part of the video bitrate.
+AUDIO_BITRATE_ALLOWANCE = 512_000
+CONTAINER_OVERHEAD_BYTES = 1024**2
+CONTAINER_OVERHEAD_RATIO = Fraction(1, 100)
+# Unmeasured planning assumptions for the time hint (min/max speed as a
+# multiple of real time); never a gate, the --timeout deadline is.
+SDK_STITCH_REALTIME = (Fraction(1, 4), Fraction(2))
+PROXY_RENDER_REALTIME = (Fraction(5), Fraction(20))
 
 
 class X6ImportError(RuntimeError):
@@ -300,20 +308,46 @@ def _io_floor(source_bytes: int, master_bytes: int, measured_s: float) -> tuple[
     return bytes_per_s, (2 * source_bytes + 4 * master_bytes) / bytes_per_s
 
 
+def _estimate_master_bytes(frame_count: int, fps: Fraction, bitrate: int, has_audio: bool) -> int:
+    """Video at the requested bitrate + an AAC allowance + container overhead."""
+    duration = Fraction(frame_count) / fps
+    body = duration * bitrate / 8 + (duration * AUDIO_BITRATE_ALLOWANCE / 8 if has_audio else 0)
+    return math.ceil(body * (1 + CONTAINER_OVERHEAD_RATIO)) + CONTAINER_OVERHEAD_BYTES
+
+
+def _time_hint(duration_s: float, *, hot: bool, proxy_needed: bool, io_floor_s: float, remaining_s: float) -> dict:
+    """Planned time for SDK stitch + proxy + verification IO from stated, unmeasured assumptions."""
+    def span(factors, seconds):
+        low, high = factors
+        return [round(seconds / float(high), 1), round(seconds / float(low), 1)]
+    sdk = [0.0, 0.0] if hot else span(SDK_STITCH_REALTIME, duration_s)
+    proxy = span(PROXY_RENDER_REALTIME, duration_s) if proxy_needed else [0.0, 0.0]
+    return {"source_duration_s": round(duration_s, 1), "sdk_stitch_s": sdk, "proxy_s": proxy,
+            "verification_io_s": round(io_floor_s, 1),
+            "total_s": [round(sdk[0] + proxy[0] + io_floor_s, 1), round(sdk[1] + proxy[1] + io_floor_s, 1)],
+            "timeout_remaining_s": round(remaining_s, 1),
+            "assumptions": "SDK stitch 0.25-2x and proxy render 5-20x real time are unmeasured defaults; "
+                           "verification IO from one hash pass; hints only - the --timeout deadline is the only time gate"}
+
+
 def ensure_x6_master(
     path: Path, executable: Path, model_root: Path, tools, cache: Cache, *,
     width: int = 3840, bitrate: int = 24_000_000, direction_lock: bool = False,
     accessory: str = "auto",
     timeout_s: float = 1800, cancel_event=None,
     output_path: Optional[Path] = None, report: Optional[Callable[[dict], None]] = None,
+    build_proxy: bool = False,
 ) -> tuple[MediaSource, dict]:
     """Prepare one content-bound, validated master in the project cache.
 
-    ``output_path`` is where the caller will publish its own master copy; the
-    preflight budgets the cache disk and that output disk (summed once when
-    they share a volume) and refuses before the SDK runs. ``report`` receives
-    the budget, measured throughput and an explainable time hint before work
-    starts (also for a hot cache, whose existing payload size is measured).
+    ``output_path`` is where the caller will publish its own master copy and
+    ``build_proxy`` whether it will render the 960x480 proxy afterwards (the
+    CLI does both). The preflight budgets the cache disk (master copies, an
+    estimated proxy temporary + published payload unless a validated hot
+    master already has one) and that output disk, summed once per volume,
+    and refuses before the SDK runs or anything is written. ``report`` gets
+    the budget plus a time hint (SDK + proxy + IO from stated assumptions;
+    never a gate) before work starts; a hot cache is measured, not estimated.
     """
     path, executable, model_root = path.resolve(), executable.resolve(), model_root.resolve()
     if path.suffix.lower() != ".insv" or not path.is_file():
@@ -395,7 +429,10 @@ def ensure_x6_master(
            and receipt.get("accessory_source") == ("sdk-auto" if accessory == "auto" else "explicit")
            and type(receipt.get("accessory_type")) is int and receipt["accessory_type"] in ACCESSORY_DETERMINED
            and (accessory == "auto" or receipt["accessory_type"] == int(ACCESSORY_CODES[accessory])))
-    estimated_bytes = math.ceil(Fraction(expected.frame_count) / expected.fps * bitrate / 8)
+    estimated_bytes = _estimate_master_bytes(expected.frame_count, expected.fps, bitrate,
+                                             expected.audio_bounds is not None)
+    duration_s = float(Fraction(expected.frame_count) / expected.fps)
+    proxy_each = estimate_proxy_bytes(expected.frame_count) if build_proxy else 0  # temporary + published copies
     try:  # A hot cache already holds the real master: budget its measured size, not the estimate.
         cached_bytes = cached[1].stat().st_size if hot else None
     except OSError:
@@ -403,13 +440,16 @@ def ensure_x6_master(
     # Hint only (see _io_floor); the real deadline and disk checks are the gates.
     measured_bytes_per_s, io_floor_s = _io_floor(source_bytes, estimated_bytes, hash_elapsed)
 
-    def preflight(hot: bool) -> dict:
+    def preflight(hot: bool, proxy_needed: bool) -> dict:
         """Budget cache/output disks per volume (same volume summed once) and refuse early."""
         measured = hot and cached_bytes is not None
         master_bytes = cached_bytes if measured else estimated_bytes
+        proxy_bytes = 2 * proxy_each if proxy_needed else 0
         budget = {"master_bytes": master_bytes,
-                  "master_bytes_basis": "cached payload size" if measured else "frames/fps/bitrate estimate",
-                  "cache_required_bytes": PROXY_ALLOWANCE_BYTES if hot else 3 * estimated_bytes + SLACK_BYTES + PROXY_ALLOWANCE_BYTES,
+                  "master_bytes_basis": "cached payload size" if measured else "frames/fps/bitrate + audio allowance + container overhead",
+                  "cache_required_bytes": proxy_bytes + (SLACK_BYTES if hot else 3 * estimated_bytes + SLACK_BYTES),
+                  "cache_breakdown": {"master_copies": 0 if hot else 3 * estimated_bytes,
+                                      "proxy_temp_and_published": proxy_bytes, "slack": SLACK_BYTES},
                   "output_required_bytes": 0 if output_path is None else master_bytes + SLACK_BYTES}
         volumes: dict[int, dict] = {}
 
@@ -425,8 +465,11 @@ def ensure_x6_master(
         if output_path is not None:
             require_space(output_path.parent, budget["output_required_bytes"])
         plan = {**budget, "hot_cache": hot,
+                "proxy": {"planned": build_proxy, "needed": proxy_needed, "estimated_bytes_each": proxy_each if proxy_needed else 0,
+                          "basis": "0.2 bit/pixel at 960x480 + 1% container + 1 MiB (no audio)" if proxy_needed else "already cached"},
                 "measured_read_bytes_per_s": None if measured_bytes_per_s is None else round(measured_bytes_per_s),
-                "io_floor_hint_s": round(io_floor_s, 1), "timeout_remaining_s": round(remaining(), 1),
+                "time_hint": _time_hint(duration_s, hot=hot, proxy_needed=proxy_needed, io_floor_s=io_floor_s,
+                                        remaining_s=remaining()),
                 "volumes": {str(volume): dict(entry) for volume, entry in volumes.items()}, "sdk_help": sdk_help}
         for volume, entry in volumes.items():
             if entry["required_bytes"] > entry["free_bytes"]:
@@ -434,19 +477,25 @@ def ensure_x6_master(
                                     f"({'hot' if hot else 'cold'} cache + output budgets), have {entry['free_bytes']}")
         return plan
 
-    plan = preflight(hot)
-    if report is not None:
-        report(plan)
+    def announce(plan: dict) -> dict:
+        if report is not None:
+            report(plan)
+        return plan
+
     if hot:
         cached_meta, master = cached
         try:
             result = _validate_master(master, expected, width, tools, remaining, cancel_event)
         except (X6ImportError, ArtifactValidationError, ProbeError, UnsupportedSourceError):
             remaining()  # Cancellation or expiry must not restart the SDK.
-            plan = preflight(False)  # The cold run writes the master copies after all.
         else:
+            # The proxy need follows the real cache: a validated hot master may already have one.
+            plan = preflight(True, build_proxy and not proxy_is_cached(
+                replace(result, stabilization_provenance=STABILIZATION), identity, cache))
             check_inputs()
-            return replace(result, stabilization_provenance=STABILIZATION), {**receipt, "cache_hit": True, "plan": plan}
+            return (replace(result, stabilization_provenance=STABILIZATION),
+                    {**receipt, "cache_hit": True, "plan": announce(plan)})
+    plan = announce(preflight(False, build_proxy))  # The cold run writes the master copies after all.
     with tempfile.TemporaryDirectory(prefix="x6-tmp-", dir=cache.root) as directory:
         folder = Path(directory)
         master, log = folder / "master.mp4", folder / "sdk.log"
@@ -455,7 +504,7 @@ def ensure_x6_master(
                 "-model_root_dir", str(model_root) + os.sep, "-output_size", f"{width}x{width // 2}",
                 "-bitrate", str(bitrate), "-stitch_type", "optflow", "-enable_flowstate",
                 "-camera_accessory_type", ACCESSORY_CODES[accessory],
-                "--log_level", "info", "--log_file", str(log)]
+                "--log_level", "verbose", "--log_file", str(log)]
         if width > 4096:
             argv.append("-enable_h265_encoder")
         if direction_lock:

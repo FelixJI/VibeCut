@@ -1,6 +1,7 @@
 """X6 adapter regressions use a fake SDK and synthetic media."""
 
 import json
+import math
 import os
 import shutil
 import threading
@@ -15,8 +16,9 @@ from vibecut.cli import EXIT_CONFLICT, EXIT_OK, EXIT_RENDER, EXIT_USAGE, main
 from vibecut.core.cache import Cache, copy_file_checked
 from vibecut.core.contracts import ColorContract
 from vibecut.core.project import Project
-from vibecut.media import insta360
+from vibecut.media import insta360, probe, proxy
 from vibecut.media.probe import ProbeCancelledError, content_fingerprint
+from vibecut.media.proxy import ensure_proxy, estimate_proxy_bytes
 
 
 ACCESSORY_LINE = "[accessory] finally choose accessory type: 0"  # SDK INFO line; 0 = bare.
@@ -131,6 +133,14 @@ def test_fake_sdk_normalizes_once_then_cli_registers_verified_master(tmp_path, t
         assert not Project.load(project.path).sources
 
     save = Project.save
+    proxy_budgets = []
+    real_ensure_proxy = proxy.ensure_proxy
+
+    def recording_proxy(source, tools, cache, **kwargs):
+        proxy_budgets.append(kwargs)
+        return real_ensure_proxy(source, tools, cache, **kwargs)
+
+    monkeypatch.setattr(proxy, "ensure_proxy", recording_proxy)
 
     def interrupt_after_save(project):
         save(project)
@@ -140,6 +150,8 @@ def test_fake_sdk_normalizes_once_then_cli_registers_verified_master(tmp_path, t
         patch.setattr(Project, "save", interrupt_after_save)
         assert main(args) == EXIT_OK
     assert main(["add-source", str(project.path), str(output), "--projection", "equirect", "--make-proxy"]) == EXIT_OK
+    x6_proxy_budgets = [kw["timeout_s"] for kw in proxy_budgets if "timeout_s" in kw]  # add-source uses the default
+    assert x6_proxy_budgets and all(300 < budget <= 1800 for budget in x6_proxy_budgets)  # the whole remaining --timeout
     reopened = Project.load(project.path)
     ingested, = reopened.sources.values()
     assert ingested.path == str(output)
@@ -394,47 +406,123 @@ def test_cli_rejects_a_project_inside_the_source_tree_before_taking_the_lock(tmp
 
 
 @requires_ffmpeg
-def test_preflight_budgets_cold_and_hot_cache_plus_output_once_per_shared_volume(tmp_path, tools, monkeypatch):
+def test_preflight_budgets_master_proxy_and_output_by_real_cache_state_per_volume(tmp_path, tools, monkeypatch):
     rendered = make_luma_step_video(tools, tmp_path / "synthetic.mp4", width=320, height=160, fps=F(10),
                                    frames=10, step_frame=4)
     sdk = _fake_sdk(tmp_path, monkeypatch, rendered=rendered)
     free = {"bytes": 1 << 40}
     monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=free["bytes"], total=1 << 40, used=0))
     output = tmp_path / "out" / "master.mp4"
-    master = 3_000_000  # 10 frames at 10 fps and 24 Mbit/s
-    slack, proxy = insta360.SLACK_BYTES, insta360.PROXY_ALLOWANCE_BYTES
+    slack = insta360.SLACK_BYTES
+    master = insta360._estimate_master_bytes(10, F(10), 24_000_000, False)  # 1 s of video + 1 % + 1 MiB
+    proxy_each = estimate_proxy_bytes(10)  # 1 s at 960x480 and 0.2 bit/pixel
+    assert (master, proxy_each) == (3_030_000 + 2**20, 116_352 + 2**20)
 
-    def run():
+    def run(**kwargs):
         return insta360.ensure_x6_master(sdk.source, sdk.exe, sdk.models, tools, sdk.cache, width=320,
-                                         output_path=output, report=sdk.plans.append)
+                                         output_path=output, report=sdk.plans.append, **kwargs)
 
-    cold = (3 * master + slack + proxy) + (master + slack)  # cache copies + the CLI's output copy, same volume
+    # cold: three master copies + slack + the proxy's temporary and published payloads; then the output copy
+    cold_cache = 3 * master + slack + 2 * proxy_each
+    cold = cold_cache + master + slack  # same volume
     free["bytes"] = cold - 1
     with pytest.raises(insta360.X6ImportError, match="insufficient free space.*cold cache"):
-        run()
+        run(build_proxy=True)
     assert not sdk.invocations and not sdk.plans
     free["bytes"] = cold
-    cached_master, receipt = run()
+    cached_master, receipt = run(build_proxy=True)
     assert (receipt["cache_hit"], len(sdk.invocations)) == (False, 1)
     assert (receipt["accessory_type"], receipt["accessory_source"]) == (0, "sdk-auto")
     plan, = sdk.plans
     assert plan["hot_cache"] is False and plan["master_bytes"] == master
-    assert plan["master_bytes_basis"] == "frames/fps/bitrate estimate"
+    assert plan["master_bytes_basis"] == "frames/fps/bitrate + audio allowance + container overhead"
+    assert plan["cache_required_bytes"] == cold_cache
+    assert plan["cache_breakdown"] == {"master_copies": 3 * master, "proxy_temp_and_published": 2 * proxy_each, "slack": slack}
+    assert (plan["proxy"]["needed"], plan["proxy"]["estimated_bytes_each"]) == (True, proxy_each)
     assert len(plan["volumes"]) == 1 and sum(v["required_bytes"] for v in plan["volumes"].values()) == cold
     assert plan["sdk_help"] == receipt["sdk_help"] == {"returncode": 4294967295, "stdout_bytes": len(HELP_OUTPUT)}
-    assert "io_floor_hint_s" in plan  # a hint only; never a gate
+    hint = plan["time_hint"]  # SDK + proxy + IO from stated assumptions; a hint, never a gate
+    assert hint["source_duration_s"] == 1.0 and hint["sdk_stitch_s"] == [0.5, 4.0] and hint["proxy_s"] == [0.1, 0.2]
+    assert hint["verification_io_s"] == 0.0 and hint["total_s"] == [0.5 + 0.1, 4.0 + 0.2]
+    assert hint["timeout_remaining_s"] > 1700 and "unmeasured" in hint["assumptions"]
     actual = Path(cached_master.path).stat().st_size  # the hot cache budgets the real payload, not the estimate
-    hot = proxy + actual + slack
+    # hot master, cold proxy: only the two proxy payloads + slack in the cache, the measured master + slack for output
+    hot = slack + 2 * proxy_each + actual + slack
     free["bytes"] = hot - 1
     with pytest.raises(insta360.X6ImportError, match="insufficient free space.*hot cache"):
-        run()
+        run(build_proxy=True)
     assert len(sdk.invocations) == 1
     free["bytes"] = hot
     sdk.plans.clear()
-    _, receipt = run()
+    _, receipt = run(build_proxy=True)
     assert (receipt["cache_hit"], len(sdk.invocations)) == (True, 1)
-    assert sdk.plans[0]["hot_cache"] is True and sdk.plans[0]["cache_required_bytes"] == proxy
     assert (sdk.plans[0]["master_bytes"], sdk.plans[0]["master_bytes_basis"]) == (actual, "cached payload size")
+    assert (sdk.plans[0]["cache_required_bytes"], sdk.plans[0]["proxy"]["needed"]) == (slack + 2 * proxy_each, True)
+    # a really cached proxy removes its budget: the real cache state decides, not the estimate
+    ensure_proxy(cached_master, tools, sdk.cache)
+    free["bytes"] = hot - 2 * proxy_each - 1
+    with pytest.raises(insta360.X6ImportError, match="insufficient free space.*hot cache"):
+        run(build_proxy=True)
+    free["bytes"] = hot - 2 * proxy_each
+    sdk.plans.clear()
+    _, receipt = run(build_proxy=True)
+    assert (receipt["cache_hit"], len(sdk.invocations)) == (True, 1)
+    assert (sdk.plans[0]["cache_required_bytes"], sdk.plans[0]["proxy"]["needed"]) == (slack, False)
+    assert sdk.plans[0]["proxy"]["basis"] == "already cached"
+    assert sdk.plans[0]["time_hint"]["sdk_stitch_s"] == sdk.plans[0]["time_hint"]["proxy_s"] == [0.0, 0.0]
+
+
+def test_master_and_proxy_estimates_follow_frames_resolution_and_fps():
+    hour = 108_000  # frames at 30 fps
+    video = F(hour, 30) * 24_000_000 / 8
+    assert insta360._estimate_master_bytes(hour, F(30), 24_000_000, True) == math.ceil(
+        (video + F(hour, 30) * 512_000 / 8) * F(101, 100)) + 2**20
+    assert insta360._estimate_master_bytes(hour, F(30), 24_000_000, False) == math.ceil(video * F(101, 100)) + 2**20
+    proxy = estimate_proxy_bytes(hour)  # one hour at 960x480, 0.2 bit/pixel + 1 % + 1 MiB
+    assert proxy == math.ceil(F(960 * 480) * hour / 40 * F(101, 100)) + 2**20
+    assert proxy > 128 * 2**20  # a fixed 128 MiB allowance could never cover a long clip
+
+
+@requires_ffmpeg
+def test_probe_default_gives_every_step_its_own_30s_but_an_explicit_deadline_is_total(tmp_path, tools, monkeypatch):
+    src = make_luma_step_video(tools, tmp_path / "probe.mp4", width=320, height=160, fps=F(10), frames=10, step_frame=4)
+    clock, completed, budgets = [1000.0], [], []
+    monkeypatch.setattr(probe, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    real_fingerprint, real_ffprobe, real_packets = probe.content_fingerprint, probe._ffprobe_json, probe._video_packet_pts
+
+    def slow_fingerprint(path, *, cancel_event=None, check=None, chunk=1 << 20):
+        def slow_check():  # every hashed byte "takes" two minutes of wall time
+            if check is not None:
+                check()
+            clock[0] += 120.0
+        digest = real_fingerprint(path, cancel_event=cancel_event, check=slow_check, chunk=1)
+        completed.append(digest)
+        return digest
+
+    def slow_step(real):
+        def wrapped(tools, path, *args, timeout_s, cancel_event=None, **kwargs):
+            budgets.append(timeout_s)
+            clock[0] += 18.0  # this subprocess "takes" 18 s
+            return real(tools, path, *args, timeout_s=timeout_s, cancel_event=cancel_event, **kwargs)
+        return wrapped
+
+    monkeypatch.setattr(probe, "content_fingerprint", slow_fingerprint)
+    monkeypatch.setattr(probe, "_ffprobe_json", slow_step(real_ffprobe))
+    monkeypatch.setattr(probe, "_video_packet_pts", slow_step(real_packets))
+    source = probe.probe_source(src, tools, declared_projection="equirect")  # the plain CLI call: no explicit timeout
+    assert completed == [source.content_fingerprint] * 2  # both hashes ran to the end
+    assert budgets == [30.0, 30.0]  # each ffprobe keeps its own 30 s: no shared window, nothing counted
+    monkeypatch.setattr(probe, "content_fingerprint", real_fingerprint)
+    completed.clear()
+    budgets.clear()
+    source = probe.probe_source(src, tools, declared_projection="equirect", timeout_s=100.0)  # the X6 deadline
+    assert budgets == [100.0, 82.0]  # one total budget for the whole probe
+    completed.clear()
+    budgets.clear()
+    monkeypatch.setattr(probe, "content_fingerprint", slow_fingerprint)
+    with pytest.raises(probe.ProbeTimeoutError, match="source probe timed out"):
+        probe.probe_source(src, tools, declared_projection="equirect", timeout_s=300.0)
+    assert completed == [] and budgets == []  # the deadline cuts the hash off inside its first pass
 
 
 @requires_ffmpeg

@@ -293,7 +293,7 @@ def _cmd_add_x6(args: argparse.Namespace) -> int:
                 args.input, args.sdk_demo, args.model_root or args.sdk_demo.parent / "models", tools, cache,
                 width=args.master_width, bitrate=args.bitrate, direction_lock=args.direction_lock,
                 accessory=args.accessory, timeout_s=remaining(), cancel_event=cancel_event,
-                output_path=output, report=lambda plan: print(
+                output_path=output, build_proxy=True, report=lambda plan: print(
                     "x6 preflight: " + json.dumps(plan, ensure_ascii=False, sort_keys=True), file=sys.stderr),
             )
             if master.source_id in project.sources:
@@ -302,7 +302,7 @@ def _cmd_add_x6(args: argparse.Namespace) -> int:
             # Validate the registration before publishing any new output.
             source = replace(master, path=str(output))
             project.add_source(source)
-            proxy = ensure_proxy(master, tools, cache, timeout_s=min(remaining(), 300), cancel_event=cancel_event)
+            proxy = ensure_proxy(master, tools, cache, timeout_s=remaining(), cancel_event=cancel_event)  # the whole remaining budget
             project.assets.extend((
                 NormalizedAsset(CONTRACT_VERSION, source.source_id, "canonical", source.source_id, str(output),
                                 TimeMap(Fraction(0), source.video.fps), source.color, source.stabilization_provenance),
