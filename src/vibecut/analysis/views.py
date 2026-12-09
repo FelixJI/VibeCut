@@ -77,9 +77,9 @@ class ViewSpec:
     def basis(self) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
         """Camera basis (forward, right, up) with canonical sign conventions."""
         f = _direction_vector(self.yaw_deg, self.pitch_deg)
-        # Near the poles the world-up reference degenerates; fall back to +Y.
-        ref_up = (0.0, 0.0, 1.0) if abs(self.pitch_deg) < 89.0 else (0.0, 1.0, 0.0)
-        r = _norm(_cross(ref_up, f))
+        # The yaw-defined right axis has a continuous limit at either pole.
+        yaw = math.radians(wrap_yaw(self.yaw_deg))
+        r = (-math.sin(yaw), math.cos(yaw), 0.0)
         u = _norm(_cross(f, r))
         theta = math.radians(self.roll_deg)
         # positive roll = camera rotates clockwise (up tilts toward right)

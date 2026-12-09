@@ -23,7 +23,7 @@ import sys
 import threading
 from fractions import Fraction
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -94,6 +94,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sequence.add_argument("--cpu", action="store_true", help="disable actual NVDEC/NVENC probes")
     p_sequence.add_argument("--unique-suffix", action="store_true")
     p_sequence.add_argument("--timeout", type=float, default=600.0)
+    p_sequence.add_argument("--accept-derived", action="store_true",
+                            help="explicitly allow a director draft in a full render")
+    p_track = sub.add_parser("track-subject", help="track one seeded subject on a canonical shot")
+    p_track.add_argument("project", type=Path)
+    p_track.add_argument("source_id")
+    p_track.add_argument("seed", type=Path, help="JSON with shot boundaries, perspective view and normalized subject box")
+    p_track.add_argument("output", type=Path, help="new sequence JSON with tracking diagnostics")
+    p_track.add_argument("--aspect", choices=["16:9", "9:16"], default="16:9")
+    p_track.add_argument("--tracker", choices=["template", "optical-flow"], default="template",
+                         help="subject tracker (optical-flow requires local OpenCV and NumPy)")
+    p_track.add_argument("--no-audio", action="store_true")
+    p_track.add_argument("--timeout", type=float, default=90)
     p_an = sub.add_parser("analyze", help="AI candidate analysis (local loopback model only, task #5)")
     p_an.add_argument("project", type=Path, help="path to vibecut.project.json (or its directory)")
     p_an.add_argument("input", type=Path, help="synthetic/canonical equirect source")
@@ -121,6 +133,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cast.add_argument("--sface", required=True, type=Path, help="local SFace ONNX file")
     p_cast.add_argument("--same-threshold", type=float, default=0.50)
     p_cast.add_argument("--different-threshold", type=float, default=0.363)
+    p_x6 = sub.add_parser("add-x6", help="normalize one X6 INSV through a locally installed Media SDK")
+    p_x6.add_argument("project", type=Path)
+    p_x6.add_argument("input", type=Path)
+    p_x6.add_argument("output", type=Path, help="new 2:1 SDR MP4 canonical master")
+    p_x6.add_argument("--sdk-demo", required=True, type=Path, help="locally installed MediaSDKTest.exe 3.1.5")
+    p_x6.add_argument("--model-root", type=Path, help="default: models directory next to MediaSDKTest")
+    p_x6.add_argument("--master-width", type=int, default=3840)
+    p_x6.add_argument("--bitrate", type=int, default=24_000_000)
+    p_x6.add_argument("--direction-lock", action="store_true")
+    p_x6.add_argument("--accessory", choices=("auto", "bare"), default="auto",
+                      help="detect the lens accessory from X6 metadata, or explicitly select a bare camera")
+    p_x6.add_argument("--timeout", type=float, default=1800)
     return parser
 
 
@@ -216,6 +240,7 @@ def _cmd_add_source(args: argparse.Namespace) -> int:
         if source is None:
             return code
         project.add_source(source)
+        source = project.sources[source.source_id]
         if args.make_proxy:
             cache = Cache(project.path.parent / ".vibecut-cache")
             try:
@@ -226,9 +251,128 @@ def _cmd_add_source(args: argparse.Namespace) -> int:
             except (ExportError, ArtifactValidationError, ProbeError, OSError) as exc:
                 print(f"proxy failed: {exc}", file=sys.stderr)
                 return EXIT_RENDER
-            project.assets = [a for a in project.assets if a.source_id != source.source_id] + [asset]
+            project.assets = [a for a in project.assets if (a.source_id, a.kind) != (source.source_id, "proxy")] + [asset]
         revision = project.save()
     print(f"added {source.source_id} (project revision {revision})")
+    return EXIT_OK
+
+
+def _cmd_add_x6(args: argparse.Namespace) -> int:
+    import math
+    import os
+    import tempfile
+    import time
+    from dataclasses import replace
+
+    from vibecut.core.cache import Cache
+    from vibecut.core.contracts import CONTRACT_VERSION, NormalizedAsset, TimeMap
+    from vibecut.media.ffmpeg import FFmpegMissingError
+    from vibecut.media.insta360 import X6ImportError, ensure_x6_master
+    from vibecut.media.probe import ArtifactValidationError, ProbeError, UnsupportedSourceError
+    from vibecut.media.proxy import ensure_proxy
+    from vibecut.render.static import ExportError
+
+    tools = _resolve_tools()
+    if tools is None:
+        return EXIT_TOOLS
+    output = args.output.resolve()
+    if output.suffix.lower() != ".mp4":
+        raise ValueError("canonical master output must be a new .mp4 file")
+    if output.is_relative_to(args.input.resolve().parent):
+        raise ValueError("write the canonical master outside the original source directory")
+    if output.exists():
+        print(f"error: output already exists (never overwritten): {output}", file=sys.stderr)
+        return EXIT_CONFLICT
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        raise ValueError("timeout must be finite and positive")
+    deadline = time.monotonic() + args.timeout
+    cancel_event = threading.Event()
+
+    def remaining():
+        if cancel_event.is_set():
+            raise X6ImportError("X6 import cancelled")
+        available = deadline - time.monotonic()
+        if available <= 0:
+            raise X6ImportError("X6 import timed out")
+        return available
+
+    project = _load_project(args.project)
+    # Refuse before taking the project lock: the cache lives in the project
+    # directory and must stay outside the original source directory tree.
+    if project.path.parent.resolve().is_relative_to(args.input.resolve().parent):
+        raise ValueError("put the project directory outside the original source directory tree")
+    with project.exclusive_lock(timeout_s=0):
+        project.check_revision()
+        if any(Path(source.path).resolve() == output for source in project.sources.values()):
+            print(f"error: output path is already registered in the project: {output}", file=sys.stderr)
+            return EXIT_CONFLICT
+        cache = Cache(project.path.parent / ".vibecut-cache")
+        try:
+            master, receipt = ensure_x6_master(
+                args.input, args.sdk_demo, args.model_root or args.sdk_demo.parent / "models", tools, cache,
+                width=args.master_width, bitrate=args.bitrate, direction_lock=args.direction_lock,
+                accessory=args.accessory, timeout_s=remaining(), cancel_event=cancel_event,
+                output_path=output, build_proxy=True, report=lambda plan: print(
+                    "x6 preflight: " + json.dumps(plan, ensure_ascii=False, sort_keys=True), file=sys.stderr),
+            )
+            if master.source_id in project.sources:
+                print(f"error: this canonical source already exists in the project: {master.source_id}", file=sys.stderr)
+                return EXIT_CONFLICT
+            # Validate the registration before publishing any new output.
+            source = replace(master, path=str(output))
+            project.add_source(source)
+            proxy = ensure_proxy(master, tools, cache, timeout_s=remaining(), cancel_event=cancel_event)  # the whole remaining budget
+            project.assets.extend((
+                NormalizedAsset(CONTRACT_VERSION, source.source_id, "canonical", source.source_id, str(output),
+                                TimeMap(Fraction(0), source.video.fps), source.color, source.stabilization_provenance),
+                proxy,
+            ))
+            remaining()
+            output.parent.mkdir(parents=True, exist_ok=True)
+            fd, temp_path = tempfile.mkstemp(prefix=f".{output.name}.tmp-", dir=output.parent)
+            temp = Path(temp_path)
+            try:
+                with os.fdopen(fd, "wb") as target, open(master.path, "rb") as stored:
+                    while chunk := stored.read(1024 * 1024):
+                        remaining()
+                        target.write(chunk)
+                    target.flush()
+                    os.fsync(target.fileno())
+                project.check_revision()
+                remaining()
+                try:
+                    try:
+                        os.link(temp, output)
+                    except FileExistsError:
+                        print(f"error: output already exists (never overwritten): {output}", file=sys.stderr)
+                        return EXIT_CONFLICT
+                    revision = project.save()
+                except BaseException as exc:
+                    # Ctrl+C may arrive on either side of the atomic project replace.
+                    persisted = type(project).load(project.path)
+                    if persisted.sources.get(source.source_id) != source:
+                        try:
+                            if temp.samefile(output):
+                                output.unlink()
+                        except FileNotFoundError:
+                            pass
+                        raise
+                    if not isinstance(exc, KeyboardInterrupt):
+                        raise
+                    revision = persisted.revision
+            finally:
+                temp.unlink(missing_ok=True)
+        except KeyboardInterrupt:
+            cancel_event.set()
+            print("X6 import cancelled", file=sys.stderr)
+            return EXIT_RENDER
+        except (X6ImportError, FFmpegMissingError, ExportError, ArtifactValidationError, ProbeError,
+                UnsupportedSourceError) as exc:
+            print(f"X6 import failed: {exc}", file=sys.stderr)
+            return EXIT_RENDER
+
+    print(f"added {source.source_id} (project revision {revision})")
+    print(json.dumps(receipt, ensure_ascii=False, sort_keys=True))
     return EXIT_OK
 
 
@@ -258,6 +402,7 @@ def _export_locked(args, project, tools) -> int:
     if source is None:
         return code
     project.add_source(source)
+    source = project.sources[source.source_id]
 
     cut_out = args.cut_out
     if cut_out is None:
@@ -308,6 +453,10 @@ def _cmd_sequence(args):
             plan = SequencePlan.from_json(json.loads(args.sequence.read_text(encoding="utf-8")))
         except (KeyError, TypeError, OverflowError) as exc:
             raise ValueError(f"invalid sequence JSON: {exc}") from exc
+        if not (args.preview or args.accept_derived) and any(
+            clip.path.camera.provenance == "derived" for clip in plan.clips
+        ):
+            raise ValueError("director drafts need --preview or explicit --accept-derived")
         plan.validate_sources(project.sources)
         job_id = jobs.new_job_id()
         project.sequences[job_id] = plan
@@ -321,7 +470,8 @@ def _cmd_sequence(args):
                                     timeout_s=args.timeout, backend="cpu" if args.cpu else "auto", preview=args.preview)
         result = render_sequence(plan, project.sources, tools, args.output, config,
                                  on_exists="unique" if args.unique_suffix else "fail",
-                                 cache=Cache(project.path.parent / ".vibecut-cache"), job_id=job_id)
+                                 cache=Cache(project.path.parent / ".vibecut-cache"), job_id=job_id,
+                                 accept_derived=args.accept_derived)
         for status, note in result.events:
             print(f"{status}: {note}")
         return _record_result(project, result, job_id)
@@ -365,7 +515,7 @@ def isinstance_output_exists(err: str) -> bool:
     return err.startswith("OutputExistsError")
 
 
-def _write_result_noclobber(out: Path, payload: dict) -> bool:
+def _write_result_noclobber(out: Path, payload: dict, *, before_publish: Callable[[], None] | None = None) -> bool:
     """Publish a result JSON atomically without ever overwriting.
 
     Write to a unique temp file in the target directory, fsync it, then
@@ -385,6 +535,8 @@ def _write_result_noclobber(out: Path, payload: dict) -> bool:
             json.dump(payload, fh, ensure_ascii=False, indent=1, sort_keys=True)
             fh.flush()
             os.fsync(fh.fileno())
+        if before_publish is not None:
+            before_publish()
         try:
             os.link(tmp, out)
             return True
@@ -496,6 +648,100 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_track_subject(args: argparse.Namespace) -> int:
+    from dataclasses import replace
+    from time import monotonic
+
+    from vibecut.analysis.errors import AnalysisError
+    from vibecut.analysis.views import ViewSpec
+    from vibecut.core.cache import Cache
+    from vibecut.core.contracts import CameraPath
+    from vibecut.director.path import follow_sequence
+    from vibecut.director.service import TRACK_HEIGHT, TRACK_WIDTH, track_subject
+    from vibecut.media.ffmpeg import FFmpegMissingError
+    from vibecut.media.probe import ArtifactValidationError, ProbeError
+    from vibecut.media.proxy import ensure_proxy
+    from vibecut.render.static import ExportError
+
+    tools = _resolve_tools()
+    if tools is None:
+        return EXIT_TOOLS
+    if args.output.exists():
+        print(f"error: output already exists (never overwritten): {args.output}", file=sys.stderr)
+        return EXIT_CONFLICT
+    if not 0 < args.timeout <= 900:
+        raise ValueError("--timeout must be in (0,900]")
+    try:
+        seed = json.loads(args.seed.read_text(encoding="utf-8"))
+        start, end = _parse_time(seed["start"]), _parse_time(seed["end"])
+        bbox = tuple(float(v) for v in seed["bbox"])
+        view = ViewSpec.from_json(seed["view"])
+        if view.width * TRACK_HEIGHT != view.height * TRACK_WIDTH:
+            raise ValueError("seed view must have 16:9 aspect")
+        view = replace(view, width=TRACK_WIDTH, height=TRACK_HEIGHT)
+        manual = CameraPath.from_json(seed["manual_camera"]) if "manual_camera" in seed else None
+    except (KeyError, TypeError, ZeroDivisionError, OverflowError) as exc:
+        raise ValueError(f"invalid subject seed JSON: {exc}") from exc
+
+    project = _load_project(args.project)
+    with project.exclusive_lock(timeout_s=0):
+        project.check_revision()
+        source = project.sources.get(args.source_id)
+        if source is None:
+            raise ValueError("source ID is absent from the project")
+        if ((end - start) * project.fps).denominator != 1:
+            raise ValueError("shot duration must contain whole project output frames")
+        cache = Cache(project.path.parent / ".vibecut-cache")
+        cancel_event = threading.Event()
+        deadline = monotonic() + args.timeout
+        try:
+            asset = ensure_proxy(source, tools, cache, timeout_s=args.timeout, cancel_event=cancel_event)
+            declared_asset = seed.get("asset_id")
+            if declared_asset is not None and declared_asset != asset.asset_id:
+                raise ValueError("seed belongs to a different normalized asset")
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise AnalysisError("tracking timed out preparing the proxy", stage="director", code="timeout")
+            points = track_subject(source, asset, tools, start=start, end=end, view=view, seed_bbox=bbox,
+                                   tracking_method=args.tracker, timeout_s=remaining, cancel_event=cancel_event)
+            plan, diagnostics = follow_sequence(source.source_id, start, end, project.fps, view, points,
+                                                aspect=args.aspect, manual=manual, audio=not args.no_audio)
+            plan.validate_sources(project.sources)
+            if deadline - monotonic() <= 0:
+                raise AnalysisError("tracking timed out before publication", stage="director", code="timeout")
+        except (AnalysisError, ExportError, ArtifactValidationError, ProbeError, FFmpegMissingError) as exc:
+            print(f"tracking failed: {exc}", file=sys.stderr)
+            return EXIT_RENDER
+        except KeyboardInterrupt:
+            cancel_event.set()
+            print("tracking cancelled", file=sys.stderr)
+            return EXIT_RENDER
+
+        project.check_revision()
+        payload = plan.to_json()
+        payload["tracking"] = {
+            "algorithm": f"{args.tracker}-follow-v1",
+            "asset_id": asset.asset_id,
+            "seed_view": view.to_json(),
+            "seed_bbox": bbox,
+            **diagnostics,
+            "observations": [
+                {"time": str(p.time), "yaw": p.yaw, "pitch": p.pitch, "confidence": p.confidence, "status": p.status}
+                for p in points
+            ],
+        }
+        def check_publication():
+            project.check_revision()
+            if monotonic() >= deadline:
+                raise TimeoutError("tracking timed out before publication")
+
+        if not _write_result_noclobber(args.output, payload, before_publish=check_publication):
+            print(f"error: output already exists (never overwritten): {args.output}", file=sys.stderr)
+            return EXIT_CONFLICT
+    print(f"Tracking draft saved. needs_review={diagnostics['needs_review']}")
+    return EXIT_OK
+
+
 def _print_analysis_summary(result) -> None:
     m = result.metering
     plan = result.plan
@@ -526,9 +772,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "init": _cmd_init,
         "inspect": _cmd_inspect,
         "add-source": _cmd_add_source,
+        "add-x6": _cmd_add_x6,
         "export": _cmd_export,
         "analyze": _cmd_analyze,
         "cast-candidates": _cmd_cast_candidates,
+        "track-subject": _cmd_track_subject,
         "render-sequence": _cmd_sequence,
     }
     try:

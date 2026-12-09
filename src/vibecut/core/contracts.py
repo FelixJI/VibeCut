@@ -227,7 +227,7 @@ class MediaSource:
         _require(len(self.content_fingerprint) == 64, "content_fingerprint must be sha256 hex")
         _require(self.source_id == f"v1:{self.content_fingerprint[:16]}", "source_id/fingerprint mismatch")
         _require(self.video.width == 2 * self.video.height, "equirect sources must be 2:1")
-        _require(self.stabilization_provenance in ("none",), "only stabilization_provenance='none' exists in task #2")
+        _require(self.stabilization_provenance in ("none", "insta360-flowstate"), "unsupported stabilization provenance")
 
     @property
     def first_video_frame_seconds(self) -> Fraction:
