@@ -166,7 +166,14 @@ def test_cli_selects_optical_flow_on_verified_display_timeline(monkeypatch, tmp_
     monkeypatch.setattr(cli, "_load_project", lambda _: project)
     monkeypatch.setattr(cli, "_write_result_noclobber", publish)
     monkeypatch.setattr(proxy, "ensure_proxy", lambda *_, **__: asset)
-    monkeypatch.setattr(service, "content_fingerprint", lambda _: "matching")
+    fingerprint_budgets = []
+
+    def fingerprint(path, *, check):
+        assert path == source.path
+        fingerprint_budgets.append(check())
+        return "matching"
+
+    monkeypatch.setattr(service, "content_fingerprint", fingerprint)
     monkeypatch.setattr(service, "probe_asset_timing", lambda *_, **__: timing)
     monkeypatch.setattr(service, "run_bounded", decode)
     monkeypatch.setattr(optical_flow, "load_tracker", lambda: optical)
@@ -176,6 +183,7 @@ def test_cli_selects_optical_flow_on_verified_display_timeline(monkeypatch, tmp_
     output = tmp_path / "draft.json"
     assert cli.main(["track-subject", str(project.path), source.source_id, str(seed), str(output),
                      "--tracker", "optical-flow"]) == 0
+    assert len(fingerprint_budgets) == 2 and 0 < fingerprint_budgets[1] <= fingerprint_budgets[0]
     tracking = published["tracking"]
     assert tracking["algorithm"] == "optical-flow-follow-v1"
     assert [point["time"] for point in tracking["observations"]] == ["1/12", "1/6", "1/4"]

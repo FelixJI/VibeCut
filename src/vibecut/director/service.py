@@ -77,7 +77,7 @@ def track_subject(
         return result
 
     fingerprint = source.content_fingerprint
-    if content_fingerprint(Path(source.path)) != fingerprint:
+    if content_fingerprint(Path(source.path), check=remaining) != fingerprint:
         raise AnalysisError("source content changed since ingest", stage="director", code="source-changed")
     timing = probe_asset_timing(tools, asset.path, expected_fps=fps, expected_frames=frame_count,
                                 timeout_s=min(30, remaining()), cancel_event=cancel_event)
@@ -118,7 +118,7 @@ def track_subject(
         result = tracker(view, frames(), seed_bbox)
 
     remaining()
-    if content_fingerprint(Path(source.path)) != fingerprint:
+    if content_fingerprint(Path(source.path), check=remaining) != fingerprint:
         raise AnalysisError("source changed during tracking", stage="director", code="source-changed")
     remaining()
     return result
