@@ -83,10 +83,23 @@ def discover_candidates(
     count = min(max_candidates, len(plan.views))
     if count == 0:
         return ()
-    for index, view in enumerate(plan.views[:count]):
-        sample = plan.times[min(len(plan.times) - 1, index * len(plan.times) // count)]
-        half = max(min_len, min(max_len, duration / len(plan.times))) / 2
-        coverage.append((max(Fraction(0), sample - half), min(duration, sample + half), view, "coverage", 0.3))
+    # View registration groups cameras by pitch. Give each ring coverage
+    # throughout source time even when motion nominations cluster early.
+    rings: dict[float, list[ViewSpec]] = {}
+    for view in plan.views[:count]:
+        rings.setdefault(view.pitch_deg, []).append(view)
+    half = max(min_len, min(max_len, duration / len(plan.times))) / 2
+    # Custom cameras can also accompany a full ring. Distribute sparse
+    # pitches together instead of placing each singleton at the midpoint.
+    coverage_groups = [ring for ring in rings.values() if len(ring) >= 3]
+    sparse_views = [view for view in plan.views[:count] if len(rings[view.pitch_deg]) < 3]
+    if sparse_views:
+        coverage_groups.append(sparse_views)
+    for ring in coverage_groups:
+        for index, view in enumerate(ring):
+            target = duration * Fraction(2 * index + 1, 2 * len(ring))
+            sample = min(plan.times, key=lambda t: abs(t - target))
+            coverage.append((max(Fraction(0), sample - half), min(duration, sample + half), view, "coverage", 0.3))
     motion = []
     for m in sorted(merged, key=lambda m: -m["score"]):
         if m["origin"] != "motion":
