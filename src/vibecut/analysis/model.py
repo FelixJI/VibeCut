@@ -45,7 +45,7 @@ from vibecut.analysis.errors import (
 from vibecut.analysis.plan import MeteringReport, ModelSelection, Observation
 
 OBSERVE_PROMPT_VERSION = "observe-v2-text-limits"
-SELECT_PROMPT_VERSION = "select-v3-image-evidence"
+SELECT_PROMPT_VERSION = "select-v4-scenery-ranking"
 SELECTION_ALGORITHM_VERSION = "window-endpoints-evidenced-union-v3"
 
 _CHAT_PATH = "/v1/chat/completions"
@@ -384,8 +384,17 @@ class ModelClient:
         """Select from *provided* candidates only (text-only, images seen before)."""
         evidence = {c["candidate_id"]: {o["img_id"]: Fraction(o["time_rel"]) for o in c.get("observed", [])}
                     for c in candidates_payload if c["candidate_id"] in candidate_windows}
+        ranking = ""
+        if focus_payload.get("priority") == "scenery":
+            ranking = (
+                "先比较各候选的 observed，找出环境、空间或景物清晰且构成画面主体的视角。"
+                "人物经过不妨碍环境成为主体，仅有背景描述也不足以判定环境是主体。"
+                "relevance 表示画面符合用户具体取景重点的程度，confidence 表示引用的观察对该判断的支撑程度。"
+                "时长有限时优先保留两者乘积大的候选，给不同候选评分时使用同一尺度。"
+                "同视角多个时刻的一致观察可支撑持续性，单次清晰观察也能支撑短暂景物，不要推测未观察到的内容。"
+            )
         text = (
-            "只返回符合重点且足够覆盖目标时长的少量候选，不逐一评分所有候选。"
+            f"只返回符合重点且足够覆盖目标时长的少量候选，不逐一评分所有候选。{ranking}"
             "selections 中每项表示选中；img_ids 必须来自该候选的 observed。"
             "时间/视角由应用从图像证据派生，禁止输出 bbox 或时间；reason 用一句短语。"
             "没有匹配才返回空 selections。只输出 JSON。\n重点："

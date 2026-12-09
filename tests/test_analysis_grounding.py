@@ -6,7 +6,7 @@ import threading
 from vibecut.analysis.candidates import discover_candidates
 from vibecut.analysis.focus import parse_focus
 from vibecut.analysis.plan import MeteringReport, ModelSelection, Observation
-from vibecut.analysis.sampling import plan_sampling
+from vibecut.analysis.sampling import SamplingPlan, plan_sampling
 from vibecut.analysis.service import AnalysisConfig, _select
 from vibecut.core.cache import Cache
 
@@ -22,6 +22,19 @@ def test_every_direction_including_poles_and_seam_is_selectable():
     assert any(c.view_id.startswith("p-") for c in candidates)
     assert {"eq-150", "eq+150"} <= {c.view_id for c in candidates}
     assert {int(c.start_rel * 3 / 120) for c in candidates} == {0, 1, 2}
+
+
+def test_clustered_samples_preserve_coverage_across_time_for_each_pitch_ring():
+    base = plan_sampling(Fraction(120), samples=12)
+    times = tuple(map(Fraction, (1, 2, 3, 4, 5, 6, 15, 30, 50, 70, 90, 110)))
+    plan = SamplingPlan(times, base.views, base.duration_s)
+    candidates = discover_candidates((), plan, source_id="source", max_candidates=len(base.views))
+    assert len(candidates) == len(base.views)
+    for pitch in {view.pitch_deg for view in base.views}:
+        view_ids = {view.view_id for view in base.views if view.pitch_deg == pitch}
+        anchors = {time for c in candidates if c.view_id in view_ids
+                   for time in times if c.start_rel <= time < c.end_rel}
+        assert {int(t * 3 / plan.duration_s) for t in anchors} == {0, 1, 2}
 
 
 def test_selection_cannot_borrow_same_view_evidence_from_another_window(tmp_path):
