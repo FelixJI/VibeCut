@@ -12,8 +12,9 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
+from typing import Callable, Optional
 
-from vibecut.core.cache import Cache, CacheError, normalized_key
+from vibecut.core.cache import Cache, CacheError, copy_file_checked, normalized_key
 from vibecut.core.contracts import ColorContract, MediaSource, frac_str, parse_frac
 from vibecut.core.proc import run_bounded
 from vibecut.media.probe import (
@@ -24,6 +25,13 @@ from vibecut.media.probe import (
 
 SDK_VERSION = "3.1.5"
 STABILIZATION = "insta360-flowstate"
+ACCESSORY_CODES = {"auto": "-1", "bare": "0"}  # Media SDK CameraAccessoryType request values.
+# INFO line the SDK prints when it auto-selects the accessory from input metadata.
+ACCESSORY_AUTO_LINE = re.compile(r"\[accessory\] finally choose accessory type:\s*(-?\d+)")
+ACCESSORY_UNDETERMINED = 100  # SDK value when auto selection found no certain type.
+ACCESSORY_DETERMINED = range(0, 21)  # Concrete CameraAccessoryType codes; -1 is only the auto *request*.
+PROXY_ALLOWANCE_BYTES = 128 * 1024**2  # 960x480 CRF23 proxy temporary + published payload.
+SLACK_BYTES = 64 * 1024**2  # container/audio overhead and small temporaries.
 
 
 class X6ImportError(RuntimeError):
@@ -96,15 +104,47 @@ def _raw_input(path, tools, remaining, cancel_event):
     return _Input(fps, count, first, _audio_bounds(streams, first), color)
 
 
-def _sdk_report(lines, *, direction_lock: bool, source_bits: int, width: int) -> dict:
+def _accessory_report(auto_types: set[int], accessory: str) -> dict:
+    """Resolve the actual accessory type and its provenance from the SDK log.
+
+    auto: the SDK must report exactly one concrete type (its INFO line
+    ``[accessory] finally choose accessory type: N``, 0 = bare, 0..20
+    concrete); a missing, undetermined (100), non-concrete (-1, out of
+    range) or conflicting report can never succeed.
+    explicit (bare): no auto line is expected; the value is recorded as the
+    explicit request, and any auto line must agree with it.
+    """
+    explicit = int(ACCESSORY_CODES[accessory])
+    if accessory == "auto":
+        if not auto_types:
+            raise X6ImportError("SDK auto accessory selection was not reported")
+        if len(auto_types) != 1:
+            raise X6ImportError(f"conflicting SDK accessory type reports: {sorted(auto_types)}")
+        chosen = next(iter(auto_types))
+        if chosen == ACCESSORY_UNDETERMINED:
+            raise X6ImportError("SDK could not determine the accessory type (100)")
+        if chosen not in ACCESSORY_DETERMINED:
+            raise X6ImportError(f"SDK reported a non-concrete accessory type {chosen}")
+        return {"accessory_type": chosen, "accessory_source": "sdk-auto"}
+    if auto_types and auto_types != {explicit}:
+        raise X6ImportError(
+            f"SDK auto accessory report {sorted(auto_types)} conflicts with the explicit request {explicit}")
+    return {"accessory_type": explicit, "accessory_source": "explicit"}
+
+
+def _sdk_report(lines, *, direction_lock: bool, source_bits: int, width: int, accessory: str = "auto") -> dict:
     """Parse the actual MediaSDKTest 3.1.5 completion and feature output."""
     camera = gyro = finished = ended = False
     features = {}
     summary = None
+    auto_types: set[int] = set()
     for line in lines:
         line = line.strip()
         if line.lower().startswith("error:"):
             raise X6ImportError("Media SDK reported a stitching error")
+        selected = ACCESSORY_AUTO_LINE.search(line)
+        if selected:
+            auto_types.add(int(selected.group(1)))
         camera |= bool(re.search(r"cameraName=Insta360 X6(?:\s|$)", line))
         gyro |= "Calculate gyro success!" in line
         finished |= line == "progress: 100; finished: 1"
@@ -131,7 +171,7 @@ def _sdk_report(lines, *, direction_lock: bool, source_bits: int, width: int) ->
         raise X6ImportError("SDK reported an unexpected colour depth or size")
     return {"sdk_version": SDK_VERSION, "flowstate": True, "direction_lock": direction_lock,
             "encoder": encoder, "encode": encode, "decode": decode,
-            "source_bit_depth": source_bits, "master_bit_depth": 8}
+            "source_bit_depth": source_bits, "master_bit_depth": 8, **_accessory_report(auto_types, accessory)}
 
 
 def _remove_sdk_tail(path, video, tools, remaining, cancel_event):
@@ -246,13 +286,35 @@ def _validate_master(path, expected, width, tools, remaining, cancel_event, *, s
     return source
 
 
+def _io_floor(source_bytes: int, master_bytes: int, measured_s: float) -> tuple[Optional[float], float]:
+    """(measured read bytes/s, verification IO seconds) - a HINT only.
+
+    Derived from the one source hash pass that already ran (source hashed
+    twice, master hashed twice, decoded and copied). Scan speed varies with
+    OS cache, parallelism and disk path, so this never gates a run; the real
+    deadline does. A pass shorter than 0.5 s measures nothing useful.
+    """
+    if measured_s < 0.5:
+        return None, 0.0
+    bytes_per_s = source_bytes / measured_s
+    return bytes_per_s, (2 * source_bytes + 4 * master_bytes) / bytes_per_s
+
+
 def ensure_x6_master(
     path: Path, executable: Path, model_root: Path, tools, cache: Cache, *,
     width: int = 3840, bitrate: int = 24_000_000, direction_lock: bool = False,
     accessory: str = "auto",
     timeout_s: float = 1800, cancel_event=None,
+    output_path: Optional[Path] = None, report: Optional[Callable[[dict], None]] = None,
 ) -> tuple[MediaSource, dict]:
-    """Prepare one content-bound, validated master in the project cache."""
+    """Prepare one content-bound, validated master in the project cache.
+
+    ``output_path`` is where the caller will publish its own master copy; the
+    preflight budgets the cache disk and that output disk (summed once when
+    they share a volume) and refuses before the SDK runs. ``report`` receives
+    the budget, measured throughput and an explainable time hint before work
+    starts (also for a hot cache, whose existing payload size is measured).
+    """
     path, executable, model_root = path.resolve(), executable.resolve(), model_root.resolve()
     if path.suffix.lower() != ".insv" or not path.is_file():
         raise X6ImportError("choose one existing X6 INSV source")
@@ -264,8 +326,7 @@ def ensure_x6_master(
         raise X6ImportError("master width must be divisible by four and in [256,7680]")
     if type(bitrate) is not int or not 1_000_000 <= bitrate <= 100_000_000:
         raise X6ImportError("master bitrate must be in [1000000,100000000]")
-    accessory_codes = {"auto": "-1", "bare": "0"}  # Media SDK CameraAccessoryType.
-    if accessory not in accessory_codes:
+    if accessory not in ACCESSORY_CODES:
         raise X6ImportError("X6 accessory mode must be auto or bare")
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise X6ImportError("timeout must be finite and positive")
@@ -281,26 +342,37 @@ def ensure_x6_master(
 
     def check_inputs():
         remaining()
-        if content_fingerprint(path) != fingerprint:
+        if content_fingerprint(path, check=remaining) != fingerprint:
             raise X6ImportError("X6 original changed during normalization")
         if _sdk_files(executable, model_root) != sdk_files:
             raise X6ImportError("Media SDK or its models changed during normalization")
         remaining()
 
     remaining()
-    fingerprint = content_fingerprint(path)
+    hash_started = time.monotonic()
+    fingerprint = content_fingerprint(path, check=remaining)
+    source_bytes = path.stat().st_size
+    hash_elapsed = time.monotonic() - hash_started
     sdk_files = _sdk_files(executable, model_root)
     try:
         expected = _raw_input(path, tools, remaining, cancel_event)
     except (KeyError, TypeError, OverflowError) as exc:
         raise X6ImportError("missing or malformed X6 track metadata") from exc
     cache.root.mkdir(parents=True, exist_ok=True)
-    version = run_bounded((str(executable), "-help"), timeout_s=min(15, remaining()),
+    version = run_bounded((str(executable), "-help"), timeout_s=min(60, remaining()),
                           cancel_event=cancel_event, cwd=str(cache.root))
     remaining()
-    if (version.timed_out or version.cancelled or not version.pipes_drained
-            or not re.search(rb"(?m)^SDK version: 3\.1\.5\s*$", version.stdout_tail)):
-        raise X6ImportError("the verified MediaSDKTest interface is version 3.1.5")
+    if version.cancelled:
+        raise X6ImportError("MediaSDKTest -help cancelled")
+    if version.timed_out:
+        raise X6ImportError("MediaSDKTest -help timed out during SDK startup")
+    if not version.pipes_drained:
+        raise X6ImportError("MediaSDKTest -help did not close its output pipes")
+    # The real demo exits with a non-zero code and prints ~8 KiB, below the 64 KiB tail.
+    if not re.search(rb"(?m)^SDK version: 3\.1\.5\s*$", version.stdout_tail):
+        raise X6ImportError("the verified MediaSDKTest interface is version 3.1.5 "
+                            f"(rc={version.returncode}, {len(version.stdout_tail)} help bytes without that version line)")
+    sdk_help = {"returncode": version.returncode, "stdout_bytes": len(version.stdout_tail)}
     identity = tools.identity(timeout_s=min(15, remaining()), cancel_event=cancel_event)
     key = normalized_key(source_fingerprint=fingerprint, source_projection="x6-dual-lens",
                          tool_identity=identity + f" | SDK {SDK_VERSION}",
@@ -312,24 +384,69 @@ def ensure_x6_master(
         cached = cache.get(key)
     except CacheError:
         cached = None
-    if cached and cached[1] is not None:
-        cached_meta, master = cached
-        receipt = cached_meta.get("receipt")
-        if (isinstance(receipt, dict) and receipt.get("sdk_version") == SDK_VERSION
-                and receipt.get("kind") == "canonical" and receipt.get("flowstate") is True
-                and receipt.get("direction_lock") is direction_lock
-                and receipt.get("requested_accessory_mode") == accessory):
-            try:
-                result = _validate_master(master, expected, width, tools, remaining, cancel_event)
-            except (X6ImportError, ArtifactValidationError, ProbeError, UnsupportedSourceError):
-                remaining()  # Cancellation or expiry must not restart the SDK.
-            else:
-                check_inputs()
-                return replace(result, stabilization_provenance=STABILIZATION), {**receipt, "cache_hit": True}
+    receipt = cached[0].get("receipt") if cached and cached[1] is not None else None
+    # A cached master is reused only with a receipt carrying the accessory
+    # evidence of this mode (a concrete 0..20 code; never -1, 100, out of
+    # range, bool or an older receipt without it).
+    hot = (isinstance(receipt, dict) and receipt.get("sdk_version") == SDK_VERSION
+           and receipt.get("kind") == "canonical" and receipt.get("flowstate") is True
+           and receipt.get("direction_lock") is direction_lock
+           and receipt.get("requested_accessory_mode") == accessory
+           and receipt.get("accessory_source") == ("sdk-auto" if accessory == "auto" else "explicit")
+           and type(receipt.get("accessory_type")) is int and receipt["accessory_type"] in ACCESSORY_DETERMINED
+           and (accessory == "auto" or receipt["accessory_type"] == int(ACCESSORY_CODES[accessory])))
+    estimated_bytes = math.ceil(Fraction(expected.frame_count) / expected.fps * bitrate / 8)
+    try:  # A hot cache already holds the real master: budget its measured size, not the estimate.
+        cached_bytes = cached[1].stat().st_size if hot else None
+    except OSError:
+        cached_bytes = None
+    # Hint only (see _io_floor); the real deadline and disk checks are the gates.
+    measured_bytes_per_s, io_floor_s = _io_floor(source_bytes, estimated_bytes, hash_elapsed)
 
-    estimated = Fraction(expected.frame_count, expected.fps) * bitrate / 8
-    if shutil.disk_usage(cache.root).free < 3 * estimated + 64 * 1024**2:
-        raise X6ImportError("insufficient free space for the stitched master and verification")
+    def preflight(hot: bool) -> dict:
+        """Budget cache/output disks per volume (same volume summed once) and refuse early."""
+        measured = hot and cached_bytes is not None
+        master_bytes = cached_bytes if measured else estimated_bytes
+        budget = {"master_bytes": master_bytes,
+                  "master_bytes_basis": "cached payload size" if measured else "frames/fps/bitrate estimate",
+                  "cache_required_bytes": PROXY_ALLOWANCE_BYTES if hot else 3 * estimated_bytes + SLACK_BYTES + PROXY_ALLOWANCE_BYTES,
+                  "output_required_bytes": 0 if output_path is None else master_bytes + SLACK_BYTES}
+        volumes: dict[int, dict] = {}
+
+        def require_space(directory: Path, needed: int) -> None:
+            existing = directory
+            while not existing.exists() and existing.parent != existing:
+                existing = existing.parent
+            entry = volumes.setdefault(os.stat(existing).st_dev,
+                                       {"free_bytes": shutil.disk_usage(existing).free, "required_bytes": 0})
+            entry["required_bytes"] += needed
+
+        require_space(cache.root, budget["cache_required_bytes"])
+        if output_path is not None:
+            require_space(output_path.parent, budget["output_required_bytes"])
+        plan = {**budget, "hot_cache": hot,
+                "measured_read_bytes_per_s": None if measured_bytes_per_s is None else round(measured_bytes_per_s),
+                "io_floor_hint_s": round(io_floor_s, 1), "timeout_remaining_s": round(remaining(), 1),
+                "volumes": {str(volume): dict(entry) for volume, entry in volumes.items()}, "sdk_help": sdk_help}
+        for volume, entry in volumes.items():
+            if entry["required_bytes"] > entry["free_bytes"]:
+                raise X6ImportError(f"insufficient free space on volume {volume}: need {entry['required_bytes']} bytes "
+                                    f"({'hot' if hot else 'cold'} cache + output budgets), have {entry['free_bytes']}")
+        return plan
+
+    plan = preflight(hot)
+    if report is not None:
+        report(plan)
+    if hot:
+        cached_meta, master = cached
+        try:
+            result = _validate_master(master, expected, width, tools, remaining, cancel_event)
+        except (X6ImportError, ArtifactValidationError, ProbeError, UnsupportedSourceError):
+            remaining()  # Cancellation or expiry must not restart the SDK.
+            plan = preflight(False)  # The cold run writes the master copies after all.
+        else:
+            check_inputs()
+            return replace(result, stabilization_provenance=STABILIZATION), {**receipt, "cache_hit": True, "plan": plan}
     with tempfile.TemporaryDirectory(prefix="x6-tmp-", dir=cache.root) as directory:
         folder = Path(directory)
         master, log = folder / "master.mp4", folder / "sdk.log"
@@ -337,7 +454,7 @@ def ensure_x6_master(
         argv = [str(executable), "-inputs", str(path), "-output", str(master),
                 "-model_root_dir", str(model_root) + os.sep, "-output_size", f"{width}x{width // 2}",
                 "-bitrate", str(bitrate), "-stitch_type", "optflow", "-enable_flowstate",
-                "-camera_accessory_type", accessory_codes[accessory],
+                "-camera_accessory_type", ACCESSORY_CODES[accessory],
                 "--log_level", "info", "--log_file", str(log)]
         if width > 4096:
             argv.append("-enable_h265_encoder")
@@ -359,19 +476,20 @@ def ensure_x6_master(
                             yield line
 
         with closing(logs()) as lines:
-            receipt = _sdk_report(lines, direction_lock=direction_lock, source_bits=expected.color.bit_depth, width=width)
+            receipt = _sdk_report(lines, direction_lock=direction_lock, source_bits=expected.color.bit_depth, width=width,
+                                  accessory=accessory)
         verified = _validate_master(master, expected, width, tools, remaining, cancel_event, strip_sdk_tail=True)
         prepared_master = Path(verified.path)
         receipt.update(kind="canonical", original_display_start=frac_str(expected.first_time),
                        fps=frac_str(expected.fps), frame_count=expected.frame_count,
                        requested_accessory_mode=accessory,
-                       stripped_trailing_frame=prepared_master != master)
+                       stripped_trailing_frame=prepared_master != master, master_bytes=estimated_bytes, sdk_help=sdk_help)
         check_inputs()
-        prepared = cache.put_atomic(key, {"receipt": receipt}, lambda tmp: shutil.copyfile(prepared_master, tmp),
+        prepared = cache.put_atomic(key, {"receipt": receipt}, lambda tmp: copy_file_checked(prepared_master, tmp, remaining),
                                     validator=lambda _: remaining())
         if prepared is None:
             raise X6ImportError("could not publish the stitched master cache payload")
     # The cache payload is the byte-for-byte copy of the validated candidate.
     return replace(verified, path=str(prepared.resolve()), stabilization_provenance=STABILIZATION), {
-        **receipt, "cache_hit": False,
+        **receipt, "cache_hit": False, "plan": plan,
     }

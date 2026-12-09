@@ -8,7 +8,6 @@ stale object handed in after the file changed cannot produce a false hit.
 
 from __future__ import annotations
 
-import shutil
 import threading
 import os
 import tempfile
@@ -17,7 +16,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Optional
 
-from vibecut.core.cache import Cache, normalized_key
+from vibecut.core.cache import Cache, copy_file_checked, normalized_key
 from vibecut.core.contracts import CONTRACT_VERSION, ColorContract, MediaSource, NormalizedAsset, TimeMap
 from vibecut.media.ffmpeg import FFmpegMissingError, FFmpegTools
 from vibecut.media.probe import ProbeCancelledError, ProbeTimeoutError, content_fingerprint, validate_output
@@ -68,7 +67,7 @@ def ensure_proxy(
 
     def check_source() -> None:
         remaining()
-        if content_fingerprint(Path(source.path)) != source.content_fingerprint:
+        if content_fingerprint(Path(source.path), check=remaining) != source.content_fingerprint:
             raise SourceChangedError(f"source content changed since ingest: {source.path}")
         remaining()
 
@@ -142,7 +141,7 @@ def ensure_proxy(
             key,
             meta={"kind": "proxy", "source_id": source.source_id,
                   "width": width, "height": height, "color": ColorContract("bt709", "bt709", "bt709", "tv", 8).to_json()},
-            payload_writer=lambda target: shutil.copyfile(tmp, target),
+            payload_writer=lambda target: copy_file_checked(tmp, target, remaining),
             validator=validate,
         )
         return asset(payload)

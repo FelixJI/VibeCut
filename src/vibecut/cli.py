@@ -267,15 +267,21 @@ def _cmd_add_x6(args: argparse.Namespace) -> int:
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         raise ValueError("timeout must be finite and positive")
     deadline = time.monotonic() + args.timeout
+    cancel_event = threading.Event()
 
     def remaining():
+        if cancel_event.is_set():
+            raise X6ImportError("X6 import cancelled")
         available = deadline - time.monotonic()
         if available <= 0:
             raise X6ImportError("X6 import timed out")
         return available
 
     project = _load_project(args.project)
-    cancel_event = threading.Event()
+    # Refuse before taking the project lock: the cache lives in the project
+    # directory and must stay outside the original source directory tree.
+    if project.path.parent.resolve().is_relative_to(args.input.resolve().parent):
+        raise ValueError("put the project directory outside the original source directory tree")
     with project.exclusive_lock(timeout_s=0):
         project.check_revision()
         if any(Path(source.path).resolve() == output for source in project.sources.values()):
@@ -287,6 +293,8 @@ def _cmd_add_x6(args: argparse.Namespace) -> int:
                 args.input, args.sdk_demo, args.model_root or args.sdk_demo.parent / "models", tools, cache,
                 width=args.master_width, bitrate=args.bitrate, direction_lock=args.direction_lock,
                 accessory=args.accessory, timeout_s=remaining(), cancel_event=cancel_event,
+                output_path=output, report=lambda plan: print(
+                    "x6 preflight: " + json.dumps(plan, ensure_ascii=False, sort_keys=True), file=sys.stderr),
             )
             if master.source_id in project.sources:
                 print(f"error: this canonical source already exists in the project: {master.source_id}", file=sys.stderr)

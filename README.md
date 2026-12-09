@@ -163,4 +163,6 @@ uv run vibecut add-x6 ./project ./originals/sample.insv ./project/master.mp4 --s
 
 使用用户本机已有的 MediaSDKTest 3.1.5 和模型目录。默认查找程序同目录下的 `models`，也可用 `--model-root` 指定。一个带两条视频轨的 X6 INSV 即可。输入须为明确标记的 BT.709/tv SDR，已验证的母版保存到指定输出目录，命令输出精简的 SDK 验证结果。宽度可用 `--master-width` 调整，超过 4096 时请求 HEVC。拼接后用实际 SDK 状态、帧 PTS、解码和音频检查验证母版，再登记工程并生成代理。启用 `--direction-lock` 时必须观察到 SDK 报告已启用。原文件和已有输出受保全检查。
 
-附件模式默认为 `--accessory auto`，由 SDK 根据输入元数据尝试识别。确定采用裸机模式时可以指定 `--accessory bare`。SDK 若在原有显示帧之后附加一帧，VibeCut 仅在该帧通过重复帧检查时去掉对应的视频包并重新验证母版。
+附件模式默认为 `--accessory auto`，由 SDK 根据输入元数据识别；VibeCut 解析 SDK 在 `--log_level info` 下输出的 `[accessory] finally choose accessory type: N` 行，把实际类型 `accessory_type`（具体编码 0..20，0 = 裸机）和来源 `accessory_source: sdk-auto` 写进回执。自动模式下该行缺失、SDK 报告未确定（100）、非具体值（-1/越界）或多次报告互相冲突，都不能成功。确定采用裸机模式时可以指定 `--accessory bare`：SDK 不会输出自动识别行，回执记录 `accessory_type: 0, accessory_source: explicit`（明确指定值，不是检测结果）；若 SDK 仍输出了自动识别行，必须与指定值一致。缓存只在回执携带本模式的具体类型证据时复用，旧回执或被改写的类型一律视为未命中重跑。SDK 若在原有显示帧之后附加一帧，VibeCut 仅在该帧通过重复帧检查时去掉对应的视频包并重新验证母版。
+
+工程目录（含 `.vibecut-cache`）不得位于源文件父目录树内，`add-x6` 在获取工程锁之前即拒绝。SDK 启动前先在 stderr 输出一行 `x6 preflight` 预算：母版字节数（冷缓存按帧数/fps/码率估算，热缓存按缓存中实际母版大小）、缓存盘需求（冷：3×母版 + 64 MiB 余量 + 128 MiB 代理预留；热：仅代理预留）、输出盘需求（母版 + 64 MiB）及每个卷的实际剩余空间；缓存与输出同盘时只按一次合计比较，任一卷实际不足即提前拒绝，不会启动 SDK。其中耗时字段只是基于首次指纹扫描速度的提示，受系统缓存、并行和盘路径影响，不作为拒绝依据；真实约束仍是 `--timeout` 总期限。源指纹、母版探测、缓存和输出复制均按块检查取消与总期限。

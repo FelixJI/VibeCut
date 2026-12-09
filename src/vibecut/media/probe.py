@@ -25,7 +25,7 @@ import threading
 import time
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from vibecut.core.contracts import (
     CONTRACT_VERSION,
@@ -75,11 +75,22 @@ class ArtifactValidationError(RuntimeError):
     pass
 
 
-def content_fingerprint(path: Path, *, chunk: int = 1 << 20) -> str:
-    """SHA-256 of the raw file bytes (producer; see contracts module docstring)."""
+def content_fingerprint(
+    path: Path, *, chunk: int = 1 << 20, cancel_event: Optional[threading.Event] = None,
+    check: Optional[Callable[[], Any]] = None,
+) -> str:
+    """SHA-256 of the raw file bytes (producer; see contracts module docstring).
+
+    Same #2-contract hash as before; long files are hashed chunk by chunk so
+    callers can observe cancellation and their overall deadline (``check`` is
+    invoked before every chunk and may raise).
+    """
     digest = hashlib.sha256()
     with open(path, "rb") as fh:
         while True:
+            _check_probe_cancel(cancel_event)
+            if check is not None:
+                check()
             block = fh.read(chunk)
             if not block:
                 break
@@ -342,7 +353,7 @@ def probe_source(
         return available
 
     remaining()
-    fingerprint = content_fingerprint(path)
+    fingerprint = content_fingerprint(path, cancel_event=cancel_event, check=remaining)
     probe = _ffprobe_json(tools, path, ["-show_format", "-show_streams"],
                           timeout_s=remaining(), cancel_event=cancel_event)
     fmt = probe.get("format", {})
@@ -431,7 +442,7 @@ def probe_source(
     )
 
     remaining()
-    if content_fingerprint(path) != fingerprint:
+    if content_fingerprint(path, cancel_event=cancel_event, check=remaining) != fingerprint:
         raise ProbeError(f"source changed while probing: {path}")
     remaining()
     origin = Fraction(0)
