@@ -753,8 +753,8 @@ def test_source_changed_during_probe_is_rejected(tools, tmp_path, monkeypatch):
     import vibecut.media.probe as module
     src = make_marker_equirect(tools, tmp_path / "s.mp4", yaw_deg=0, pitch_deg=0)
     original = module._video_packet_pts
-    def packets(*args):
-        result = original(*args)
+    def packets(*args, **kwargs):
+        result = original(*args, **kwargs)
         src.write_bytes(src.read_bytes() + b"changed during probe")
         return result
     monkeypatch.setattr(module, "_video_packet_pts", packets)

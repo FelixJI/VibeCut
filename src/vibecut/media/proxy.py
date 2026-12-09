@@ -8,18 +8,19 @@ stale object handed in after the file changed cannot produce a false hit.
 
 from __future__ import annotations
 
-import shutil
+import math
 import threading
 import os
 import tempfile
+import time
 from fractions import Fraction
 from pathlib import Path
 from typing import Optional
 
-from vibecut.core.cache import Cache, normalized_key
+from vibecut.core.cache import Cache, CacheError, copy_file_checked, normalized_key
 from vibecut.core.contracts import CONTRACT_VERSION, ColorContract, MediaSource, NormalizedAsset, TimeMap
-from vibecut.media.ffmpeg import FFmpegTools
-from vibecut.media.probe import content_fingerprint, validate_output
+from vibecut.media.ffmpeg import FFmpegMissingError, FFmpegTools
+from vibecut.media.probe import ProbeCancelledError, ProbeTimeoutError, content_fingerprint, validate_output
 
 
 def _source_duration_s(source: MediaSource) -> Fraction:
@@ -29,11 +30,11 @@ def _source_duration_s(source: MediaSource) -> Fraction:
     return Fraction(0)
 
 
-def _proxy_key(source: MediaSource, tools: FFmpegTools, width: int, height: int) -> str:
+def _proxy_key(source: MediaSource, tool_identity: str, width: int, height: int) -> str:
     return normalized_key(
         source_fingerprint=source.content_fingerprint,
         source_projection=source.projection,
-        tool_identity=tools.identity(),
+        tool_identity=tool_identity,
         kind="proxy",
         color=source.color.to_json(),
         config={"pipeline": "proxy-v5-sdr8-output", "width": width, "height": height, "scale": "bicubic",
@@ -42,35 +43,75 @@ def _proxy_key(source: MediaSource, tools: FFmpegTools, width: int, height: int)
     )
 
 
+PROXY_WIDTH, PROXY_HEIGHT = 960, 480
+# Disk-budget estimate for one proxy payload. libx264 CRF 23 veryfast on a
+# bicubic-downscaled equirect picture averages roughly 0.08-0.15 bit/pixel;
+# 0.2 is the assumed upper-typical value (CRF is quality-based, so a noisy
+# source can exceed it - the estimate is a planning hint, never a cap).
+PROXY_BITS_PER_PIXEL = Fraction(1, 5)
+PROXY_CONTAINER_OVERHEAD_BYTES = 1024**2
+
+
+def estimate_proxy_bytes(frame_count: int, width: int = PROXY_WIDTH, height: int = PROXY_HEIGHT) -> int:
+    """Estimated size of one proxy payload: pixels x frames x assumed bits/pixel,
+    1 % container overhead and 1 MiB of headers/index (the proxy has no audio)."""
+    video = Fraction(width * height) * frame_count * PROXY_BITS_PER_PIXEL / 8
+    return math.ceil(video * Fraction(101, 100)) + PROXY_CONTAINER_OVERHEAD_BYTES
+
+
+def proxy_is_cached(source: MediaSource, tool_identity: str, cache: Cache, *,
+                    width: int = PROXY_WIDTH, height: int = PROXY_HEIGHT) -> bool:
+    """True when this exact source/tool/config proxy already has a payload (no rebuild IO)."""
+    try:
+        hit = cache.get(_proxy_key(source, tool_identity, width, height))
+    except CacheError:
+        return False
+    return hit is not None and hit[1] is not None
+
+
 def ensure_proxy(
     source: MediaSource,
     tools: FFmpegTools,
     cache: Cache,
     *,
-    width: int = 960,
-    height: int = 480,
+    width: int = PROXY_WIDTH,
+    height: int = PROXY_HEIGHT,
     timeout_s: float = 300.0,
     cancel_event: Optional[threading.Event] = None,
 ) -> NormalizedAsset:
     """Create (or reuse) the cached normalised proxy for a source."""
     from vibecut.render.static import ArtifactProcessError, ExportError, SourceChangedError
 
-    def check_source() -> None:
+    deadline = time.monotonic() + timeout_s
+
+    def remaining() -> float:
         if cancel_event is not None and cancel_event.is_set():
             raise ExportError("proxy render cancelled")
-        if content_fingerprint(Path(source.path)) != source.content_fingerprint:
+        available = deadline - time.monotonic()
+        if available <= 0:
+            raise ExportError("proxy render timed out")
+        return available
+
+    def check_source() -> None:
+        remaining()
+        if content_fingerprint(Path(source.path), check=remaining) != source.content_fingerprint:
             raise SourceChangedError(f"source content changed since ingest: {source.path}")
+        remaining()
 
     def validate(target: Path) -> None:
-        validate_output(
-            target, tools, expected_width=width, expected_height=height,
-            expected_fps=source.video.fps,
-            expected_duration_s=float(_source_duration_s(source)),
-            expect_audio=False, tolerance_frames=2.0,
-        )
+        try:
+            validate_output(
+                target, tools, expected_width=width, expected_height=height,
+                expected_fps=source.video.fps,
+                expected_duration_s=float(_source_duration_s(source)),
+                expect_audio=False, tolerance_frames=2.0,
+                timeout_s=remaining(), cancel_event=cancel_event,
+            )
+        except (ProbeCancelledError, ProbeTimeoutError) as exc:
+            raise ExportError(f"proxy validation interrupted: {exc}") from exc
         decoded = tools.run(
             tools.ffmpeg_argv("-xerror", "-i", str(target), "-map", "0:v:0", "-f", "null", "-"),
-            timeout_s=timeout_s, cancel_event=cancel_event,
+            timeout_s=remaining(), cancel_event=cancel_event,
         )
         # -loglevel error is pinned by ffmpeg_argv: any stderr line proves a
         # decode error even on builds (6.1.x) that exit rc=0.
@@ -90,7 +131,11 @@ def ensure_proxy(
         )
 
     check_source()
-    key = _proxy_key(source, tools, width, height)
+    try:
+        identity = tools.identity(timeout_s=min(15, remaining()), cancel_event=cancel_event)
+    except FFmpegMissingError as exc:
+        raise ExportError(f"proxy tools unavailable: {exc}") from exc
+    key = _proxy_key(source, identity, width, height)
     hit = cache.get(key)
     if hit is not None and hit[1] is not None:
         validate(hit[1])
@@ -110,7 +155,7 @@ def ensure_proxy(
             "-colorspace", "bt709", "-color_range", "tv", "-map_metadata", "-1",
             "-f", "mp4", "-y", str(tmp),
         )
-        res = tools.run(argv, timeout_s=timeout_s, cancel_event=cancel_event)
+        res = tools.run(argv, timeout_s=remaining(), cancel_event=cancel_event)
         if res.cancelled:
             raise ExportError("proxy render cancelled")
         # rc=0 + non-empty stderr is still a failure: ffmpeg_argv pins
@@ -123,7 +168,7 @@ def ensure_proxy(
             key,
             meta={"kind": "proxy", "source_id": source.source_id,
                   "width": width, "height": height, "color": ColorContract("bt709", "bt709", "bt709", "tv", 8).to_json()},
-            payload_writer=lambda target: shutil.copyfile(tmp, target),
+            payload_writer=lambda target: copy_file_checked(tmp, target, remaining),
             validator=validate,
         )
         return asset(payload)

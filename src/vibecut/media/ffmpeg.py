@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence
@@ -77,15 +78,26 @@ class FFmpegTools:
     def ffprobe_argv(self, *args: str) -> tuple[str, ...]:
         return (str(self.ffprobe), "-v", "error", *args)
 
-    def identity(self, *, timeout_s: float = 15.0) -> str:
+    def identity(self, *, timeout_s: float = 15.0, cancel_event=None) -> str:
         """Tool contract for cache keys: raw version/build text of both tools.
 
         Preserve version, compiler, configuration and library versions; two
         builds of the same release can provide different processing tools.
         """
+        deadline = time.monotonic() + timeout_s
+
+        def remaining():
+            if cancel_event is not None and cancel_event.is_set():
+                raise FFmpegMissingError("tool version check cancelled")
+            available = deadline - time.monotonic()
+            if available <= 0:
+                raise FFmpegMissingError("tool version check timed out")
+            return available
+
         parts = []
         for exe in (self.ffmpeg, self.ffprobe):
-            res = self.run((str(exe), "-version"), timeout_s=timeout_s)
+            res = self.run((str(exe), "-version"), timeout_s=remaining(), cancel_event=cancel_event)
+            remaining()
             if res.returncode != 0:
                 raise FFmpegMissingError(f"cannot run {exe}: rc={res.returncode}")
             lines = res.stdout_tail.decode("utf-8", "replace").splitlines()

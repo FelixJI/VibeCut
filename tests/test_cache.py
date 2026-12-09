@@ -243,3 +243,32 @@ def test_tool_configuration_is_part_of_cache_identity(monkeypatch):
     new = tools.identity()
     assert old != new and "configuration:" in new
     assert normalized_key(**base_parts(tool_identity=old)) != normalized_key(**base_parts(tool_identity=new))
+
+
+@pytest.mark.parametrize("interruption", ("timed out", "cancelled"))
+def test_tool_identity_stops_before_second_process_when_interrupted(monkeypatch, interruption):
+    from threading import Event
+    from types import SimpleNamespace
+
+    from vibecut.media import ffmpeg
+
+    tools = ffmpeg.FFmpegTools(Path("ffmpeg"), Path("ffprobe"))
+    cancellation = Event()
+    now = 0.0
+    calls = []
+    monkeypatch.setattr(ffmpeg, "time", SimpleNamespace(monotonic=lambda: now))
+
+    def run(self, argv, *, timeout_s, cancel_event):
+        nonlocal now
+        calls.append(argv)
+        assert timeout_s == 1.0 and cancel_event is cancellation
+        if interruption == "timed out":
+            now = 1.1
+        else:
+            cancellation.set()
+        return SimpleNamespace(returncode=0, stdout_tail=b"synthetic version")
+
+    monkeypatch.setattr(ffmpeg.FFmpegTools, "run", run)
+    with pytest.raises(ffmpeg.FFmpegMissingError, match=interruption):
+        tools.identity(timeout_s=1.0, cancel_event=cancellation)
+    assert calls == [("ffmpeg", "-version")]
