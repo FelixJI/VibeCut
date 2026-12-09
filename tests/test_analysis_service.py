@@ -6,10 +6,12 @@ with partial cache retention, budget-bounded partial results. Synthetic
 fixtures only (conftest generators); the "model" is the 127.0.0.1 fixture.
 """
 
+import json
 import sys
 import threading
 from fractions import Fraction
 from pathlib import Path
+from shutil import copyfile
 
 import pytest
 from conftest import make_luma_step_video, requires_ffmpeg
@@ -102,6 +104,26 @@ def _views():
 
 
 @requires_ffmpeg
+@pytest.mark.parametrize("corruption,reason", [("truncated", "ffprobe"), ("wrong_dimensions", "resolution")])
+def test_invalid_cached_proxy_returns_analysis_failure(luma_source, tools, tmp_path, lm, corruption, reason):
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    proxy = ensure_proxy(luma_source, tools, cache)
+    if corruption == "truncated":
+        Path(proxy.path).write_bytes(b"incomplete synthetic proxy")
+    else:
+        copyfile(luma_source.path, proxy.path)
+
+    result = analyze(luma_source, None, tools, cache, _config(), parse_focus("人物"),
+                     transport=LoopbackTransport(lm.base_url))
+    assert result.status == "failed" and result.plan is None
+    assert result.metering.requests == []
+    diagnostic, = result.diagnostics
+    assert diagnostic["stage"] == "extraction" and reason in diagnostic["message"]
+
+
+@requires_ffmpeg
 def test_hot_run_and_focus_change_cache_semantics(luma_source, lm, tools, tmp_path):
     cache = Cache(tmp_path / "cache")
     from vibecut.media.proxy import ensure_proxy
@@ -135,6 +157,51 @@ def test_hot_run_and_focus_change_cache_semantics(luma_source, lm, tools, tmp_pa
     assert len(lm.chat_calls) == cold_requests + 1
     assert r3.metering.cache.get("observation_batches_hit", 0) == 6
     assert r3.metering.cache["selection"] == "miss"
+
+
+@requires_ffmpeg
+def test_zero_request_budget_reuses_complete_and_sparse_cache(luma_source, lm, tools, tmp_path, monkeypatch):
+    from vibecut.analysis import extract
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(luma_source, tools, cache)
+    transport = LoopbackTransport(lm.base_url)
+    focus = parse_focus("人物优先")
+    # The request budget also caps the sample count. Keep the sampling plan identical.
+    fill_observe_script(lm, 1)
+    lm.chat_script.append({"content": {"selections": []}})
+    cold = analyze(luma_source, asset, tools, cache, _config(samples=1), focus, transport=transport)
+    assert cold.status == "succeeded" and cold.plan is not None
+    requests = len(lm.chat_calls)
+
+    def unexpected_extract(*args, **kwargs):
+        pytest.fail("exhausted budget should not extract a model input")
+
+    monkeypatch.setattr(extract, "extract_perspective_jpeg", unexpected_extract)
+    config = _config(samples=1, max_model_requests=0)
+    hot = analyze(luma_source, asset, tools, cache, config, focus, transport=transport)
+    assert hot.status == "succeeded" and hot.plan == cold.plan
+    assert hot.observations == cold.observations
+    assert hot.metering.request_count == 0 and hot.metering.cache["selection"] == "hit"
+
+    # Remove one early batch. Later cached batches still carry reviewable evidence.
+    first_image = cold.observations[0].img_id
+    for manifest in cache.root.glob("*.json"):
+        rows = json.loads(manifest.read_text(encoding="utf-8")).get("observations", [])
+        removed_ids = {row["img_id"] for row in rows}
+        if first_image in removed_ids:
+            manifest.unlink()
+            break
+    else:
+        pytest.fail("first observation batch missing from cold cache")
+    partial = analyze(luma_source, asset, tools, cache, config, focus, transport=transport)
+    assert partial.status == "partial" and partial.plan is None
+    assert partial.observations == tuple(o for o in cold.observations if o.img_id not in removed_ids)
+    assert partial.metering.cache["observation_batches_hit"] == 1
+    assert partial.metering.cache["observation_batches_miss"] == 1
+    assert any(d["code"] == "budget-exceeded" for d in partial.diagnostics)
+    assert partial.metering.request_count == 0 and len(lm.chat_calls) == requests
 
 
 @requires_ffmpeg
@@ -246,6 +313,44 @@ def test_selection_plan_duration_and_evidence(luma_source, lm, tools, tmp_path):
             assert matching[0].view_id == ev.view_id
         total = float(result.plan.total_duration_s)
         assert total <= 3.0 + 1.0  # duration budget respected (<=1s tolerance)
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("damage", ["missing-observations", "invalid-subject"])
+def test_observation_cache_repairs_only_invalid_batch(luma_source, lm, tools, tmp_path, damage):
+    import json
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(luma_source, tools, cache)
+    config, focus = _config(samples=1), parse_focus("人物优先")
+    transport = LoopbackTransport(lm.base_url)
+    fill_observe_script(lm, 1)
+    lm.chat_script.append({"content": {"selections": []}})
+    original = analyze(luma_source, asset, tools, cache, config, focus, transport=transport)
+    assert original.status == "succeeded" and len(original.observations) == 14
+    for path in cache.root.glob("*.json"):
+        item = json.loads(path.read_text(encoding="utf-8"))
+        if item.get("kind") != "analysis-observation-batch":
+            continue
+        rows = item["observations"]
+        if rows[0]["img_id"] == original.observations[0].img_id:
+            lm.chat_script.append({"content": observe_payload([row["img_id"] for row in rows])})
+            if damage == "missing-observations":
+                del item["observations"]
+            else:
+                rows[0]["subjects"] = [""]
+        else:
+            rows[0].update(time_rel="999/1", view_id="wrong-view")
+        path.write_text(json.dumps(item), encoding="utf-8")
+
+    recovered = analyze(luma_source, asset, tools, cache, config, focus, transport=transport)
+    assert recovered.status == "succeeded" and recovered.observations == original.observations
+    assert recovered.metering.cache["observation_batches_hit"] == 1
+    assert recovered.metering.cache["observation_batches_miss"] == 1
+    assert recovered.metering.request_count == 1 and recovered.metering.cache["selection"] == "hit"
+    hot = analyze(luma_source, asset, tools, cache, config, focus, transport=transport)
+    assert hot.observations == original.observations and hot.metering.request_count == 0
 
 
 @requires_ffmpeg

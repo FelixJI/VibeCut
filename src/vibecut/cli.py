@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import threading
 from fractions import Fraction
@@ -32,7 +33,18 @@ EXIT_CONFLICT = 5
 
 
 def _parse_time(text: str) -> Fraction:
-    return Fraction(text)  # accepts "1.5", "3/2", "30000/1001"
+    """Parse exact decimal or rational input, reporting malformed values as ValueError."""
+    try:
+        return Fraction(text)
+    except ZeroDivisionError as exc:
+        raise ValueError(f"zero denominator in {text!r}") from exc
+
+
+def _parse_fps(text: str) -> Fraction:
+    fps = _parse_time(text)
+    if fps <= 0:
+        raise argparse.ArgumentTypeError(f"fps must be > 0, got {text!r}")
+    return fps
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -42,7 +54,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init", help="create a project")
     p_init.add_argument("directory", type=Path)
-    p_init.add_argument("--fps", type=Fraction, default=Fraction(30000, 1001))
+    p_init.add_argument("--fps", type=_parse_fps, default=Fraction(30000, 1001))
 
     p_inspect = sub.add_parser("inspect", help="probe a source file")
     p_inspect.add_argument("input", type=Path)
@@ -68,7 +80,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--pitch", type=float, default=0.0, help="canonical pitch degrees (+up)")
     p_export.add_argument("--roll", type=float, default=0.0, help="canonical roll degrees (+clockwise)")
     p_export.add_argument("--hfov", type=float, default=90.0, help="horizontal FOV degrees")
-    p_export.add_argument("--fps", type=Fraction, default=None, help="project fps override (default: project fps)")
+    p_export.add_argument("--fps", type=_parse_fps, default=None, help="project fps override (default: project fps)")
     p_export.add_argument("--no-audio", action="store_true")
     p_export.add_argument("--projection", choices=["equirect"], default=None)
     p_export.add_argument("--unique-suffix", action="store_true",
@@ -221,6 +233,11 @@ def _cmd_add_source(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
+    for name in ("yaw", "pitch", "roll"):
+        if not math.isfinite(getattr(args, name)):
+            raise ValueError(f"--{name} must be finite")
+    if not 0 < args.hfov < 180:
+        raise ValueError("--hfov must be in (0, 180) degrees")
     tools = _resolve_tools()
     if tools is None:
         return EXIT_TOOLS
@@ -312,24 +329,23 @@ def _cmd_sequence(args):
 
 def _record_result(project, result, job_id):
     import vibecut.core.jobs as jobs
-    from vibecut.core.project import ProjectError, StaleRevisionError
+    from vibecut.core.project import ProjectError
 
+    succeeded = result.status == "succeeded"
+    event = jobs.make_event(job_id, project.revision, result.status,
+                            artifact=str(result.artifact) if succeeded else None, error=result.error)
     try:
-        if result.status == "succeeded":
-            project.add_job_event(jobs.make_event(
-                job_id, project.revision, "succeeded", artifact=str(result.artifact)
-            ))
-            project.save()
+        project.add_job_event(event)
+        project.save()
+    except (ProjectError, OSError) as exc:
+        print(f"could not save job {job_id[:8]} to {project.path}: {exc}", file=sys.stderr)
+        if succeeded:
+            print(f"output committed: {result.artifact}", file=sys.stderr)
+            return EXIT_RENDER
+    else:
+        if succeeded:
             print(f"succeeded: {result.artifact} (job {job_id[:8]})")
             return EXIT_OK
-        project.add_job_event(jobs.make_event(
-            job_id, project.revision, result.status, error=result.error
-        ))
-        project.save()
-    except StaleRevisionError:
-        pass  # late event: never overwrite a newer project revision
-    except ProjectError as exc:
-        print(f"warning: could not persist project state: {exc}", file=sys.stderr)
 
     if result.status == "cancelled":
         print("cancelled", file=sys.stderr)
@@ -355,7 +371,8 @@ def _write_result_noclobber(out: Path, payload: dict) -> bool:
     Write to a unique temp file in the target directory, fsync it, then
     publish via ``os.link`` (an atomic no-clobber create): readers either see
     the previous file or the complete new one - never a half-written JSON.
-    Returns False when the target already exists.
+    Returns False when the target already exists. Temp-file cleanup failures
+    are reported separately from publication errors.
     """
     import os
     import tempfile
@@ -374,7 +391,10 @@ def _write_result_noclobber(out: Path, payload: dict) -> bool:
         except FileExistsError:
             return False
     finally:
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"warning: could not remove temporary file {tmp}: {exc}", file=sys.stderr)
 
 
 def _cmd_cast_candidates(args: argparse.Namespace) -> int:
@@ -402,9 +422,6 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     from vibecut.analysis.transport import validate_endpoint
     from vibecut.core.cache import Cache
 
-    tools = _resolve_tools()
-    if tools is None:
-        return EXIT_TOOLS
     try:
         validate_endpoint(args.endpoint)
     except AnalysisError as exc:
@@ -416,6 +433,9 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     except FocusError as exc:
         print(f"error: --focus: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    tools = _resolve_tools()
+    if tools is None:
+        return EXIT_TOOLS
     if args.out is not None and Path(args.out).exists():
         # fail fast: never spend GPU time just to discover the target exists
         print(f"error: output already exists (never overwritten): {args.out}", file=sys.stderr)
@@ -499,6 +519,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     parser = _build_parser()
     args = parser.parse_args(argv)
+    timeout = getattr(args, "timeout", None)
+    if timeout is not None and not (math.isfinite(timeout) and timeout > 0):
+        parser.error(f"{args.command} --timeout must be a positive finite number of seconds, got {timeout}")
     handlers = {
         "init": _cmd_init,
         "inspect": _cmd_inspect,
