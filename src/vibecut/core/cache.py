@@ -12,10 +12,9 @@ to the edit revision and never to a filename:
     render outputs, not the normalised master; changing tool or colour
     contract invalidates both.
 
-Entries are committed atomically: payload is written to a temp file,
-validated by the caller-supplied validator, then ``os.replace``d. A cancelled
-or crashed producer leaves only ``.tmp-*`` files which ``get`` never matches,
-so partial caches cannot be hit.
+Each producer writes its own payload and temporary manifest. Replacing the
+public manifest publishes the validated payload. Readers never discover
+unpublished generations by scanning the directory.
 """
 
 from __future__ import annotations
@@ -90,6 +89,8 @@ class Cache:
         name = meta.get("payload_name", f"{key}.bin")
         if not isinstance(name, str) or Path(name).name != name:
             raise CacheError("invalid cache payload reference")
+        if name != f"{key}.bin" and not (name.startswith(f"{key}.payload-") and name.endswith(".bin")):
+            raise CacheError("payload does not belong to this cache key")
         return self.root / name
 
     def has(self, key: str) -> bool:
@@ -170,13 +171,9 @@ class Cache:
         return payload
 
     def invalidate(self, key: str) -> bool:
-        """Remove an entry (used on abort so partial/failed results never persist)."""
+        """Remove the published entry. Each producer cleans up its own temporary files."""
         existed = self.has(key)
         payload = self._payload_path(key)
         self._meta_path(key).unlink(missing_ok=True)
         payload.unlink(missing_ok=True)
-        for tmp in self.root.glob(f"{key}.tmp-*"):
-            tmp.unlink(missing_ok=True)
-        for tmp in self.root.glob(f"{key}.meta-*"):
-            tmp.unlink(missing_ok=True)
         return existed

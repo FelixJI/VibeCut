@@ -527,14 +527,20 @@ def validate_output(
         got = str(v.get(key) or "")
         if got != want:
             raise ArtifactValidationError(f"{key} is {got!r}, expected {want!r}")
-    if str(v.get("color_range") or "tv") not in ("tv", "mpeg"):
+    if v.get("color_range") not in ("tv", "mpeg"):
         raise ArtifactValidationError(f"color_range {v.get('color_range')!r} != tv")
 
     markers = _spherical_markers(probe)
     if markers:
         raise ArtifactValidationError(f"output still carries spherical markers: {markers}")
 
-    duration = float(probe.get("format", {}).get("duration") or 0.0)
+    raw_duration = probe.get("format", {}).get("duration")
+    try:
+        duration = parse_frac(raw_duration, name="output duration")
+    except (ValueError, OverflowError) as exc:
+        raise ArtifactValidationError(f"invalid output duration: {raw_duration!r}") from exc
+    if duration <= 0:
+        raise ArtifactValidationError(f"output duration must be positive, got {raw_duration!r}")
     frame_tol_s = tolerance_frames / float(expected_fps) + 0.05
     if abs(duration - expected_duration_s) > frame_tol_s:
         raise ArtifactValidationError(

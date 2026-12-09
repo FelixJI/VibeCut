@@ -199,6 +199,37 @@ def _source_json(schema_version=CONTRACT_VERSION) -> dict:
     }
 
 
+@pytest.mark.parametrize("schema_version", [1, PROJECT_SCHEMA_VERSION])
+def test_load_rejects_conflicting_records_for_one_source(tmp_path, schema_version):
+    project = make_project(tmp_path)
+    source = _source_json()
+    payload = project.to_payload()
+    payload["project_schema_version"] = schema_version
+    payload["sources"] = [source, {**source, "path": "another.mp4"}]
+    original = json.dumps(payload)
+    project.path.write_text(original, encoding="utf-8")
+
+    with pytest.raises(ProjectFormatError, match=source["source_id"]):
+        Project.load(project.path)
+    assert project.path.read_text(encoding="utf-8") == original
+
+
+def test_load_keeps_distinct_sources_and_accepts_equivalent_duplicates(tmp_path):
+    project = make_project(tmp_path)
+    first = _source_json()
+    fingerprint = "cd" * 32
+    second = {**first, "source_id": f"v1:{fingerprint[:16]}",
+              "content_fingerprint": fingerprint, "path": "second.mp4"}
+    payload = project.to_payload()
+    payload["sources"] = [first, second, {**first, "timeline_origin": "0/1"}]
+    project.path.write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = Project.load(project.path)
+    assert [source.path for source in loaded.sources.values()] == [first["path"], second["path"]]
+    loaded.save()
+    assert Project.load(project.path).sources == loaded.sources
+
+
 def test_load_rejects_nested_unknown_contract_versions(tmp_path):
     """Unknown versions nested inside sources/assets/plans(camera)/jobs are
     rejected at load, and the file is left exactly as it was."""
@@ -253,6 +284,62 @@ def test_stale_writer_rejected(tmp_path):
     assert Project.load(p.path).revision == 2
 
 
+def test_stale_save_preserves_replacement_at_same_revision(tmp_path):
+    original = make_project(tmp_path)
+    replacement = Project.create(tmp_path / "other", fps=Fraction(24))
+    replacement.save()
+    replacement.path.replace(original.path)
+
+    with pytest.raises(StaleRevisionError):
+        original.save()
+    loaded = Project.load(original.path)
+    assert (loaded.project_id, loaded.fps, loaded.revision) == (
+        replacement.project_id, Fraction(24), 1,
+    )
+    assert original.revision == 1
+
+
+def test_stale_save_does_not_recreate_moved_project(tmp_path):
+    project = make_project(tmp_path)
+    project.path.rename(tmp_path / "moved.json")
+    with pytest.raises(StaleRevisionError):
+        project.save()
+    assert not project.path.exists()
+    assert project.revision == 1
+
+
+def test_first_save_refuses_project_created_by_another_writer(tmp_path):
+    first = Project.create(tmp_path)
+    second = Project.create(tmp_path)
+    first.save()
+    with pytest.raises(StaleRevisionError):
+        second.save()
+    assert second.revision == 0
+    assert Project.load(first.path).project_id == first.project_id
+
+
+def test_explicitly_constructed_project_can_be_saved_at_new_path(tmp_path):
+    project = Project(tmp_path / "fresh.json", project_id="local", revision=0,
+                      fps=Fraction(30), sources={}, assets=[], plans={}, jobs=[])
+    assert project.save() == 1
+    assert Project.load(project.path).project_id == "local"
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("project_schema_version", 999), ("contract_schema_version", 999),
+    ("project_schema_version", True), ("contract_schema_version", 2.0),
+    ("revision", 1.5),
+])
+def test_save_preserves_unsupported_or_malformed_header(tmp_path, field, value):
+    project = make_project(tmp_path)
+    future = {**project.to_payload(), field: value, "future_field": True}
+    project.path.write_text(json.dumps(future), encoding="utf-8")
+    with pytest.raises(ProjectFormatError):
+        project.save()
+    assert json.loads(project.path.read_text(encoding="utf-8")) == future
+    assert project.revision == 1
+
+
 def test_cross_process_lock_blocks_second_writer(tmp_path):
     p = make_project(tmp_path)
     holder = textwrap.dedent(
@@ -280,6 +367,45 @@ def test_cross_process_lock_blocks_second_writer(tmp_path):
     # after release, locking works again (serialised, not deadlocked)
     with Project.load(p.path).exclusive_lock(timeout_s=5.0):
         pass
+
+
+@pytest.mark.parametrize("timeout_s", [float("nan"), float("inf"), -1])
+def test_invalid_lock_timeout_creates_no_sidecar(tmp_path, timeout_s):
+    project = Project.create(tmp_path)
+    with pytest.raises(ValueError, match="timeout"):
+        with project.exclusive_lock(timeout_s=timeout_s):
+            pass
+    assert not project.lock_path.exists()
+
+
+def test_lock_io_error_preserves_cause_and_closes_fd(tmp_path, monkeypatch):
+    import errno
+    import os
+
+    project = Project.create(tmp_path)
+    descriptors = []
+
+    def fail_lock(fd, *args):
+        descriptors.append(fd)
+        raise OSError(errno.EIO, "lock service unavailable")
+
+    if os.name == "nt":
+        import msvcrt
+        monkeypatch.setattr(msvcrt, "locking", fail_lock)
+    else:
+        import fcntl
+        monkeypatch.setattr(fcntl, "flock", fail_lock)
+
+    with pytest.raises(OSError) as error:
+        with project.exclusive_lock(timeout_s=0):
+            pass
+    assert error.value.errno == errno.EIO
+    assert Path(error.value.filename) == project.lock_path
+    assert error.value.strerror == "lock service unavailable"
+    assert len(descriptors) == 1
+    with pytest.raises(OSError) as closed:
+        os.fstat(descriptors[0])
+    assert closed.value.errno == errno.EBADF
 
 
 def test_lockfile_created_next_to_project(tmp_path):
