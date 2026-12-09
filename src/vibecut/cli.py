@@ -126,6 +126,18 @@ def _build_parser() -> argparse.ArgumentParser:
                       help="模型未加载时允许首个推理请求触发 JIT 加载（需显式授权 GPU 窗口；默认拒绝无人值守加载）")
     p_an.add_argument("--out", type=Path, default=None,
                       help="把完整 JSON 写入一个新文件（原子写入，绝不覆盖已有文件）")
+    p_x6 = sub.add_parser("add-x6", help="normalize one X6 INSV through a locally installed Media SDK")
+    p_x6.add_argument("project", type=Path)
+    p_x6.add_argument("input", type=Path)
+    p_x6.add_argument("output", type=Path, help="new 2:1 SDR MP4 canonical master")
+    p_x6.add_argument("--sdk-demo", required=True, type=Path, help="locally installed MediaSDKTest.exe 3.1.5")
+    p_x6.add_argument("--model-root", type=Path, help="default: models directory next to MediaSDKTest")
+    p_x6.add_argument("--master-width", type=int, default=3840)
+    p_x6.add_argument("--bitrate", type=int, default=24_000_000)
+    p_x6.add_argument("--direction-lock", action="store_true")
+    p_x6.add_argument("--accessory", choices=("auto", "bare"), default="auto",
+                      help="detect the lens accessory from X6 metadata, or explicitly select a bare camera")
+    p_x6.add_argument("--timeout", type=float, default=1800)
     return parser
 
 
@@ -221,6 +233,7 @@ def _cmd_add_source(args: argparse.Namespace) -> int:
         if source is None:
             return code
         project.add_source(source)
+        source = project.sources[source.source_id]
         if args.make_proxy:
             cache = Cache(project.path.parent / ".vibecut-cache")
             try:
@@ -231,9 +244,128 @@ def _cmd_add_source(args: argparse.Namespace) -> int:
             except (ExportError, ArtifactValidationError, ProbeError, OSError) as exc:
                 print(f"proxy failed: {exc}", file=sys.stderr)
                 return EXIT_RENDER
-            project.assets = [a for a in project.assets if a.source_id != source.source_id] + [asset]
+            project.assets = [a for a in project.assets if (a.source_id, a.kind) != (source.source_id, "proxy")] + [asset]
         revision = project.save()
     print(f"added {source.source_id} (project revision {revision})")
+    return EXIT_OK
+
+
+def _cmd_add_x6(args: argparse.Namespace) -> int:
+    import math
+    import os
+    import tempfile
+    import time
+    from dataclasses import replace
+
+    from vibecut.core.cache import Cache
+    from vibecut.core.contracts import CONTRACT_VERSION, NormalizedAsset, TimeMap
+    from vibecut.media.ffmpeg import FFmpegMissingError
+    from vibecut.media.insta360 import X6ImportError, ensure_x6_master
+    from vibecut.media.probe import ArtifactValidationError, ProbeError, UnsupportedSourceError
+    from vibecut.media.proxy import ensure_proxy
+    from vibecut.render.static import ExportError
+
+    tools = _resolve_tools()
+    if tools is None:
+        return EXIT_TOOLS
+    output = args.output.resolve()
+    if output.suffix.lower() != ".mp4":
+        raise ValueError("canonical master output must be a new .mp4 file")
+    if output.is_relative_to(args.input.resolve().parent):
+        raise ValueError("write the canonical master outside the original source directory")
+    if output.exists():
+        print(f"error: output already exists (never overwritten): {output}", file=sys.stderr)
+        return EXIT_CONFLICT
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        raise ValueError("timeout must be finite and positive")
+    deadline = time.monotonic() + args.timeout
+    cancel_event = threading.Event()
+
+    def remaining():
+        if cancel_event.is_set():
+            raise X6ImportError("X6 import cancelled")
+        available = deadline - time.monotonic()
+        if available <= 0:
+            raise X6ImportError("X6 import timed out")
+        return available
+
+    project = _load_project(args.project)
+    # Refuse before taking the project lock: the cache lives in the project
+    # directory and must stay outside the original source directory tree.
+    if project.path.parent.resolve().is_relative_to(args.input.resolve().parent):
+        raise ValueError("put the project directory outside the original source directory tree")
+    with project.exclusive_lock(timeout_s=0):
+        project.check_revision()
+        if any(Path(source.path).resolve() == output for source in project.sources.values()):
+            print(f"error: output path is already registered in the project: {output}", file=sys.stderr)
+            return EXIT_CONFLICT
+        cache = Cache(project.path.parent / ".vibecut-cache")
+        try:
+            master, receipt = ensure_x6_master(
+                args.input, args.sdk_demo, args.model_root or args.sdk_demo.parent / "models", tools, cache,
+                width=args.master_width, bitrate=args.bitrate, direction_lock=args.direction_lock,
+                accessory=args.accessory, timeout_s=remaining(), cancel_event=cancel_event,
+                output_path=output, build_proxy=True, report=lambda plan: print(
+                    "x6 preflight: " + json.dumps(plan, ensure_ascii=False, sort_keys=True), file=sys.stderr),
+            )
+            if master.source_id in project.sources:
+                print(f"error: this canonical source already exists in the project: {master.source_id}", file=sys.stderr)
+                return EXIT_CONFLICT
+            # Validate the registration before publishing any new output.
+            source = replace(master, path=str(output))
+            project.add_source(source)
+            proxy = ensure_proxy(master, tools, cache, timeout_s=remaining(), cancel_event=cancel_event)  # the whole remaining budget
+            project.assets.extend((
+                NormalizedAsset(CONTRACT_VERSION, source.source_id, "canonical", source.source_id, str(output),
+                                TimeMap(Fraction(0), source.video.fps), source.color, source.stabilization_provenance),
+                proxy,
+            ))
+            remaining()
+            output.parent.mkdir(parents=True, exist_ok=True)
+            fd, temp_path = tempfile.mkstemp(prefix=f".{output.name}.tmp-", dir=output.parent)
+            temp = Path(temp_path)
+            try:
+                with os.fdopen(fd, "wb") as target, open(master.path, "rb") as stored:
+                    while chunk := stored.read(1024 * 1024):
+                        remaining()
+                        target.write(chunk)
+                    target.flush()
+                    os.fsync(target.fileno())
+                project.check_revision()
+                remaining()
+                try:
+                    try:
+                        os.link(temp, output)
+                    except FileExistsError:
+                        print(f"error: output already exists (never overwritten): {output}", file=sys.stderr)
+                        return EXIT_CONFLICT
+                    revision = project.save()
+                except BaseException as exc:
+                    # Ctrl+C may arrive on either side of the atomic project replace.
+                    persisted = type(project).load(project.path)
+                    if persisted.sources.get(source.source_id) != source:
+                        try:
+                            if temp.samefile(output):
+                                output.unlink()
+                        except FileNotFoundError:
+                            pass
+                        raise
+                    if not isinstance(exc, KeyboardInterrupt):
+                        raise
+                    revision = persisted.revision
+            finally:
+                temp.unlink(missing_ok=True)
+        except KeyboardInterrupt:
+            cancel_event.set()
+            print("X6 import cancelled", file=sys.stderr)
+            return EXIT_RENDER
+        except (X6ImportError, FFmpegMissingError, ExportError, ArtifactValidationError, ProbeError,
+                UnsupportedSourceError) as exc:
+            print(f"X6 import failed: {exc}", file=sys.stderr)
+            return EXIT_RENDER
+
+    print(f"added {source.source_id} (project revision {revision})")
+    print(json.dumps(receipt, ensure_ascii=False, sort_keys=True))
     return EXIT_OK
 
 
@@ -263,6 +395,7 @@ def _export_locked(args, project, tools) -> int:
     if source is None:
         return code
     project.add_source(source)
+    source = project.sources[source.source_id]
 
     cut_out = args.cut_out
     if cut_out is None:
@@ -617,6 +750,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "init": _cmd_init,
         "inspect": _cmd_inspect,
         "add-source": _cmd_add_source,
+        "add-x6": _cmd_add_x6,
         "export": _cmd_export,
         "analyze": _cmd_analyze,
         "track-subject": _cmd_track_subject,

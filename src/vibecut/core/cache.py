@@ -27,6 +27,26 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 
+def copy_file_checked(source: Path, target: Path, check: Optional[Callable[[], Any]] = None, *, chunk: int = 4 << 20) -> int:
+    """Copy ``source`` to ``target`` chunk by chunk, returning the byte count.
+
+    Used for large cache payloads and published outputs: ``check`` runs before
+    every chunk so cancellation and overall deadlines are observed without a
+    new hash (the producer already verified the bytes).
+    """
+    copied = 0
+    with open(source, "rb") as src, open(target, "wb") as dst:
+        while True:
+            if check is not None:
+                check()
+            block = src.read(chunk)
+            if not block:
+                break
+            dst.write(block)
+            copied += len(block)
+    return copied
+
+
 class CacheError(RuntimeError):
     pass
 

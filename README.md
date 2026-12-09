@@ -29,7 +29,7 @@ uv run vibecut export ./proj 输入.mp4 成片.mp4 --projection equirect --yaw 9
 
 ## 版本化合同对象（`vibecut.core.contracts`，schema **v2**，随本 PR 冻结）
 
-`MediaSource`（稳定 `source_id` = 内容指纹前缀、路径、投影、稳定化 provenance（仅允许 "none"）、色彩 primaries/transfer/matrix/range/bit depth（显式 bt709/tv/8bit 或 10bit SDR）、start PTS/time_base/fps 有理数、音频流、VFR 标记）、`NormalizedAsset`（规范资产/代理 + `TimeMap` 时间映射 + 稳定化 provenance）、`EditPlan`（source-relative 入出点 + manual cut 锁定标志、工程帧率、`CameraPath`）、`CameraPath`（provenance="user"/"derived"：手工锁定值优先；渲染仅接受 "user"）、`JobEvent`（job_id + project_revision）。
+`MediaSource`（稳定 `source_id` = 内容指纹前缀、路径、投影、稳定化 provenance（"none" 或 "insta360-flowstate"）、色彩 primaries/transfer/matrix/range/bit depth（显式 bt709/tv/8bit 或 10bit SDR）、start PTS/time_base/fps 有理数、音频流、VFR 标记）、`NormalizedAsset`（规范资产/代理 + `TimeMap` 时间映射 + 稳定化 provenance）、`EditPlan`（source-relative 入出点 + manual cut 锁定标志、工程帧率、`CameraPath`）、`CameraPath`（provenance="user"/"derived"：手工锁定值优先；渲染仅接受 "user"）、`JobEvent`（job_id + project_revision）。
 
 帧时序验证（v2 纠偏）：CFR 由视频流真实包 PTS 的均匀间隔验证；`r_frame_rate==avg_frame_rate` 不再作为充分条件（存在同均值真 VFR 夹具回归），PTS 非均匀或与 avg 帧率矛盾均拒绝；首个显示帧 PTS 取自实际包，不盲信 `stream.start_pts`。投影检测（v2 纠偏）仅信任结构化标记（流 side_data `projection` / `ProjectionType` 标签）或显式声明；自由文本/文件名永不参与，立体布局与矛盾标记直接拒绝。
 
@@ -167,3 +167,15 @@ uv run vibecut render-sequence ./proj followed.json preview.mp4 --preview
 `--tracker template` 是默认选项。运行环境已有 OpenCV（如 `opencv-python-headless`）和 NumPy 时，可加 `--tracker optical-flow`，用 CPU 光流跟踪种子框内原有的特征点。光流要求足够多的点通过前后向一致性和位移检查。首次失跟记为 `lost`，之后记为 `needs-seed`。输出的 `tracking.algorithm` 记录使用的后端。
 
 跟踪按已核验的帧 PTS 从固定透视局部取样，默认模板用首个可信框内的纹理做有界匹配。失跟或候选歧义后保持保守取景并标记 `needs_review`，直到另一个有可信种子的镜头。输出同时记录跟踪采样、安全区和角速度。横竖画幅分别生成路径。导出预览后可人工修改相机路径，成片导出自动路径时须显式传入 `--accept-derived`。
+
+## 导入 X6 SDR 原片（任务 #3）
+
+```powershell
+uv run vibecut add-x6 ./project ./originals/sample.insv ./project/master.mp4 --sdk-demo D:/sdk/bin/MediaSDKTest.exe
+```
+
+使用用户本机已有的 MediaSDKTest 3.1.5 和模型目录。默认查找程序同目录下的 `models`，也可用 `--model-root` 指定。一个带两条视频轨的 X6 INSV 即可。输入须为明确标记的 BT.709/tv SDR，已验证的母版保存到指定输出目录，命令输出精简的 SDK 验证结果。宽度可用 `--master-width` 调整，超过 4096 时请求 HEVC。拼接后用实际 SDK 状态、帧 PTS、解码和音频检查验证母版，再登记工程并生成代理。启用 `--direction-lock` 时必须观察到 SDK 报告已启用。原文件和已有输出受保全检查。
+
+附件模式默认为 `--accessory auto`，由 SDK 根据输入元数据识别；VibeCut 解析 SDK 在 `--log_level verbose` 下输出的 `[accessory] finally choose accessory type: N` 行，把实际类型 `accessory_type`（具体编码 0..20，0 = 裸机）和来源 `accessory_source: sdk-auto` 写进回执。自动模式下该行缺失、SDK 报告未确定（100）、非具体值（-1/越界）或多次报告互相冲突，都不能成功。确定采用裸机模式时可以指定 `--accessory bare`：SDK 不会输出自动识别行，回执记录 `accessory_type: 0, accessory_source: explicit`（明确指定值，不是检测结果）；若 SDK 仍输出了自动识别行，必须与指定值一致。缓存只在回执携带本模式的具体类型证据时复用，旧回执或被改写的类型一律视为未命中重跑。SDK 若在原有显示帧之后附加一帧，VibeCut 仅在该帧通过重复帧检查时去掉对应的视频包并重新验证母版。
+
+工程目录（含 `.vibecut-cache`）不得位于源文件父目录树内，`add-x6` 在获取工程锁之前即拒绝。SDK 启动前先在 stderr 输出一行 `x6 preflight` 预算：母版字节数（冷缓存按帧数/fps/码率估算视频，加 512 kbit/s 音频余量和 1% 容器开销 + 1 MiB；热缓存按缓存中实际母版大小）、缓存盘需求（冷：3×母版估算 + 64 MiB 余量；热：仅 64 MiB 余量；两者都在还需渲染代理时加上代理的临时与发布两份，按 960x480 × 帧数 × 0.2 bit/像素 + 1% + 1 MiB 估算，不含音频）、输出盘需求（母版 + 64 MiB）及每个卷的实际剩余空间；热母版已有经验证的缓存代理时不再计入代理空间，缓存与输出同盘时只按一次合计比较，任一卷实际不足即提前拒绝，不会启动 SDK。`time_hint` 给出按明确假设（SDK 拼接 0.25–2× 实时、代理 5–20× 实时，均为未实测默认值）估算的 SDK + 代理 + 校验 IO 整体耗时区间，仅供排期参考，不作为拒绝依据；真实约束仍是 `--timeout` 总期限，代理也使用全部剩余时限而非固定 300 秒。源指纹、母版探测、缓存和输出复制均按块检查取消与总期限；普通命令的 `probe_source` 未显式传 timeout 时，每个 ffprobe 步骤各自保留 30 秒，指纹哈希只检查取消、不受总上限约束，只有 X6 的显式期限才覆盖整段 IO。
