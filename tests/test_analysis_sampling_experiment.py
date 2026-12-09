@@ -394,3 +394,18 @@ def test_explicit_nominated_plan_observes_cut_frames_on_source_without_audio(too
     default_key = cachekeys.cheap_features_key(source_fingerprint=source.content_fingerprint, asset_id=asset.asset_id,
                                                tool_identity=tools.identity(), sampling_identity=default_plan.identity())
     assert default_key != key and cache.get(default_key) is None  # never written through the default identity
+
+
+def test_candidate_summary_uses_both_ends_of_a_clustered_sample_window():
+    from vibecut.analysis.plan import CandidateWindow, Observation
+    from vibecut.analysis.service import _candidate_observations
+
+    candidate = CandidateWindow("c1", "src", F(0), F(10), "front", "motion", 0.8)
+    observations = {}
+    for t, view in [(F(10), "front"), (F(3), "side"), (F(8), "front"), (F(1, 5), "front"), (F(1, 10), "front")]:
+        observations[view, t] = Observation(str(t), t, view, (), "scene", "good", "static")
+    result = _candidate_observations(candidate, observations)
+    assert [o.time_rel for o in result] == [F(1, 10), F(8)]
+    single = {("front", F(8)): observations["front", F(8)]}
+    assert _candidate_observations(candidate, single) == [observations["front", F(8)]]
+    assert _candidate_observations(candidate, {}) == []

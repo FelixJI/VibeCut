@@ -435,6 +435,21 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
     return observations, partial_reason
 
 
+def _candidate_observations(
+    candidate: CandidateWindow, observations: dict[tuple[str, Fraction], Observation],
+) -> list[Observation]:
+    """Use the first and last available same-view samples inside the half-open window."""
+    start, end = candidate.start_rel, candidate.end_rel
+    samples = sorted(
+        (o for (view, t), o in observations.items() if view == candidate.view_id and start <= t < end),
+        key=lambda o: o.time_rel,
+    )
+    if len(samples) > 2:
+        samples = [samples[0], samples[-1]]
+    # Preserve the selector's existing nearest-boundary-first presentation order.
+    return sorted(samples, key=lambda o: min(o.time_rel - start, end - o.time_rel))
+
+
 def _select(source, asset, cache, client, config, focus, candidates, observations, sampling, metering, cancel_event, selection_params):
     diagnostics: list[dict] = []
     obs_by_view_time: dict[tuple[str, Fraction], Observation] = {}
@@ -442,12 +457,7 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
         obs_by_view_time[(o.view_id, o.time_rel)] = o
 
     def summarize(c: CandidateWindow) -> dict:
-        near = sorted(
-            (o for (vid, _t), o in obs_by_view_time.items()
-             if vid == c.view_id and c.start_rel <= o.time_rel < c.end_rel),
-            key=lambda o: min(abs(o.time_rel - c.start_rel), abs(o.time_rel - c.end_rel)),
-        )
-        top = near[:2]
+        top = _candidate_observations(c, obs_by_view_time)
         return {
             "candidate_id": c.candidate_id, "view_id": c.view_id,
             "time_start_s": round(float(c.start_rel), 3), "time_end_s": round(float(c.end_rel), 3),
