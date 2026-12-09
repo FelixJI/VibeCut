@@ -48,7 +48,11 @@ def pid_alive(pid: int) -> bool:
         finally:
             k32.CloseHandle(h)
     status = Path(f"/proc/{pid}/stat")
-    if status.exists() and status.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+    try:
+        stat = status.read_text()
+    except FileNotFoundError:
+        stat = None  # The process may exit while we are checking it.
+    if stat is not None and stat.rsplit(")", 1)[1].split()[0] == "Z":
         return False  # A reparented zombie has exited and cannot hold pipes or run code.
     try:
         os.kill(pid, 0)

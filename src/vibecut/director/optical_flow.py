@@ -78,55 +78,74 @@ class _OpenCV:
         return list(zip(indices[good].tolist(), map(tuple, after[good, 0].tolist())))
 
 
-def _separated_groups(origins, points, offset, box):
-    """The seed points no longer move like one object.
-
-    One real subject translates, scales and rotates: its cumulative offsets are then a smooth (affine)
-    function of position with a plausible amount of strain, which is fitted and removed first. Two
-    objects, or points slipping between two similarly textured objects, leave offsets that no such
-    model explains: either an implausible strain, two groups separated by more than half the tracked
-    box, or residuals larger than a quarter of the box. A minority group that has not moved since the
-    seed is static background inside the seed box, not a second object.
-    """
+def _motion(origins, points, center, box):
+    """Map the seed center by a similarity fit; reject evidence for two moving groups."""
     n = len(points)
-    if n < 4:
-        return False
-    cx = sum(origin[0] for origin in origins) / n
-    cy = sum(origin[1] for origin in origins) / n
-    ux = [origin[0] - cx for origin in origins]
-    uy = [origin[1] - cy for origin in origins]
-    rx = [point[0] - origin[0] - offset[0] for origin, point in zip(origins, points)]
-    ry = [point[1] - origin[1] - offset[1] for origin, point in zip(origins, points)]
-    sxx, sxy, syy = sum(u * u for u in ux), sum(a * b for a, b in zip(ux, uy)), sum(u * u for u in uy)
-    det = sxx * syy - sxy * sxy
-    m = [[0.0, 0.0], [0.0, 0.0]]
+    ox, oy = (sum(v) / n for v in zip(*origins))
+    px, py = (sum(v) / n for v in zip(*points))
+    seed = [(x - ox, y - oy) for x, y in origins]
+    current = [(x - px, y - py) for x, y in points]
+    spread = sum(x * x + y * y for x, y in seed)
+    if spread < 1e-6:
+        return None
+    # Complex least squares gives a rotation and uniform scale about the seed
+    # centroid. Evaluate it at the requested box center, even for off-center texture.
+    a = sum(x * u + y * v for (x, y), (u, v) in zip(seed, current)) / spread
+    b = sum(x * v - y * u for (x, y), (u, v) in zip(seed, current)) / spread
+    x, y = center[0] - ox, center[1] - oy
+    offset = (px + a * x - b * y - center[0], py + b * x + a * y - center[1])
+    residuals = [(u - a * x + b * y, v - b * x - a * y)
+                 for (x, y), (u, v) in zip(seed, current)]
+    rms = math.sqrt(sum(x * x + y * y for x, y in residuals) / n)
+    if rms <= 1e-5:
+        return offset
+    if rms > 0.25 * box:
+        return None
+
+    # A narrow group of features collapsing onto an occluder can keep a small
+    # pixel residual. Check directional collapse or stretch relative to the
+    # scale on the other axis. Uniform zoom is unconstrained.
+    xx = sum(x * x for x, y in seed)
+    xy = sum(x * y for x, y in seed)
+    yy = sum(y * y for x, y in seed)
+    det = xx * yy - xy * xy
     if det > 1e-6:
-        a, b = sum(r * u for r, u in zip(rx, ux)), sum(r * u for r, u in zip(rx, uy))
-        c, d = sum(r * u for r, u in zip(ry, ux)), sum(r * u for r, u in zip(ry, uy))
-        m = [[(a * syy - b * sxy) / det, (b * sxx - a * sxy) / det],
-             [(c * syy - d * sxy) / det, (d * sxx - c * sxy) / det]]
-    a00, a01, a10, a11 = 1 + m[0][0], m[0][1], m[1][0], 1 + m[1][1]
-    trace = a00 * a00 + a01 * a01 + a10 * a10 + a11 * a11
-    disc = math.sqrt(max(trace * trace - 4 * (a00 * a11 - a01 * a10) ** 2, 0.0))
-    largest, smallest = math.sqrt((trace + disc) / 2), math.sqrt(max((trace - disc) / 2, 1e-12))
-    if not 0.5 <= smallest or largest > 2.0:
-        return True  # strain no single object undergoes within the tracked window
-    ex = [r - m[0][0] * x - m[0][1] * y for r, x, y in zip(rx, ux, uy)]
-    ey = [r - m[1][0] * x - m[1][1] * y for r, x, y in zip(ry, ux, uy)]
-    if math.sqrt(sum(a * a + b * b for a, b in zip(ex, ey)) / n) > 0.25 * box:
-        return True
-    theta = 0.5 * math.atan2(2 * sum(a * b for a, b in zip(ex, ey)), sum(a * a for a in ex) - sum(b * b for b in ey))
-    order = sorted(range(n), key=lambda i: ex[i] * math.cos(theta) + ey[i] * math.sin(theta))
-    projected = [ex[i] * math.cos(theta) + ey[i] * math.sin(theta) for i in order]
-    gap, at = max((b - a, k + 1) for k, (a, b) in enumerate(zip(projected, projected[1:])))
-    if gap < 0.5 * box or min(at, n - at) < max(2, math.ceil(0.2 * n)):
+        xu = sum(x * u for (x, y), (u, v) in zip(seed, current))
+        yu = sum(y * u for (x, y), (u, v) in zip(seed, current))
+        xv = sum(x * v for (x, y), (u, v) in zip(seed, current))
+        yv = sum(y * v for (x, y), (u, v) in zip(seed, current))
+        a00, a01 = (xu * yy - yu * xy) / det, (yu * xx - xu * xy) / det
+        a10, a11 = (xv * yy - yv * xy) / det, (yv * xx - xv * xy) / det
+        rotation_scale = math.hypot(a00 + a11, a10 - a01) / 2
+        distortion = math.hypot(a00 - a11, a10 + a01) / 2
+        largest, smallest = rotation_scale + distortion, rotation_scale - distortion
+        if largest > 1.5 * smallest and (smallest < 0.5 or largest > 2):
+            return None
+
+    shifts = [(u - x, v - y) for (x, y), (u, v) in zip(origins, points)]
+    # A compact cluster pinned to its seed and a second cluster moving
+    # together are already ambiguous at the step-consensus tolerance.
+    stationary = sum(math.hypot(dx, dy) <= 0.5 for dx, dy in shifts)
+    support = max(2, math.ceil(n / 5))
+    gap = 2 if support <= stationary <= n - support else box / 2
+    return None if _split_translations(shifts, gap) else offset
+
+
+def _split_translations(shifts, min_gap):
+    """Look for substantial, compact groups separated along their motion axis."""
+    n = len(shifts)
+    support = max(2, math.ceil(n / 5))
+    if n < 2 * support:
         return False
-    for group in (order[:at], order[at:]):
-        moved = math.hypot(median(points[i][0] - origins[i][0] for i in group),
-                           median(points[i][1] - origins[i][1] for i in group))
-        if moved <= 3.0 and 2 * len(group) < n:
-            return False  # minority still on the unmoved seed background
-    return True
+    low, high = max(((u, v) for i, u in enumerate(shifts) for v in shifts[i + 1:]),
+                    key=lambda pair: math.dist(*pair))
+    span = math.dist(low, high)
+    if span < min_gap:
+        return False
+    dx, dy = (high[0] - low[0]) / span, (high[1] - low[1]) / span
+    projected = sorted(x * dx + y * dy for x, y in shifts)
+    return any(projected[k] - projected[k - 1] >= max(min_gap, 0.7 * span)
+               for k in range(support, n - support + 1))
 
 
 def _track(
@@ -179,18 +198,22 @@ def _track(
             if len(shifts) >= required:
                 dx, dy = map(median, zip(*shifts))
                 inliers = [i for i, (sx, sy) in enumerate(shifts) if math.hypot(sx - dx, sy - dy) <= 2]
+                # Reject a strong second motion before consensus can permanently
+                # discard its features and follow the majority with high confidence.
+                if len(shifts) - len(inliers) >= 2 and _split_translations(shifts, 2):
+                    inliers = []
             else:
                 inliers = []
             if len(inliers) >= required:
                 surviving = [matches[i] for i in inliers]
                 origins = [origins[i] for i, _ in surviving]
                 points = [point for _, point in surviving]
-                # Estimate from the original seed so changing inliers cannot accumulate translation.
-                offset_x = median(point[0] - origin[0] for origin, point in zip(origins, points))
-                offset_y = median(point[1] - origin[1] for origin, point in zip(origins, points))
-            split = len(inliers) < required or _separated_groups(
-                origins, points, (offset_x, offset_y), min(right - left, bottom - top))
-            if split or not (
+                offset = _motion(origins, points, (center_x, center_y), min(right - left, bottom - top))
+            else:
+                offset = None
+            if offset is not None:
+                offset_x, offset_y = offset
+            if offset is None or not (
                 0 <= left + offset_x and right + offset_x <= width
                 and 0 <= top + offset_y and bottom + offset_y <= height
             ):

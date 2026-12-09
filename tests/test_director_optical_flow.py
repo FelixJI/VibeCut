@@ -1,4 +1,5 @@
 import json
+import math
 import sys
 from contextlib import nullcontext
 from fractions import Fraction
@@ -72,12 +73,37 @@ def test_flow_does_not_drift_when_points_return_to_their_seed():
         assert (point.yaw, point.pitch) == pytest.approx((points[0].yaw, points[0].pitch))
 
 
-def test_coherent_zoom_keeps_the_subject_tracked():
-    movement = [((x - 30) / 10, (y - 20) / 10) for x, y in CORNERS]
-    points = _track(FakeFlow(*([movement] * 9)), VIEW, frames(10), BBOX)
-    assert [point.status for point in points] == ["seed"] + ["tracked"] * 9
-    assert points[-1].yaw == pytest.approx(points[0].yaw)
-    assert points[-1].pitch == pytest.approx(points[0].pitch)
+@pytest.mark.parametrize("angle", [0, math.pi / 6])
+def test_zoom_and_rotation_about_the_box_center_keep_it_still(angle):
+    # All texture is in the upper left; its centroid moves while the box center stays still.
+    corners = [(25 + x, 17 + y) for x in (0, 2, 4) for y in (0, 2)]
+    center = (32, 24)
+    def position(point, step):
+        x, y = point[0] - center[0], point[1] - center[1]
+        scale, theta = 1 + step / 10, angle * step / 11
+        return (center[0] + scale * (math.cos(theta)*x - math.sin(theta)*y),
+                center[1] + scale * (math.sin(theta)*x + math.cos(theta)*y))
+
+    moves = [[tuple(b - a for a, b in zip(position(point, i), position(point, i + 1)))
+              for point in corners] for i in range(11)]
+    backend = FakeFlow(*moves)
+    backend.seed = lambda *_: corners.copy()
+    points = _track(backend, VIEW, frames(12), BBOX)
+    assert [point.status for point in points] == ["seed"] + ["tracked"] * 11
+    for point in points:
+        assert (point.yaw, point.pitch) == pytest.approx((points[0].yaw, points[0].pitch))
+
+
+@pytest.mark.parametrize("left_step,right_step", [(0, 1), (-1, 1), (0, 3)])
+def test_two_rigid_groups_cannot_take_over_the_seed(left_step, right_step):
+    corners = [(25 + col * 2, 19 + row * 3) for col in range(7) for row in range(2)]
+    moves = [(left_step if x < 31 else right_step, 0) for x, _ in corners]
+    backend = FakeFlow(*([moves] * 12))
+    backend.seed = lambda *_: corners.copy()
+    points = _track(backend, VIEW, frames(13), BBOX)
+    first_loss = next(i for i, point in enumerate(points) if point.status == "lost")
+    assert first_loss <= math.ceil((2 if left_step == 0 else 8) / (right_step - left_step))
+    assert all(p.status == "needs-seed" for p in points[first_loss + 1:])
 
 
 def test_gradually_separating_groups_require_a_new_seed():
