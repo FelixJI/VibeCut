@@ -78,6 +78,57 @@ class _OpenCV:
         return list(zip(indices[good].tolist(), map(tuple, after[good, 0].tolist())))
 
 
+def _separated_groups(origins, points, offset, box):
+    """The seed points no longer move like one object.
+
+    One real subject translates, scales and rotates: its cumulative offsets are then a smooth (affine)
+    function of position with a plausible amount of strain, which is fitted and removed first. Two
+    objects, or points slipping between two similarly textured objects, leave offsets that no such
+    model explains: either an implausible strain, two groups separated by more than half the tracked
+    box, or residuals larger than a quarter of the box. A minority group that has not moved since the
+    seed is static background inside the seed box, not a second object.
+    """
+    n = len(points)
+    if n < 4:
+        return False
+    cx = sum(origin[0] for origin in origins) / n
+    cy = sum(origin[1] for origin in origins) / n
+    ux = [origin[0] - cx for origin in origins]
+    uy = [origin[1] - cy for origin in origins]
+    rx = [point[0] - origin[0] - offset[0] for origin, point in zip(origins, points)]
+    ry = [point[1] - origin[1] - offset[1] for origin, point in zip(origins, points)]
+    sxx, sxy, syy = sum(u * u for u in ux), sum(a * b for a, b in zip(ux, uy)), sum(u * u for u in uy)
+    det = sxx * syy - sxy * sxy
+    m = [[0.0, 0.0], [0.0, 0.0]]
+    if det > 1e-6:
+        a, b = sum(r * u for r, u in zip(rx, ux)), sum(r * u for r, u in zip(rx, uy))
+        c, d = sum(r * u for r, u in zip(ry, ux)), sum(r * u for r, u in zip(ry, uy))
+        m = [[(a * syy - b * sxy) / det, (b * sxx - a * sxy) / det],
+             [(c * syy - d * sxy) / det, (d * sxx - c * sxy) / det]]
+    a00, a01, a10, a11 = 1 + m[0][0], m[0][1], m[1][0], 1 + m[1][1]
+    trace = a00 * a00 + a01 * a01 + a10 * a10 + a11 * a11
+    disc = math.sqrt(max(trace * trace - 4 * (a00 * a11 - a01 * a10) ** 2, 0.0))
+    largest, smallest = math.sqrt((trace + disc) / 2), math.sqrt(max((trace - disc) / 2, 1e-12))
+    if not 0.5 <= smallest or largest > 2.0:
+        return True  # strain no single object undergoes within the tracked window
+    ex = [r - m[0][0] * x - m[0][1] * y for r, x, y in zip(rx, ux, uy)]
+    ey = [r - m[1][0] * x - m[1][1] * y for r, x, y in zip(ry, ux, uy)]
+    if math.sqrt(sum(a * a + b * b for a, b in zip(ex, ey)) / n) > 0.25 * box:
+        return True
+    theta = 0.5 * math.atan2(2 * sum(a * b for a, b in zip(ex, ey)), sum(a * a for a in ex) - sum(b * b for b in ey))
+    order = sorted(range(n), key=lambda i: ex[i] * math.cos(theta) + ey[i] * math.sin(theta))
+    projected = [ex[i] * math.cos(theta) + ey[i] * math.sin(theta) for i in order]
+    gap, at = max((b - a, k + 1) for k, (a, b) in enumerate(zip(projected, projected[1:])))
+    if gap < 0.5 * box or min(at, n - at) < max(2, math.ceil(0.2 * n)):
+        return False
+    for group in (order[:at], order[at:]):
+        moved = math.hypot(median(points[i][0] - origins[i][0] for i in group),
+                           median(points[i][1] - origins[i][1] for i in group))
+        if moved <= 3.0 and 2 * len(group) < n:
+            return False  # minority still on the unmoved seed background
+    return True
+
+
 def _track(
     backend,
     view: ViewSpec,
@@ -137,19 +188,9 @@ def _track(
                 # Estimate from the original seed so changing inliers cannot accumulate translation.
                 offset_x = median(point[0] - origin[0] for origin, point in zip(origins, points))
                 offset_y = median(point[1] - origin[1] for origin, point in zip(origins, points))
-                # Frame-to-frame agreement is not enough: when the seed points split between two similarly
-                # textured objects moving apart (per-frame shifts stay within the 2 px band) the cumulative
-                # offsets disagree. Keep only the points whose cumulative offset agrees with the median.
-                tolerance = max(3.0, 0.1 * min(right - left, bottom - top))
-                agreeing = [i for i, (origin, point) in enumerate(zip(origins, points))
-                            if math.hypot(point[0] - origin[0] - offset_x, point[1] - origin[1] - offset_y) <= tolerance]
-                if len(agreeing) >= required and len(agreeing) < len(points):
-                    origins = [origins[i] for i in agreeing]
-                    points = [points[i] for i in agreeing]
-                    offset_x = median(point[0] - origin[0] for origin, point in zip(origins, points))
-                    offset_y = median(point[1] - origin[1] for origin, point in zip(origins, points))
-                inliers = agreeing
-            if len(inliers) < required or not (
+            split = len(inliers) < required or _separated_groups(
+                origins, points, (offset_x, offset_y), min(right - left, bottom - top))
+            if split or not (
                 0 <= left + offset_x and right + offset_x <= width
                 and 0 <= top + offset_y and bottom + offset_y <= height
             ):

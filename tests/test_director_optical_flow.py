@@ -72,6 +72,14 @@ def test_flow_does_not_drift_when_points_return_to_their_seed():
         assert (point.yaw, point.pitch) == pytest.approx((points[0].yaw, points[0].pitch))
 
 
+def test_coherent_zoom_keeps_the_subject_tracked():
+    movement = [((x - 30) / 10, (y - 20) / 10) for x, y in CORNERS]
+    points = _track(FakeFlow(*([movement] * 9)), VIEW, frames(10), BBOX)
+    assert [point.status for point in points] == ["seed"] + ["tracked"] * 9
+    assert points[-1].yaw == pytest.approx(points[0].yaw)
+    assert points[-1].pitch == pytest.approx(points[0].pitch)
+
+
 def test_gradually_separating_groups_require_a_new_seed():
     split = [(-1, 0)] * 3 + [(1, 0)] * 3
     points = _track(FakeFlow(*([split] * 5)), VIEW, frames(6), BBOX)
