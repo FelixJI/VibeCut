@@ -78,7 +78,7 @@ def test_analyze_offline_end_to_end_and_noclobber(tools, tmp_path, monkeypatch):
         from analysis_offline_server import observe_payload
 
         views = _views()
-        chunks = [views[j:j + 8] for j in range(0, len(views), 8)]
+        chunks = [views[j:j + 5] for j in range(0, len(views), 5)]
         for i in range(2):
             for ch in chunks:
                 lm.chat_script.append({"content": observe_payload([f"s{i:02d}." + v.view_id for v in ch])})
@@ -86,12 +86,14 @@ def test_analyze_offline_end_to_end_and_noclobber(tools, tmp_path, monkeypatch):
         out = tmp_path / "analysis.json"
         rc = run_cli(monkeypatch, tmp_path, "analyze", tmp_path / "proj", src,
                      "--focus", "人物优先，剪出2秒", "--projection", "equirect",
-                     "--endpoint", lm.base_url, "--samples", "2", "--out", out)
+                     "--endpoint", lm.base_url, "--samples", "2", "--images-per-request", "5",
+                     "--model-budget", "180", "--out", out)
         assert rc == 0
         payload = json.loads(out.read_text(encoding="utf-8"))
         assert payload["status"] in ("succeeded", "partial")
         assert payload["plan"]["status"] == "empty"
-        assert payload["metering"]["request_count"] == 5  # 4 observe chunks + 1 select
+        assert payload["metering"]["budget"]["total_model_budget_s"] == 180
+        assert payload["metering"]["request_count"] == 7  # 6 observe chunks + 1 select
         assert payload["candidates"]
         # never overwrite an existing result file
         rc2 = run_cli(monkeypatch, tmp_path, "analyze", tmp_path / "proj", src,

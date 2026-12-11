@@ -138,6 +138,8 @@ uv run vibecut render-sequence ./proj sequence.json final.mp4
 
 ## 本机 AI 候选分析（任务 #5）
 
+RTX 4090 的可用显存、已装模型估算、视觉 MoE 对照和短片试跑参数见[本机 AI 剪辑调研](AI_EDITING.md)。`--images-per-request` 控制每批视觉输入，`--model-budget` 控制累计模型秒数。
+
 可选 `analyze` 入口只连接显式配置的回环 HTTP 服务，不需要 SDK；模型不可用时保留人工可审阅候选并报告具体阶段，不把规则结果标为 AI 成功。先自行在 LM Studio 启动已安装的视觉模型和本地服务；不会下载模型、修改全局配置或回退云端。
 
 ```powershell

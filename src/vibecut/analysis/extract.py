@@ -16,6 +16,7 @@ from __future__ import annotations
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -39,6 +40,7 @@ def _require_ffmpeg_ok(res, what: str) -> None:
         raise ExtractionError(f"{what} failed rc={res.returncode}: {tail}")
 
 
+@contextmanager
 def extract_gray_stream(
     tools,
     media_path: str,
@@ -46,35 +48,27 @@ def extract_gray_stream(
     fps: Fraction,
     cancel_event: Optional[threading.Event],
     timeout_s: float = 300.0,
-) -> tuple[bytes, int, int]:
-    """Decode the whole media as a small gray raw stream (bounded size)."""
-    import os
-
+):
+    """Expose a seekable gray stream after the decoder has exited."""
     fps = Fraction(fps)
     if fps <= 0:
         raise ExtractionError("cheap fps must be positive")
-    out_dir = tempfile.mkdtemp(prefix="vibecut-analysis-gray-")
-    raw_path = Path(out_dir) / "gray.raw"
     argv = tools.ffmpeg_argv(
         "-i", str(media_path), "-map", "0:v:0", "-an",
         "-vf", f"fps={fps.numerator}/{fps.denominator},scale={_THUMB_WIDTH}:{_THUMB_HEIGHT},format=gray",
         "-f", "rawvideo", "-pix_fmt", "gray", "-",
     )
-    try:
-        with open(raw_path, "wb") as fh:
-            from vibecut.core.proc import run_bounded
+    from vibecut.core.proc import run_bounded
 
-            res = run_bounded(argv, timeout_s=timeout_s, cancel_event=cancel_event, stdout_file=fh)
+    with tempfile.TemporaryFile() as fh:
+        res = run_bounded(argv, timeout_s=timeout_s, cancel_event=cancel_event, stdout_file=fh)
         _require_ffmpeg_ok(res, "gray stream extraction")
-        data = raw_path.read_bytes()
-        frame = _THUMB_WIDTH * _THUMB_HEIGHT
-        if len(data) % frame != 0:
-            raise ExtractionError(f"gray stream size {len(data)} not a frame multiple")
-        return data, _THUMB_WIDTH, _THUMB_HEIGHT
-    finally:
-        import shutil
-
-        shutil.rmtree(out_dir, ignore_errors=True)
+        size = fh.seek(0, 2)
+        frame_size = _THUMB_WIDTH * _THUMB_HEIGHT
+        if size % frame_size:
+            raise ExtractionError(f"gray stream size {size} not a frame multiple")
+        fh.seek(0)
+        yield iter(lambda: fh.read(frame_size), b""), _THUMB_WIDTH, _THUMB_HEIGHT
 
 
 @dataclass(frozen=True)
