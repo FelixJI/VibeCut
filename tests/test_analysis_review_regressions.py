@@ -1,5 +1,6 @@
 """Exact independent-review reproductions, using no model or media processes."""
 from fractions import Fraction as F
+from contextlib import nullcontext
 from types import SimpleNamespace as NS
 import threading
 
@@ -42,7 +43,7 @@ def test_motion_threshold_matches_cold_and_existing_rounded_cache(tmp_path, monk
     from vibecut.analysis.cachekeys import cheap_features_key
     raw_features = (SampleFeatures(0, F(10), (), (0.0099999,) * 6),)
     monkeypatch.setattr(service, "compute_features", lambda *args: raw_features)
-    monkeypatch.setattr(extract, "extract_gray_stream", lambda *args, **kwargs: (b"", 1, 1))
+    monkeypatch.setattr(extract, "extract_gray_stream", lambda *args, **kwargs: nullcontext(((), 1, 1)))
     source, asset, tools = NS(content_fingerprint="fp"), NS(path="synthetic", asset_id="proxy960"), NS(identity=lambda: "tool")
     sampling, config, cancel = plan_sampling(F(60), samples=3), service.AnalysisConfig(), threading.Event()
     cache = Cache(tmp_path)
@@ -64,7 +65,7 @@ def test_cheap_features_are_cold_for_different_normalized_asset_ids(tmp_path,mon
     calls = []
     def gray(*args, **kwargs):
         calls.append(args[1])
-        return b"",1,1
+        return nullcontext(((), 1, 1))
     monkeypatch.setattr(extract,"extract_gray_stream",gray)
     monkeypatch.setattr(service,"compute_features",lambda *args: ())
     source, tools = NS(content_fingerprint="same-source"), NS(identity=lambda:"tool")
