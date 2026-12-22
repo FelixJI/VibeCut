@@ -20,7 +20,8 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from vibecut.analysis.focus import FocusSpec
-from vibecut.analysis.plan import CandidateWindow, EvidenceRef, ModelSelection, SegmentDraft, SelectionPlan
+from vibecut.analysis.framing import valid_person_cut
+from vibecut.analysis.plan import CandidateWindow, EvidenceRef, ModelSelection, Observation, SegmentDraft, SelectionPlan
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,7 @@ def build_selection_plan(
     params: SelectionParams | None = None,
     *,
     direction_of=None,
+    observations: tuple[Observation, ...] | list[Observation] = (),
 ) -> SelectionPlan:
     params = params or SelectionParams()
     by_id = {c.candidate_id: c for c in candidates}
@@ -108,6 +110,8 @@ def build_selection_plan(
             anchor_ref = (anchor, selected, anchor_img, time_rel)
             if anchor_ref not in refs:
                 refs[-1] = anchor_ref
+            if focus.priority == "person" and not valid_person_cut(anchor, start, end, refs, observations):
+                continue
             chosen.append((start, end, anchor, selected, refs))
             total += end - start
             intervals.extend((a, b) for a, b in ((lo, start), (end, hi)) if a < b)

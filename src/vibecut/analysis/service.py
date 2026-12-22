@@ -31,6 +31,7 @@ from typing import Optional
 
 from vibecut.analysis import cachekeys
 from vibecut.analysis.candidates import discover_candidates
+from vibecut.analysis.framing import person_candidates, person_samples
 from vibecut.analysis.errors import AIUnavailableError, AnalysisError, BudgetExhaustedError, ExtractionError, ModelCancelledError, SourceUnavailableError
 from vibecut.analysis.features import compute_features, features_from_json, features_to_json
 from vibecut.analysis.focus import FocusSpec
@@ -247,6 +248,9 @@ def analyze(
                 source, asset, tools, cache, client, config, sampling, metering, cancel_event, observations, asset_timing,
             )
 
+        if focus.priority == "person":
+            candidates = person_candidates(candidates, observations, max_candidates=config.max_candidates)
+
         with _StageTimer(metering, "select"):
             plan, select_diagnostics = _select(
                 source, asset, cache, client, config, focus, candidates, observations,
@@ -458,15 +462,23 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
 
     def summarize(c: CandidateWindow) -> dict:
         top = _candidate_observations(c, obs_by_view_time)
+        if focus.priority == "person":
+            top = person_samples(c, obs_by_view_time, top)
         return {
             "candidate_id": c.candidate_id, "view_id": c.view_id,
             "time_start_s": round(float(c.start_rel), 3), "time_end_s": round(float(c.end_rel), 3),
             "observed": [{"img_id": o.img_id, "time_rel": f"{o.time_rel.numerator}/{o.time_rel.denominator}",
-                          "subjects": list(o.subjects), "scene": o.scene, "quality": o.quality} for o in top],
+                          "subjects": list(o.subjects), "scene": o.scene, "quality": o.quality,
+                          **({"person_framing": o.person_framing} if focus.priority == "person" else {})}
+                         for o in top],
         }
 
     candidates_payload = [summarize(c) for c in candidates]
     candidates_payload = [c for c in candidates_payload if c["observed"]]
+    if focus.priority == "person" and not candidates_payload and observations:
+        diagnostics.append({"stage": "select", "code": "no-person-framing",
+                            "message": "没有同一机位的清晰人物构图证据，请人工复核候选。"})
+        return build_selection_plan(candidates, (), focus, sampling.duration_s, selection_params), diagnostics
     grounded_ids = {c["candidate_id"] for c in candidates_payload}
     evidence = {c["candidate_id"]: {o["img_id"]: Fraction(o["time_rel"]) for o in c["observed"]} for c in candidates_payload}
     key = cachekeys.selection_key(
@@ -515,7 +527,10 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
 
     duration = sampling.duration_s
     plan = build_selection_plan(candidates, tuple(selections), focus, duration, selection_params,
-                                direction_of=direction_of)
+                                direction_of=direction_of, observations=observations)
+    if focus.priority == "person" and selections and not plan.segments:
+        diagnostics.append({"stage": "select", "code": "no-usable-person-cut",
+                            "message": "裁切后没有满足时长和人物构图要求的片段，请复核候选。"})
     return plan, diagnostics
 
 

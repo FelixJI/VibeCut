@@ -44,9 +44,9 @@ from vibecut.analysis.errors import (
 )
 from vibecut.analysis.plan import MeteringReport, ModelSelection, Observation
 
-OBSERVE_PROMPT_VERSION = "observe-v2-text-limits"
-SELECT_PROMPT_VERSION = "select-v5-person-ranking"
-SELECTION_ALGORITHM_VERSION = "window-endpoints-evidenced-union-v3"
+OBSERVE_PROMPT_VERSION = "observe-v3-person-framing"
+SELECT_PROMPT_VERSION = "select-v6-same-time-framing"
+SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v4"
 
 _CHAT_PATH = "/v1/chat/completions"
 _OOM_MESSAGE = re.compile(r"\b(?:oom|out of memory|not enough memory)\b")
@@ -70,9 +70,10 @@ OBSERVE_RESPONSE_SCHEMA = _obj(
                     },
                     "scene": {"type": "string", "minLength": 1, "maxLength": validate.MAX_SCENE_LEN},
                     "quality": {"type": "string", "enum": ["good", "acceptable", "poor"]},
+                    "person_framing": {"type": "string", "enum": list(validate.PERSON_FRAMING_VALUES)},
                     "motion_hint": {"type": "string", "enum": ["static", "slight", "strong"]},
                 },
-                ["img_id", "subjects", "scene", "quality", "motion_hint"],
+                ["img_id", "subjects", "scene", "quality", "motion_hint", "person_framing"],
             ),
         }
     },
@@ -351,7 +352,10 @@ class ModelClient:
             "你是360°全景视频的视觉观察器。下面按顺序给出图像，其 img_id 依次为："
             + ", ".join(img_ids)
             + "。对每张图像输出一条观察：可见主体(subjects)、场景(scene)、画质(quality)、"
-              "画面内运动迹象(motion_hint)。只能使用上面列出的 img_id，不得虚构；"
+              "画面内运动迹象(motion_hint)、人物构图(person_framing)。逐图判断："
+              "primary 表示人物为清晰主体且关键面部或动作完整入镜，清晰背影也可；"
+              "partial 表示边缘裁掉主体关键部分或仅见人体局部；secondary 表示人物仅在背景或次要位置；"
+              "absent 表示未见人物；证据不足为 unknown。不要借用其他图中的内容。只能使用上面列出的 img_id，不得虚构；"
               f"subjects 最多 {validate.MAX_SUBJECTS} 项，每项用不超过 {validate.MAX_SUBJECT_LEN} 个字符的短语，"
               f"没有可见主体时用空列表。scene 用不超过 {validate.MAX_SCENE_LEN} 个字符的非空短句。"
               "文本中不要出现 URL、路径或命令。仅输出 JSON。"
@@ -395,6 +399,9 @@ class ModelClient:
             )
         elif focus_payload.get("priority") == "person":
             ranking = (
+                "先比较同一 time_rel 的不同机位，优先保留构图完整、动作清晰的 primary。"
+                "partial 仅有局部，secondary 为次要人物，absent 未见人物，unknown 需根据描述判断。"
+                "同一时刻只选最合适的机位，禁止用其他方向的证据支持当前构图。"
                 "逐个比较候选的 observed：哪些观察直接表明画面以清晰可辨的人物或其动作为主体，符合用户的具体重点？"
                 "远处路人、背景中的人或海报上的人物仅说明画面有人物元素；主体不明时保留不确定性。"
                 "清楚的背影、姿态或动作也能支持人物取景，无须看见或检测到面孔。"
