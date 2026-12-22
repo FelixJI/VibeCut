@@ -82,6 +82,32 @@ def compare_person_moments(focus: FocusSpec, duration: Fraction) -> bool:
             and not (focus.action_weight or focus.include_terms or focus.exclude_terms))
 
 
+def stable_person_spans(observations, max_gap: Fraction) -> dict[str, Fraction]:
+    """Measure consecutive steady samples, without counting bursts as elapsed time.
+
+    This context can rank a shot. It never extends a candidate or its evidence.
+    """
+    spans = {}
+    run = []
+
+    def finish():
+        if len(run) > 1:
+            span = run[-1].time_rel - run[0].time_rel
+            spans.update((o.img_id, span) for o in run)
+        run.clear()
+
+    for sample in sorted(observations, key=lambda o: (o.view_id, o.time_rel)):
+        steady = (sample.person_framing == "primary" and sample.quality == "good"
+                  and sample.motion_hint == "static")
+        if run and (not steady or sample.view_id != run[-1].view_id
+                    or sample.time_rel - run[-1].time_rel > max_gap):
+            finish()
+        if steady:
+            run.append(sample)
+    finish()
+    return spans
+
+
 def recurring_views(candidates, observations, separation: Fraction) -> set[str]:
     """Repeated framing is a weak prior, never evidence for a different cut."""
     times: dict[str, set[Fraction]] = {}

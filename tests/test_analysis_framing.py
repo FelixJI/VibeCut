@@ -197,3 +197,42 @@ def test_partial_before_anchor_allows_safe_shorter_take():
     segment, = plan.segments
     assert 2 < segment.cut_in_rel <= 10 < segment.cut_out_rel <= 12
     assert segment.evidence[0].img_id == "left-10"
+
+
+def test_stable_span_is_local_to_camera_and_breaks_at_motion_or_missing_time():
+    from dataclasses import replace
+
+    from vibecut.analysis.framing import stable_person_spans
+
+    def clear(t):
+        return replace(sample("left", t, "primary"), quality="good", motion_hint="static")
+
+    observations = (clear(1), clear(3), replace(clear(4), motion_hint="slight"), clear(5), clear(6),
+                    replace(clear(7), person_framing="partial"), clear(8), clear(14), clear(15),
+                    replace(clear(2), view_id="right", img_id="right-2"))
+    spans = stable_person_spans(observations[::-1], F(4))
+    assert spans["left-1"] == spans["left-3"] == 2
+    assert spans["left-5"] == spans["left-6"] == 1
+    assert spans["left-14"] == spans["left-15"] == 1
+    assert not any(spans.get(key) for key in ("left-4", "left-7", "left-8", "right-2"))
+
+
+def test_one_stable_moment_beats_scattered_high_scores_without_borrowing_evidence():
+    from dataclasses import replace
+
+    from vibecut.analysis.focus import parse_focus
+    from vibecut.analysis.select import build_selection_plan
+
+    candidates = (window("a", "burst"), window("b", "clear", 4),
+                  window("c", "burst", 12), window("d", "clear", 12))
+    observations = tuple(replace(sample(v, t, "primary"), quality="good", motion_hint="static")
+                         for v, t in (("burst", 1), ("burst", 13), ("clear", 4), ("clear", 6),
+                                      ("clear", 9), ("clear", 15)))
+    selected = (ModelSelection("a", True, .95, .9, "a", img_ids=("burst-1",), times_rel=(F(1),)),
+                ModelSelection("b", True, .85, .9, "b", img_ids=("clear-6",), times_rel=(F(6),)))
+    focus = parse_focus("人物", priority="person", target_duration_s=F(4))
+    plan = build_selection_plan(candidates, selected, focus, F(16), observations=observations)
+    segment, = plan.segments
+    assert segment.view_id == "clear"
+    assert [e.img_id for e in segment.evidence] == ["clear-6"]
+    assert segment.cut_out_rel <= 8

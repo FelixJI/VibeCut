@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from vibecut.analysis.focus import FocusSpec
-from vibecut.analysis.framing import compare_person_moments, recurring_views, valid_person_cut
+from vibecut.analysis.framing import compare_person_moments, recurring_views, stable_person_spans, valid_person_cut
 from vibecut.analysis.plan import CandidateWindow, EvidenceRef, ModelSelection, Observation, SegmentDraft, SelectionPlan
 
 
@@ -76,7 +76,12 @@ def build_selection_plan(
     chosen = []
     total = Fraction(0)
     target = focus.target_duration_s
-    repeated = recurring_views(candidates, observations, target) if compare_person_moments(focus, duration_s) else set()
+    compare = compare_person_moments(focus, duration_s)
+    repeated = recurring_views(candidates, observations, target) if compare else set()
+    spans = stable_person_spans(observations, target) if compare else {}
+    # Unselected samples alone must not change the balance between votes.
+    cited = {iid for _, selection in items for iid in selection.img_ids}
+    spans = {iid: span for iid, span in spans.items() if iid in cited}
 
     def available_cuts(group, remaining):
         intervals = [(group["start"], group["end"])]
@@ -117,7 +122,7 @@ def build_selection_plan(
                     refs[-1] = ref
                 if focus.priority == "person" and not valid_person_cut(anchor, start, end, refs, observations):
                     continue
-                yield end - start == take, (start, end, anchor, selected, refs)
+                yield end - start == take, ref[2], (start, end, anchor, selected, refs)
 
     while len(chosen) < params.max_segments:
         remaining = target - total
@@ -126,12 +131,15 @@ def build_selection_plan(
         options = []
         for group in groups:
             group_score = max(s.weight for _, s in group["items"])
-            for full, cut in available_cuts(group, remaining):
+            for full, image_id, cut in available_cuts(group, remaining):
                 _, _, anchor, selected, _ = cut
-                # For people rank the actual usable anchor. A dense burst gets
-                # one vote, a camera supported across distinct times at most two.
+                # Keep the two-vote cap. When steady samples exist, split
+                # the second vote between recurrence and local stability.
                 if focus.priority == "person":
-                    score = selected.weight * (2 if anchor.view_id in repeated else 1)
+                    bonus = int(anchor.view_id in repeated)
+                    if spans:
+                        bonus = (bonus + min(1, spans.get(image_id, Fraction(0)) / target)) / 2
+                    score = selected.weight * (1 + float(bonus))
                 else:
                     score = group_score
                 options.append(((full, score, selected.weight), cut))

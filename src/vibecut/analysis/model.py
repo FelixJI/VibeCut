@@ -45,8 +45,8 @@ from vibecut.analysis.errors import (
 from vibecut.analysis.plan import MeteringReport, ModelSelection, Observation
 
 OBSERVE_PROMPT_VERSION = "observe-v3-person-framing"
-SELECT_PROMPT_VERSION = "select-v8-distinct-times"
-SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v7"
+SELECT_PROMPT_VERSION = "select-v9-stable-moments"
+SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v8"
 
 _CHAT_PATH = "/v1/chat/completions"
 _OOM_MESSAGE = re.compile(r"\b(?:oom|out of memory|not enough memory)\b")
@@ -407,6 +407,12 @@ class ModelClient:
                 "recurring_view 表示该机位在相隔至少目标时长的时刻都有清晰人物构图，"
                 "相近时优先考虑，但不代表同一人物或中间持续可见。只依据本窗口证据判定相关性。"
             ) if compare_times else ""
+            if compare_times and any("stable_span_s" in o for c in candidates_payload for o in c["observed"]):
+                timing += (
+                    "stable_span_s 是该图前后同机位连续优质、静稳人物主体样本的时间跨度。"
+                    "逐时段比较机位，优先保留主体清晰、稳定跨度长的构图，不要因列表靠后漏选。"
+                    "跨度只作排序参考，不能据此推断帧间内容或引用窗口外的图像。"
+                )
             ranking = timing + (
                 "先比较同一 time_rel 的不同机位，优先保留构图完整、动作清晰的 primary。"
                 "partial 仅有局部，secondary 为次要人物，absent 未见人物，unknown 需根据描述判断。"

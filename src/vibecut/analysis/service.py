@@ -31,7 +31,7 @@ from typing import Optional
 
 from vibecut.analysis import cachekeys
 from vibecut.analysis.candidates import discover_candidates
-from vibecut.analysis.framing import compare_person_moments, person_candidates, person_samples, recurring_views
+from vibecut.analysis.framing import compare_person_moments, person_candidates, person_samples, recurring_views, stable_person_spans
 from vibecut.analysis.errors import AIUnavailableError, AnalysisError, BudgetExhaustedError, ExtractionError, ModelCancelledError, SourceUnavailableError
 from vibecut.analysis.features import compute_features, features_from_json, features_to_json
 from vibecut.analysis.focus import FocusSpec
@@ -482,16 +482,27 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
         return replace(plan, shortfall_reason=diagnostics[-1]["message"]), diagnostics
     if compare_person_moments(focus, sampling.duration_s):
         repeated = recurring_views(candidates, observations, focus.target_duration_s)
+        spans = stable_person_spans(observations, focus.target_duration_s)
+        if not any(o["img_id"] in spans for item in candidates_payload for o in item["observed"]):
+            spans = {}
         # Show distinct evidence first. Keep overlapping alternatives for trimming.
         seen = set()
         alternatives = []
         distinct = []
         for item in candidates_payload:
+            if spans:
+                for o in item["observed"]:
+                    o["stable_span_s"] = round(float(spans.get(o["img_id"], 0)), 3)
             images = {o["img_id"] for o in item["observed"]}
             item["recurring_view"] = item["view_id"] in repeated
             (alternatives if images <= seen else distinct).append(item)
             seen.update(images)
-        candidates_payload = sorted(distinct, key=lambda item: not item["recurring_view"]) + alternatives
+
+        def priority(item):
+            span = max(spans.get(o["img_id"], 0) for o in item["observed"])
+            return not item["recurring_view"], -span
+
+        candidates_payload = sorted(distinct, key=priority) + alternatives
     grounded_ids = {c["candidate_id"] for c in candidates_payload}
     evidence = {c["candidate_id"]: {o["img_id"]: Fraction(o["time_rel"]) for o in c["observed"]} for c in candidates_payload}
     key = cachekeys.selection_key(
