@@ -82,6 +82,11 @@ def compare_person_moments(focus: FocusSpec, duration: Fraction) -> bool:
             and not (focus.action_weight or focus.include_terms or focus.exclude_terms))
 
 
+def steady_person(sample: Observation) -> bool:
+    return (sample.person_framing == "primary" and sample.quality == "good"
+            and sample.motion_hint == "static")
+
+
 def stable_person_spans(observations, max_gap: Fraction) -> dict[str, Fraction]:
     """Measure consecutive steady samples, without counting bursts as elapsed time.
 
@@ -97,8 +102,7 @@ def stable_person_spans(observations, max_gap: Fraction) -> dict[str, Fraction]:
         run.clear()
 
     for sample in sorted(observations, key=lambda o: (o.view_id, o.time_rel)):
-        steady = (sample.person_framing == "primary" and sample.quality == "good"
-                  and sample.motion_hint == "static")
+        steady = steady_person(sample)
         if run and (not steady or sample.view_id != run[-1].view_id
                     or sample.time_rel - run[-1].time_rel > max_gap):
             finish()

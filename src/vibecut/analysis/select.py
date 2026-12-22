@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from vibecut.analysis.focus import FocusSpec
-from vibecut.analysis.framing import compare_person_moments, recurring_views, stable_person_spans, valid_person_cut
+from vibecut.analysis.framing import compare_person_moments, recurring_views, stable_person_spans, steady_person, valid_person_cut
 from vibecut.analysis.plan import CandidateWindow, EvidenceRef, ModelSelection, Observation, SegmentDraft, SelectionPlan
 
 
@@ -78,7 +78,6 @@ def build_selection_plan(
     target = focus.target_duration_s
     compare = compare_person_moments(focus, duration_s)
     repeated = recurring_views(candidates, observations, target) if compare else set()
-    spans = stable_person_spans(observations, target) if compare else {}
 
     def person_weight(start, end, anchor, selected):
         # Give each retained sample equal weight, including interior samples
@@ -86,12 +85,15 @@ def build_selection_plan(
         score = selected.weight * (2 if anchor.view_id in repeated else 1)
         if not compare:
             return score
-        support = [min(target, spans.get(o.img_id, Fraction(0))) for o in observations
-                   if o.view_id == anchor.view_id and start <= o.time_rel < end]
-        # A neutral baseline preserves the relative order of unsupported
-        # shots. Stability can at most double that baseline, independent of
-        # which other candidates were selected.
-        stability = sum(support) / (target * len(support)) if support else Fraction(0)
+        inside = [o for o in observations if o.view_id == anchor.view_id and start <= o.time_rel < end]
+        if not inside:
+            return score / 2
+        # Only the retained half-open interval can establish stability. A
+        # single steady sample can support quality, but contributes no span.
+        spans = stable_person_spans(inside, target)
+        quality = int(all(steady_person(o) for o in inside))
+        coverage = sum(min(target, spans.get(o.img_id, Fraction(0))) for o in inside) / (target * len(inside))
+        stability = (quality + coverage) / 2
         return score * float((1 + stability) / 2)
 
     def available_cuts(group, remaining):

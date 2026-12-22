@@ -251,8 +251,9 @@ def test_person_ranking_checks_unsent_samples_of_actual_cut_not_only_best_anchor
     selected = (ModelSelection("a", True, .9, .9, "a", img_ids=("left-5",), times_rel=(F(5),)),
                 ModelSelection("b", True, .85, .85, "b", img_ids=("right-14",), times_rel=(F(14),)))
     focus = parse_focus("人物", priority="person", target_duration_s=F(4))
-    samples = (steady("left", 1), steady("left", 5), steady("right", 12), steady("right", 14),
-               steady("right", 16))
+    # The competing cuts have the same two seconds of local stable support.
+    samples = (steady("left", 4), steady("left", 5), steady("left", 6),
+               steady("right", 12), steady("right", 14), steady("right", 16))
     for time, expected in ((7, "right"), (8, "left")):
         extra = replace(steady("left", time), motion_hint="slight")
         plan = build_selection_plan(candidates, selected, focus, F(20), observations=(*samples, extra))
@@ -279,3 +280,22 @@ def test_unrelated_low_score_stable_cut_cannot_flip_existing_order():
     for choices in (selected[:2], selected):
         plan = build_selection_plan(candidates, choices, focus, F(16), observations=observations)
         assert [s.view_id for s in plan.segments] == ["repeat"]
+
+
+def test_retained_score_cannot_gain_stability_from_excluded_boundary_samples():
+    from dataclasses import replace
+
+    from vibecut.analysis.focus import parse_focus
+    from vibecut.analysis.select import build_selection_plan
+
+    def point(view, t, motion):
+        return replace(sample(view, t, "primary"), quality="good", motion_hint=motion)
+
+    candidates = (window("a", "left"), window("b", "right", 8))
+    selected = (ModelSelection("a", True, .8, 1, "a", img_ids=("left-1",), times_rel=(F(1),)),
+                ModelSelection("b", True, .85, 1, "b", img_ids=("right-9",), times_rel=(F(9),)))
+    focus = parse_focus("人物", priority="person", target_duration_s=F(4))
+    observations = (point("left", 1, "slight"), point("left", 3, "static"), point("right", 9, "slight"))
+    for extra in ((), (point("left", 4, "static"),)):
+        plan = build_selection_plan(candidates, selected, focus, F(12), observations=observations + extra)
+        assert [s.view_id for s in plan.segments] == ["right"]
