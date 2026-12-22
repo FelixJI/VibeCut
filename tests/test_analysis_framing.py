@@ -136,3 +136,29 @@ def test_rejected_first_anchor_preserves_later_evidence_in_same_interval():
     assert plan.status == "complete"
     assert [(s.cut_in_rel, s.cut_out_rel) for s in plan.segments] == [(8, 12)]
     assert [e.img_id for e in plan.segments[0].evidence] == ["left-11"]
+
+
+def test_repeated_windows_are_not_independent_time_support():
+    from vibecut.analysis.framing import recurring_views
+
+    observations = (sample("burst", 1, "primary"), sample("burst", 2, "primary"),
+                    sample("other", 6, "primary"), sample("other", 12, "primary"),
+                    sample("burst", 12, "partial"), sample("other", 20, "primary"))
+    candidates = (window("a", "burst"), window("b", "burst", 1), window("c", "other", 4),
+                  window("d", "other", 10), window("e", "burst", 10))
+    assert recurring_views(candidates, observations, F(4)) == {"other"}
+    assert not recurring_views(candidates, observations, F(8))
+
+
+def test_recurring_person_composition_breaks_close_scores_only():
+    from vibecut.analysis.focus import parse_focus
+    from vibecut.analysis.select import build_selection_plan
+
+    candidates = (window("a", "burst"), window("b", "other", 4), window("c", "other", 12))
+    observations = (sample("burst", 1, "primary"), sample("other", 6, "primary"), sample("other", 14, "primary"))
+    focus = parse_focus("人物", priority="person", target_duration_s=F(4))
+    for score, expected in ((0.9, "other"), (0.4, "burst")):
+        selected = (ModelSelection("a", True, .95, .85, "a", img_ids=("burst-1",), times_rel=(F(1),)),
+                    ModelSelection("b", True, score, .8, "b", img_ids=("other-6",), times_rel=(F(6),)))
+        plan = build_selection_plan(candidates, selected, focus, F(16), observations=observations)
+        assert [s.view_id for s in plan.segments] == [expected]

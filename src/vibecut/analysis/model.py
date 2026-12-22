@@ -45,8 +45,8 @@ from vibecut.analysis.errors import (
 from vibecut.analysis.plan import MeteringReport, ModelSelection, Observation
 
 OBSERVE_PROMPT_VERSION = "observe-v3-person-framing"
-SELECT_PROMPT_VERSION = "select-v6-same-time-framing"
-SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v5"
+SELECT_PROMPT_VERSION = "select-v7-distinct-times"
+SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v6"
 
 _CHAT_PATH = "/v1/chat/completions"
 _OOM_MESSAGE = re.compile(r"\b(?:oom|out of memory|not enough memory)\b")
@@ -399,6 +399,10 @@ class ModelClient:
             )
         elif focus_payload.get("priority") == "person":
             ranking = (
+                "先遍历全部时段。每个不同的、符合重点的时段各返回一个最佳候选，由应用决定最终时长。"
+                "重复的 img_id 不增加置信度，不要用同一动作的重叠窗口占满名额。"
+                "recurring_view 表示该机位在相隔至少目标时长的时刻都有清晰人物构图，"
+                "相近时优先考虑，但不代表同一人物或中间持续可见。只依据本窗口证据判定相关性。"
                 "先比较同一 time_rel 的不同机位，优先保留构图完整、动作清晰的 primary。"
                 "partial 仅有局部，secondary 为次要人物，absent 未见人物，unknown 需根据描述判断。"
                 "同一时刻只选最合适的机位，禁止用其他方向的证据支持当前构图。"
@@ -409,8 +413,10 @@ class ModelClient:
                 "按同一尺度比较候选；时长有限时，应用优先保留两者乘积大的候选。"
                 "只引用支撑该判断的图像；一个清楚的瞬间即可支持短动作，多个时刻的观察才支持持续性。"
             )
+        instruction = ("只返回符合重点的候选。" if focus_payload.get("priority") == "person"
+                       else "只返回符合重点且足够覆盖目标时长的少量候选，不逐一评分所有候选。")
         text = (
-            f"只返回符合重点且足够覆盖目标时长的少量候选，不逐一评分所有候选。{ranking}"
+            f"{instruction}{ranking}"
             "selections 中每项表示选中；img_ids 必须来自该候选的 observed。"
             "时间/视角由应用从图像证据派生，禁止输出 bbox 或时间；reason 用一句短语。"
             "没有匹配才返回空 selections。只输出 JSON。\n重点："

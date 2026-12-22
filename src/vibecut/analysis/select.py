@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from vibecut.analysis.focus import FocusSpec
-from vibecut.analysis.framing import valid_person_cut
+from vibecut.analysis.framing import recurring_views, valid_person_cut
 from vibecut.analysis.plan import CandidateWindow, EvidenceRef, ModelSelection, Observation, SegmentDraft, SelectionPlan
 
 
@@ -76,7 +76,15 @@ def build_selection_plan(
     chosen = []
     total = Fraction(0)
     target = focus.target_duration_s
-    for group in sorted(groups, key=lambda g: -max(s.weight for _, s in g["items"])):
+    repeated = recurring_views(candidates, observations, target) if focus.priority == "person" else set()
+
+    def group_weight(group):
+        # Bound the preference to close scores. A rare, strongly relevant
+        # action still wins. Never add a selection or alter the reported scores.
+        weight = max(s.weight for _, s in group["items"])
+        return weight * (1.15 if group["items"][0][0].view_id in repeated else 1.0)
+
+    for group in sorted(groups, key=group_weight, reverse=True):
         intervals = [(group["start"], group["end"])]
         # Remove already consumed source intervals, including alternative views.
         for used_start, used_end, *_ in chosen:

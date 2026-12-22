@@ -75,6 +75,20 @@ def person_candidates(
     return tuple(sorted(result, key=lambda c: (c.start_rel, c.view_id)))
 
 
+def recurring_views(candidates, observations, separation: Fraction) -> set[str]:
+    """Repeated framing is a weak prior, never evidence for a different cut."""
+    times: dict[str, set[Fraction]] = {}
+    for candidate in candidates:
+        samples = [o for o in observations if o.view_id == candidate.view_id
+                   and candidate.start_rel <= o.time_rel < candidate.end_rel]
+        if any(o.person_framing == "partial" for o in samples):
+            continue
+        times.setdefault(candidate.view_id, set()).update(
+            o.time_rel for o in samples if o.person_framing == "primary"
+        )
+    return {view for view, points in times.items() if points and max(points) - min(points) >= separation}
+
+
 def person_samples(
     candidate: CandidateWindow, observations: dict[tuple[str, Fraction], Observation], top: list[Observation],
 ) -> list[Observation]:
