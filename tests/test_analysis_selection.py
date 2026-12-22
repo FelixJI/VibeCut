@@ -177,3 +177,26 @@ def test_merged_windows_keep_the_anchor_image_that_decided_the_segment():
         ("c1", "c1.image", Fraction(2)), ("c2", "c2.image", Fraction(3)),
         ("c3", "c3.image", Fraction(4)), ("c5", "c5.image", Fraction(6))]
     assert all(seg.cut_in_rel <= e.time_rel < seg.cut_out_rel for e in seg.evidence)
+
+
+def test_short_scenery_can_use_overlapping_same_view_across_interleaved_views():
+    cands = (_cand("first", 0, 2), _cand("best", 0.75, 2.75, "eq-030"),
+             _cand("last", 1.5, 3.5))
+    sels = (_sel("first", 0.8), _sel("best", 1), _sel("last", 0.9))
+    focus = parse_focus("风景", priority="scenery", target_duration_s=Fraction(4))
+    plan = build_selection_plan(cands, sels, focus, Fraction(4))
+    assert plan.status == "complete"
+    assert plan.total_duration_s == Fraction(7, 2)
+    segment, = plan.segments
+    assert segment.view_id == "eq+030"
+    assert [e.candidate_id for e in segment.evidence] == ["first", "last"]
+
+
+def test_short_scenery_never_bridges_a_gap_or_a_change_of_source():
+    focus = parse_focus("风景", priority="scenery", target_duration_s=Fraction(4))
+    for last in (_cand("gap", 2.25, 3.5), _cand("other", 1.5, 3.5, source_id="v1:def")):
+        cands = (_cand("first", 0, 2), _cand("best", 0.75, 2.75, "eq-030"), last)
+        sels = (_sel("first", 0.8), _sel("best", 1), _sel(last.candidate_id, 0.9))
+        plan = build_selection_plan(cands, sels, focus, Fraction(4))
+        assert plan.status == "short"
+        assert plan.total_duration_s == 2

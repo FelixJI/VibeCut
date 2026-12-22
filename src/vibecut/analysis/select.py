@@ -42,6 +42,19 @@ def _clip_window(center: Fraction, length: Fraction, duration: Fraction) -> tupl
     return start, end
 
 
+def _merge_selected(items):
+    groups = []
+    for cand, sel in items:
+        if (groups and cand.start_rel <= groups[-1]["end"]
+                and cand.source_id == groups[-1]["items"][0][0].source_id
+                and cand.view_id == groups[-1]["items"][0][0].view_id):
+            groups[-1]["end"] = max(groups[-1]["end"], cand.end_rel)
+            groups[-1]["items"].append((cand, sel))
+        else:
+            groups.append({"start": cand.start_rel, "end": cand.end_rel, "items": [(cand, sel)]})
+    return groups
+
+
 def build_selection_plan(
     candidates: tuple[CandidateWindow, ...],
     selections: tuple[ModelSelection, ...],
@@ -63,15 +76,7 @@ def build_selection_plan(
             continue
         items.append((cand, sel))
     items.sort(key=lambda item: (item[0].start_rel, item[0].end_rel))
-    groups = []
-    for cand, sel in items:
-        if (groups and cand.start_rel <= groups[-1]["end"]
-                and cand.source_id == groups[-1]["items"][0][0].source_id
-                and cand.view_id == groups[-1]["items"][0][0].view_id):
-            groups[-1]["end"] = max(groups[-1]["end"], cand.end_rel)
-            groups[-1]["items"].append((cand, sel))
-        else:
-            groups.append({"start": cand.start_rel, "end": cand.end_rel, "items": [(cand, sel)]})
+    groups = _merge_selected(items)
 
     chosen = []
     total = Fraction(0)
@@ -96,9 +101,9 @@ def build_selection_plan(
         stability = (quality + coverage) / 2
         return score * float((1 + stability) / 2)
 
-    def available_cuts(group, remaining):
+    def available_cuts(group, remaining, occupied):
         intervals = [(group["start"], group["end"])]
-        for used_start, used_end, *_ in chosen:
+        for used_start, used_end, *_ in occupied:
             intervals = [(lo, hi) for start, end in intervals
                          for lo, hi in ((start, min(end, used_start)), (max(start, used_end), end)) if lo < hi]
         evidence = [(c, s, iid, t) for c, s in group["items"] for iid, t in zip(s.img_ids, s.times_rel)]
@@ -144,7 +149,7 @@ def build_selection_plan(
         options = []
         for group in groups:
             group_score = max(s.weight for _, s in group["items"])
-            for full, cut in available_cuts(group, remaining):
+            for full, cut in available_cuts(group, remaining, chosen):
                 start, end, anchor, selected, _ = cut
                 score = (person_weight(start, end, anchor, selected)
                          if focus.priority == "person" else group_score)
@@ -154,6 +159,22 @@ def build_selection_plan(
         _, best = max(options, key=lambda option: option[0])
         chosen.append(best)
         total += best[1] - best[0]
+
+    # A high-scoring middle cut can strand two unusably short tails.
+    # Only rescue a short scenery plan when one continuous, selected view
+    # meets the original budget. Other views may interleave in time order.
+    if focus.priority == "scenery" and target - total > params.tolerance_s and params.max_segments > 0:
+        by_view = sorted(items, key=lambda item: (item[0].source_id, item[0].view_id))
+        alternatives = (
+            cut
+            for group in _merge_selected(by_view)
+            for _, cut in available_cuts(group, target, ())
+            if target - (cut[1] - cut[0]) <= params.tolerance_s
+        )
+        replacement = max(alternatives, key=lambda cut: cut[3].weight, default=None)
+        if replacement is not None:
+            chosen = [replacement]
+            total = replacement[1] - replacement[0]
 
     segments = []
     for index, (start, end, anchor, selected, refs) in enumerate(sorted(chosen, key=lambda item: item[0])):
