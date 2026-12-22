@@ -150,15 +150,50 @@ def test_repeated_windows_are_not_independent_time_support():
     assert not recurring_views(candidates, observations, F(8))
 
 
-def test_recurring_person_composition_breaks_close_scores_only():
+def test_recurring_person_composition_is_bounded_and_does_not_override_action_focus():
     from vibecut.analysis.focus import parse_focus
     from vibecut.analysis.select import build_selection_plan
 
     candidates = (window("a", "burst"), window("b", "other", 4), window("c", "other", 12))
     observations = (sample("burst", 1, "primary"), sample("other", 6, "primary"), sample("other", 14, "primary"))
     focus = parse_focus("人物", priority="person", target_duration_s=F(4))
-    for score, expected in ((0.9, "other"), (0.4, "burst")):
+    for score, expected in ((0.9, "other"), (0.65, "other"), (0.4, "burst")):
         selected = (ModelSelection("a", True, .95, .85, "a", img_ids=("burst-1",), times_rel=(F(1),)),
                     ModelSelection("b", True, score, .8, "b", img_ids=("other-6",), times_rel=(F(6),)))
         plan = build_selection_plan(candidates, selected, focus, F(16), observations=observations)
         assert [s.view_id for s in plan.segments] == [expected]
+        action = parse_focus("人物跳跃动作", priority="person", target_duration_s=F(4))
+        plan = build_selection_plan(candidates, selected, action, F(16), observations=observations)
+        assert [s.view_id for s in plan.segments] == ["burst"]
+
+
+def test_invalid_top_anchor_cannot_lend_its_rank_to_a_low_score():
+    from vibecut.analysis.focus import parse_focus
+    from vibecut.analysis.select import build_selection_plan
+
+    candidates = (window("a", "left"), window("b", "left", 4), window("c", "right", 12))
+    observations = (sample("left", 1, "primary"), sample("left", 2, "partial"),
+                    sample("left", 5, "primary"), sample("right", 14, "primary"))
+    selected = tuple(ModelSelection(key, True, weight, 1, key, img_ids=(o.img_id,), times_rel=(o.time_rel,))
+                     for key, weight, o in (("a", 1, observations[0]), ("b", .1, observations[2]),
+                                           ("c", .9, observations[3])))
+    focus = parse_focus("人物", priority="person", target_duration_s=F(4))
+    plan = build_selection_plan(candidates, selected, focus, F(16), observations=observations)
+    assert [s.view_id for s in plan.segments] == ["right"]
+
+
+def test_partial_before_anchor_allows_safe_shorter_take():
+    from dataclasses import replace
+
+    from vibecut.analysis.focus import parse_focus
+    from vibecut.analysis.select import build_selection_plan
+
+    candidate = replace(window("one", "left"), end_rel=F(12))
+    observations = (sample("left", 2, "partial"), sample("left", 10, "primary"))
+    selected = ModelSelection("one", True, 1, 1, "one", img_ids=("left-10",), times_rel=(F(10),))
+    focus = parse_focus("人物", priority="person", target_duration_s=F(12))
+    plan = build_selection_plan((candidate,), (selected,), focus, F(12), observations=observations)
+    assert plan.status == "short"
+    segment, = plan.segments
+    assert 2 < segment.cut_in_rel <= 10 < segment.cut_out_rel <= 12
+    assert segment.evidence[0].img_id == "left-10"

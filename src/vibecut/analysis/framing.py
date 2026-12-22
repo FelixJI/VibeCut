@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from fractions import Fraction
 
+from vibecut.analysis.focus import FocusSpec
 from vibecut.analysis.plan import CandidateWindow, ModelSelection, Observation
 
 
@@ -73,6 +74,12 @@ def person_candidates(
             weak.discard(i)
             break
     return tuple(sorted(result, key=lambda c: (c.start_rel, c.view_id)))
+
+
+def compare_person_moments(focus: FocusSpec, duration: Fraction) -> bool:
+    """Avoid a recurrence preference for short sources or specific action requests."""
+    return (focus.priority == "person" and duration > focus.target_duration_s
+            and not (focus.action_weight or focus.include_terms or focus.exclude_terms))
 
 
 def recurring_views(candidates, observations, separation: Fraction) -> set[str]:

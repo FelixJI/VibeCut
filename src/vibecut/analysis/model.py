@@ -45,8 +45,8 @@ from vibecut.analysis.errors import (
 from vibecut.analysis.plan import MeteringReport, ModelSelection, Observation
 
 OBSERVE_PROMPT_VERSION = "observe-v3-person-framing"
-SELECT_PROMPT_VERSION = "select-v7-distinct-times"
-SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v6"
+SELECT_PROMPT_VERSION = "select-v8-distinct-times"
+SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v7"
 
 _CHAT_PATH = "/v1/chat/completions"
 _OOM_MESSAGE = re.compile(r"\b(?:oom|out of memory|not enough memory)\b")
@@ -388,6 +388,9 @@ class ModelClient:
         """Select from *provided* candidates only (text-only, images seen before)."""
         evidence = {c["candidate_id"]: {o["img_id"]: Fraction(o["time_rel"]) for o in c.get("observed", [])}
                     for c in candidates_payload if c["candidate_id"] in candidate_windows}
+        compare_times = focus_payload.get("priority") == "person" and any(
+            "recurring_view" in item for item in candidates_payload
+        )
         ranking = ""
         if focus_payload.get("priority") == "scenery":
             ranking = (
@@ -398,11 +401,13 @@ class ModelClient:
                 "同视角多个时刻的一致观察可支撑持续性，单次清晰观察也能支撑短暂景物，不要推测未观察到的内容。"
             )
         elif focus_payload.get("priority") == "person":
-            ranking = (
+            timing = (
                 "先遍历全部时段。每个不同的、符合重点的时段各返回一个最佳候选，由应用决定最终时长。"
                 "重复的 img_id 不增加置信度，不要用同一动作的重叠窗口占满名额。"
                 "recurring_view 表示该机位在相隔至少目标时长的时刻都有清晰人物构图，"
                 "相近时优先考虑，但不代表同一人物或中间持续可见。只依据本窗口证据判定相关性。"
+            ) if compare_times else ""
+            ranking = timing + (
                 "先比较同一 time_rel 的不同机位，优先保留构图完整、动作清晰的 primary。"
                 "partial 仅有局部，secondary 为次要人物，absent 未见人物，unknown 需根据描述判断。"
                 "同一时刻只选最合适的机位，禁止用其他方向的证据支持当前构图。"
@@ -413,7 +418,7 @@ class ModelClient:
                 "按同一尺度比较候选；时长有限时，应用优先保留两者乘积大的候选。"
                 "只引用支撑该判断的图像；一个清楚的瞬间即可支持短动作，多个时刻的观察才支持持续性。"
             )
-        instruction = ("只返回符合重点的候选。" if focus_payload.get("priority") == "person"
+        instruction = ("只返回符合重点的候选。" if compare_times
                        else "只返回符合重点且足够覆盖目标时长的少量候选，不逐一评分所有候选。")
         text = (
             f"{instruction}{ranking}"

@@ -31,7 +31,7 @@ from typing import Optional
 
 from vibecut.analysis import cachekeys
 from vibecut.analysis.candidates import discover_candidates
-from vibecut.analysis.framing import person_candidates, person_samples, recurring_views
+from vibecut.analysis.framing import compare_person_moments, person_candidates, person_samples, recurring_views
 from vibecut.analysis.errors import AIUnavailableError, AnalysisError, BudgetExhaustedError, ExtractionError, ModelCancelledError, SourceUnavailableError
 from vibecut.analysis.features import compute_features, features_from_json, features_to_json
 from vibecut.analysis.focus import FocusSpec
@@ -480,7 +480,7 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
                             "message": "没有同一机位的清晰人物构图证据，请人工复核候选。"})
         plan = build_selection_plan(candidates, (), focus, sampling.duration_s, selection_params)
         return replace(plan, shortfall_reason=diagnostics[-1]["message"]), diagnostics
-    if focus.priority == "person":
+    if compare_person_moments(focus, sampling.duration_s):
         repeated = recurring_views(candidates, observations, focus.target_duration_s)
         # Show distinct evidence first. Keep overlapping alternatives for trimming.
         seen = set()
