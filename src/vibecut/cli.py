@@ -126,6 +126,13 @@ def _build_parser() -> argparse.ArgumentParser:
                       help="模型未加载时允许首个推理请求触发 JIT 加载（需显式授权 GPU 窗口；默认拒绝无人值守加载）")
     p_an.add_argument("--out", type=Path, default=None,
                       help="把完整 JSON 写入一个新文件（原子写入，绝不覆盖已有文件）")
+    p_cast = sub.add_parser("cast-candidates", help="experiment: infer recurring subjects from local perspective images")
+    p_cast.add_argument("manifest", type=Path, help="verified image and window manifest")
+    p_cast.add_argument("output", type=Path, help="new candidate evidence JSON")
+    p_cast.add_argument("--yunet", required=True, type=Path, help="local YuNet ONNX file")
+    p_cast.add_argument("--sface", required=True, type=Path, help="local SFace ONNX file")
+    p_cast.add_argument("--same-threshold", type=float, default=0.50)
+    p_cast.add_argument("--different-threshold", type=float, default=0.363)
     p_x6 = sub.add_parser("add-x6", help="normalize one X6 INSV through a locally installed Media SDK")
     p_x6.add_argument("project", type=Path)
     p_x6.add_argument("input", type=Path)
@@ -542,6 +549,21 @@ def _write_result_noclobber(out: Path, payload: dict, *, before_publish: Callabl
             print(f"warning: could not remove temporary file {tmp}: {exc}", file=sys.stderr)
 
 
+def _cmd_cast_candidates(args: argparse.Namespace) -> int:
+    from vibecut.analysis.cast_experiment import run_cast_experiment
+
+    if args.output.exists():
+        print(f"error: output already exists (never overwritten): {args.output}", file=sys.stderr)
+        return EXIT_CONFLICT
+    result = run_cast_experiment(args.manifest, args.yunet, args.sface,
+                                 same_threshold=args.same_threshold, different_threshold=args.different_threshold)
+    if not _write_result_noclobber(args.output, result):
+        print(f"error: output already exists (never overwritten): {args.output}", file=sys.stderr)
+        return EXIT_CONFLICT
+    print(f"Cast candidates: {len(result['candidates'])}; unresolved matches: {len(result['unresolved'])}")
+    return EXIT_OK
+
+
 def _cmd_analyze(args: argparse.Namespace) -> int:
     import threading
 
@@ -753,6 +775,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "add-x6": _cmd_add_x6,
         "export": _cmd_export,
         "analyze": _cmd_analyze,
+        "cast-candidates": _cmd_cast_candidates,
         "track-subject": _cmd_track_subject,
         "render-sequence": _cmd_sequence,
     }

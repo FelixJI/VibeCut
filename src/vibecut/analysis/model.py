@@ -44,9 +44,9 @@ from vibecut.analysis.errors import (
 )
 from vibecut.analysis.plan import MeteringReport, ModelSelection, Observation
 
-OBSERVE_PROMPT_VERSION = "observe-v1"
-SELECT_PROMPT_VERSION = "select-v3-image-evidence"
-SELECTION_ALGORITHM_VERSION = "consume-evidenced-union-v2"
+OBSERVE_PROMPT_VERSION = "observe-v3-person-framing"
+SELECT_PROMPT_VERSION = "select-v9-stable-moments"
+SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v10"
 
 _CHAT_PATH = "/v1/chat/completions"
 _OOM_MESSAGE = re.compile(r"\b(?:oom|out of memory|not enough memory)\b")
@@ -64,12 +64,16 @@ OBSERVE_RESPONSE_SCHEMA = _obj(
             "items": _obj(
                 {
                     "img_id": {"type": "string"},
-                    "subjects": {"type": "array", "items": {"type": "string"}},
-                    "scene": {"type": "string"},
+                    "subjects": {
+                        "type": "array", "maxItems": validate.MAX_SUBJECTS,
+                        "items": {"type": "string", "minLength": 1, "maxLength": validate.MAX_SUBJECT_LEN},
+                    },
+                    "scene": {"type": "string", "minLength": 1, "maxLength": validate.MAX_SCENE_LEN},
                     "quality": {"type": "string", "enum": ["good", "acceptable", "poor"]},
+                    "person_framing": {"type": "string", "enum": list(validate.PERSON_FRAMING_VALUES)},
                     "motion_hint": {"type": "string", "enum": ["static", "slight", "strong"]},
                 },
-                ["img_id", "subjects", "scene", "quality", "motion_hint"],
+                ["img_id", "subjects", "scene", "quality", "motion_hint", "person_framing"],
             ),
         }
     },
@@ -348,7 +352,12 @@ class ModelClient:
             "你是360°全景视频的视觉观察器。下面按顺序给出图像，其 img_id 依次为："
             + ", ".join(img_ids)
             + "。对每张图像输出一条观察：可见主体(subjects)、场景(scene)、画质(quality)、"
-              "画面内运动迹象(motion_hint)。只能使用上面列出的 img_id，不得虚构；"
+              "画面内运动迹象(motion_hint)、人物构图(person_framing)。逐图判断："
+              "primary 表示人物为清晰主体且关键面部或动作完整入镜，清晰背影也可；"
+              "partial 表示边缘裁掉主体关键部分或仅见人体局部；secondary 表示人物仅在背景或次要位置；"
+              "absent 表示未见人物；证据不足为 unknown。不要借用其他图中的内容。只能使用上面列出的 img_id，不得虚构；"
+              f"subjects 最多 {validate.MAX_SUBJECTS} 项，每项用不超过 {validate.MAX_SUBJECT_LEN} 个字符的短语，"
+              f"没有可见主体时用空列表。scene 用不超过 {validate.MAX_SCENE_LEN} 个字符的非空短句。"
               "文本中不要出现 URL、路径或命令。仅输出 JSON。"
         )
         content: list[dict] = [{"type": "text", "text": text}]
@@ -379,8 +388,46 @@ class ModelClient:
         """Select from *provided* candidates only (text-only, images seen before)."""
         evidence = {c["candidate_id"]: {o["img_id"]: Fraction(o["time_rel"]) for o in c.get("observed", [])}
                     for c in candidates_payload if c["candidate_id"] in candidate_windows}
+        compare_times = focus_payload.get("priority") == "person" and any(
+            "recurring_view" in item for item in candidates_payload
+        )
+        ranking = ""
+        if focus_payload.get("priority") == "scenery":
+            ranking = (
+                "先比较各候选的 observed，找出环境、空间或景物清晰且构成画面主体的视角。"
+                "人物经过不妨碍环境成为主体，仅有背景描述也不足以判定环境是主体。"
+                "relevance 表示画面符合用户具体取景重点的程度，confidence 表示引用的观察对该判断的支撑程度。"
+                "时长有限时优先保留两者乘积大的候选，给不同候选评分时使用同一尺度。"
+                "同视角多个时刻的一致观察可支撑持续性，单次清晰观察也能支撑短暂景物，不要推测未观察到的内容。"
+            )
+        elif focus_payload.get("priority") == "person":
+            timing = (
+                "先遍历全部时段。每个不同的、符合重点的时段各返回一个最佳候选，由应用决定最终时长。"
+                "重复的 img_id 不增加置信度，不要用同一动作的重叠窗口占满名额。"
+                "recurring_view 表示该机位在相隔至少目标时长的时刻都有清晰人物构图，"
+                "相近时优先考虑，但不代表同一人物或中间持续可见。只依据本窗口证据判定相关性。"
+            ) if compare_times else ""
+            if compare_times and any("stable_span_s" in o for c in candidates_payload for o in c["observed"]):
+                timing += (
+                    "stable_span_s 是该图前后同机位连续优质、静稳人物主体样本的时间跨度。"
+                    "逐时段比较机位，优先保留主体清晰、稳定跨度长的构图，不要因列表靠后漏选。"
+                    "跨度只作排序参考，不能据此推断帧间内容或引用窗口外的图像。"
+                )
+            ranking = timing + (
+                "先比较同一 time_rel 的不同机位，优先保留构图完整、动作清晰的 primary。"
+                "partial 仅有局部，secondary 为次要人物，absent 未见人物，unknown 需根据描述判断。"
+                "同一时刻只选最合适的机位，禁止用其他方向的证据支持当前构图。"
+                "逐个比较候选的 observed：哪些观察直接表明画面以清晰可辨的人物或其动作为主体，符合用户的具体重点？"
+                "远处路人、背景中的人或海报上的人物仅说明画面有人物元素；主体不明时保留不确定性。"
+                "清楚的背影、姿态或动作也能支持人物取景，无须看见或检测到面孔。"
+                "relevance 表示与用户具体重点的匹配程度，confidence 表示引用的观察直接支撑该判断的程度。"
+                "按同一尺度比较候选；时长有限时，应用优先保留两者乘积大的候选。"
+                "只引用支撑该判断的图像；一个清楚的瞬间即可支持短动作，多个时刻的观察才支持持续性。"
+            )
+        instruction = ("只返回符合重点的候选。" if compare_times
+                       else "只返回符合重点且足够覆盖目标时长的少量候选，不逐一评分所有候选。")
         text = (
-            "只返回符合重点且足够覆盖目标时长的少量候选，不逐一评分所有候选。"
+            f"{instruction}{ranking}"
             "selections 中每项表示选中；img_ids 必须来自该候选的 observed。"
             "时间/视角由应用从图像证据派生，禁止输出 bbox 或时间；reason 用一句短语。"
             "没有匹配才返回空 selections。只输出 JSON。\n重点："

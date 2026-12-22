@@ -24,19 +24,20 @@ import math
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Optional
 
 from vibecut.analysis import cachekeys
 from vibecut.analysis.candidates import discover_candidates
+from vibecut.analysis.framing import compare_person_moments, person_candidates, person_samples, recurring_views, stable_person_spans
 from vibecut.analysis.errors import AIUnavailableError, AnalysisError, BudgetExhaustedError, ExtractionError, ModelCancelledError, SourceUnavailableError
 from vibecut.analysis.features import compute_features, features_from_json, features_to_json
 from vibecut.analysis.focus import FocusSpec
 from vibecut.analysis.model import ModelClient
 from vibecut.analysis.plan import ANALYSIS_SCHEMA_VERSION, AnalysisResult, CandidateWindow, MeteringReport, Observation, SelectionPlan
-from vibecut.analysis.sampling import plan_sampling
+from vibecut.analysis.sampling import SamplingPlan, plan_sampling
 from vibecut.analysis.select import SelectionParams, build_selection_plan
 from vibecut.analysis.transport import LoopbackTransport, validate_endpoint
 from vibecut.core.cache import Cache
@@ -130,8 +131,19 @@ def analyze(
     cancel_event: Optional[threading.Event] = None,
     transport=None,
     selection_params: SelectionParams | None = None,
+    sampling_plan: SamplingPlan | None = None,
 ) -> AnalysisResult:
-    """Run the full bounded analysis; returns a result object, never raises."""
+    """Run the full bounded analysis; returns a result object, never raises.
+
+    ``sampling_plan`` is the explicit experiment-A path (issue #12): a
+    precomputed :class:`SamplingPlan` (e.g. from
+    :func:`plan_sampling_with_nominations`) replaces the default uniform
+    planner *only* as the observation-point layout. It is validated against
+    the verified source duration, the asset's real displayed-frame grid and
+    the effective request/view/size budgets, and runs through exactly the
+    same asset, probe and source-content checks. ``None`` keeps the default
+    flow and its cache identities byte-for-byte.
+    """
     cancel_event = cancel_event or threading.Event()
     metering = MeteringReport(budget=config.budget_json())
     diagnostics: list[dict] = []
@@ -178,12 +190,25 @@ def analyze(
                                               timeout_s=min(30.0, config.ffmpeg_timeout_s))
 
         from vibecut.analysis.views import default_view_set
-        batches_per_sample = (len(default_view_set()) + config.max_images_per_request - 1) // config.max_images_per_request
-        # Redistribute affordable samples across the whole source, reserving selection + one repair.
-        effective_samples = min(config.samples, max(1, (config.max_model_requests - 2) // batches_per_sample))
-        sampling = plan_sampling(duration, samples=effective_samples, views=tuple(
-            replace(v, width=config.image_width, height=config.image_height) for v in default_view_set()
-        ), verified_fps=asset_timing.fps)
+        if sampling_plan is None:
+            batches_per_sample = (len(default_view_set()) + config.max_images_per_request - 1) // config.max_images_per_request
+            # Redistribute affordable samples across the whole source, reserving selection + one repair.
+            effective_samples = min(config.samples, max(1, (config.max_model_requests - 2) // batches_per_sample))
+            sampling = plan_sampling(duration, samples=effective_samples, views=tuple(
+                replace(v, width=config.image_width, height=config.image_height) for v in default_view_set()
+            ), verified_fps=asset_timing.fps)
+        else:
+            # Experiment A: the explicit plan only chooses observation points; it never
+            # bypasses the asset / probe / source-content checks performed above.
+            sampling = _validate_explicit_plan(sampling_plan, duration=duration, fps=asset_timing.fps, config=config)
+            metering.budget["sampling_plan"] = "explicit"
+            metering.budget["feature_binning"] = sampling.feature_binning
+            metering.budget["observation_views"] = [view.to_json() for view in sampling.views]
+        selection_params = selection_params or SelectionParams()
+        metering.budget["selection_params"] = {
+            name: str(value) if isinstance(value, Fraction) else value
+            for name, value in asdict(selection_params).items()
+        }
         metering.budget["effective_samples"] = len(sampling.times)
 
         with _StageTimer(metering, "cheap-features"):
@@ -192,6 +217,11 @@ def analyze(
         candidates = discover_candidates(
             features, sampling, source_id=source.source_id, max_candidates=config.max_candidates,
         )
+        if sampling_plan is not None:
+            # Experiment A only: candidate windows are closed onto the verified displayed-frame
+            # grid (ceil of both edges), which keeps exactly the same on-grid samples inside
+            # [start, end) while making the window edges real frame boundaries.
+            candidates = _align_candidates_to_frames(candidates, asset_timing.fps, sampling.duration_s)
 
         transport = transport or LoopbackTransport(config.endpoint, request_timeout_s=config.model_timeout_s)
         client = ModelClient(
@@ -217,6 +247,9 @@ def analyze(
             observations, partial_reason = _observe(
                 source, asset, tools, cache, client, config, sampling, metering, cancel_event, observations, asset_timing,
             )
+
+        if focus.priority == "person":
+            candidates = person_candidates(candidates, observations, max_candidates=config.max_candidates)
 
         with _StageTimer(metering, "select"):
             plan, select_diagnostics = _select(
@@ -268,6 +301,47 @@ def analyze(
 # -- stage helpers -----------------------------------------------------------
 
 
+def _validate_explicit_plan(plan, *, duration: Fraction, fps: Fraction, config: AnalysisConfig) -> SamplingPlan:
+    """Gate an experiment-A plan against the *verified* source and real budgets."""
+    if not isinstance(plan, SamplingPlan):
+        raise ExtractionError("explicit sampling plan must be a SamplingPlan")
+    if plan.duration_s != duration:
+        raise ExtractionError("explicit sampling plan duration does not match the verified source duration")
+    if not 1 <= len(plan.times) <= config.samples:
+        raise ExtractionError(f"explicit sampling plan exceeds the configured sample budget of {config.samples}")
+    from vibecut.analysis.views import default_view_set, equatorial_views
+
+    if len(plan.views) > len(default_view_set()) or len({view.view_id for view in plan.views}) != len(plan.views):
+        raise ExtractionError("explicit sampling plan needs unique view IDs within the default view count")
+    try:
+        plan.frame_indices(fps)  # every sample must be a displayed frame of the verified asset
+    except ValueError as exc:
+        raise ExtractionError(f"explicit sampling plan is off the verified frame grid: {exc}") from exc
+    for v in plan.views:
+        if not (0 < v.width <= config.image_width and 0 < v.height <= config.image_height):
+            raise ExtractionError(f"explicit sampling plan view {v.view_id} exceeds the configured image size budget")
+    batches_per_sample = (len(plan.views) + config.max_images_per_request - 1) // config.max_images_per_request
+    if not equatorial_views(plan.views):
+        raise ExtractionError("explicit sampling plan requires an equatorial view")
+    needed = len(plan.times) * batches_per_sample + 2  # selection + one repair, as in the default flow
+    if needed > config.max_model_requests:
+        raise BudgetExhaustedError(
+            f"explicit sampling plan needs {needed} model requests, budget is {config.max_model_requests}")
+    return plan
+
+
+def _align_candidates_to_frames(candidates, fps: Fraction, duration: Fraction):
+    """Snap [start, end) windows up to displayed-frame edges (explicit plan path only)."""
+    fps = Fraction(fps)
+    out = []
+    for c in candidates:
+        start = Fraction(math.ceil(c.start_rel * fps)) / fps
+        end = min(Fraction(math.ceil(c.end_rel * fps)) / fps, duration)
+        if start < end:
+            out.append(replace(c, start_rel=start, end_rel=end))
+    return tuple(out)
+
+
 def _tool_identity(tools) -> str:
     return tools.identity()
 
@@ -302,6 +376,8 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
     from vibecut.analysis.errors import ValidationFailureError
     from vibecut.analysis.validate import observations_for_batch
 
+    image_sampling = sampling.identity()
+    image_sampling.pop("feature_binning", None)  # the JPEGs depend only on the sampling geometry and time
     hits = misses = 0
     partial_reason: Optional[str] = None
     out_dir = Path(tempfile.mkdtemp(prefix="vibecut-analysis-views-"))
@@ -317,7 +393,7 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                          for iid, _tt, v in img_metas]
                 key = cachekeys.observation_key(
                     source_fingerprint=source.content_fingerprint, asset_id=asset.asset_id,
-                    tool_identity=_tool_identity(tools), sampling_identity=sampling.identity(),
+                    tool_identity=_tool_identity(tools), sampling_identity=image_sampling,
                     model_id=client.model_id or "", batch=batch,
                     inference_parameters={"temperature": config.temperature, "max_tokens": client.max_tokens},
                 )
@@ -363,6 +439,21 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
     return observations, partial_reason
 
 
+def _candidate_observations(
+    candidate: CandidateWindow, observations: dict[tuple[str, Fraction], Observation],
+) -> list[Observation]:
+    """Use the first and last available same-view samples inside the half-open window."""
+    start, end = candidate.start_rel, candidate.end_rel
+    samples = sorted(
+        (o for (view, t), o in observations.items() if view == candidate.view_id and start <= t < end),
+        key=lambda o: o.time_rel,
+    )
+    if len(samples) > 2:
+        samples = [samples[0], samples[-1]]
+    # Preserve the selector's existing nearest-boundary-first presentation order.
+    return sorted(samples, key=lambda o: min(o.time_rel - start, end - o.time_rel))
+
+
 def _select(source, asset, cache, client, config, focus, candidates, observations, sampling, metering, cancel_event, selection_params):
     diagnostics: list[dict] = []
     obs_by_view_time: dict[tuple[str, Fraction], Observation] = {}
@@ -370,21 +461,48 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
         obs_by_view_time[(o.view_id, o.time_rel)] = o
 
     def summarize(c: CandidateWindow) -> dict:
-        near = sorted(
-            (o for (vid, _t), o in obs_by_view_time.items()
-             if vid == c.view_id and c.start_rel <= o.time_rel < c.end_rel),
-            key=lambda o: min(abs(o.time_rel - c.start_rel), abs(o.time_rel - c.end_rel)),
-        )
-        top = near[:2]
+        top = _candidate_observations(c, obs_by_view_time)
+        if focus.priority == "person":
+            top = person_samples(c, obs_by_view_time, top)
         return {
             "candidate_id": c.candidate_id, "view_id": c.view_id,
             "time_start_s": round(float(c.start_rel), 3), "time_end_s": round(float(c.end_rel), 3),
             "observed": [{"img_id": o.img_id, "time_rel": f"{o.time_rel.numerator}/{o.time_rel.denominator}",
-                          "subjects": list(o.subjects), "scene": o.scene, "quality": o.quality} for o in top],
+                          "subjects": list(o.subjects), "scene": o.scene, "quality": o.quality,
+                          **({"person_framing": o.person_framing or "unknown"} if focus.priority == "person" else {})}
+                         for o in top],
         }
 
     candidates_payload = [summarize(c) for c in candidates]
     candidates_payload = [c for c in candidates_payload if c["observed"]]
+    if focus.priority == "person" and not candidates_payload and observations:
+        diagnostics.append({"stage": "select", "code": "no-person-framing",
+                            "message": "没有同一机位的清晰人物构图证据，请人工复核候选。"})
+        plan = build_selection_plan(candidates, (), focus, sampling.duration_s, selection_params)
+        return replace(plan, shortfall_reason=diagnostics[-1]["message"]), diagnostics
+    if compare_person_moments(focus, sampling.duration_s):
+        repeated = recurring_views(candidates, observations, focus.target_duration_s)
+        spans = stable_person_spans(observations, focus.target_duration_s)
+        if not any(o["img_id"] in spans for item in candidates_payload for o in item["observed"]):
+            spans = {}
+        # Show distinct evidence first. Keep overlapping alternatives for trimming.
+        seen = set()
+        alternatives = []
+        distinct = []
+        for item in candidates_payload:
+            if spans:
+                for o in item["observed"]:
+                    o["stable_span_s"] = round(float(spans.get(o["img_id"], 0)), 3)
+            images = {o["img_id"] for o in item["observed"]}
+            item["recurring_view"] = item["view_id"] in repeated
+            (alternatives if images <= seen else distinct).append(item)
+            seen.update(images)
+
+        def priority(item):
+            span = max(spans.get(o["img_id"], 0) for o in item["observed"])
+            return not item["recurring_view"], -span
+
+        candidates_payload = sorted(distinct, key=priority) + alternatives
     grounded_ids = {c["candidate_id"] for c in candidates_payload}
     evidence = {c["candidate_id"]: {o["img_id"]: Fraction(o["time_rel"]) for o in c["observed"]} for c in candidates_payload}
     key = cachekeys.selection_key(
@@ -433,7 +551,10 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
 
     duration = sampling.duration_s
     plan = build_selection_plan(candidates, tuple(selections), focus, duration, selection_params,
-                                direction_of=direction_of)
+                                direction_of=direction_of, observations=observations)
+    if focus.priority == "person" and selections and not plan.segments:
+        diagnostics.append({"stage": "select", "code": "no-usable-person-cut",
+                            "message": "裁切后没有满足时长和人物构图要求的片段，请复核候选。"})
     return plan, diagnostics
 
 

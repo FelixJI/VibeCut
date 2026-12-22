@@ -20,7 +20,8 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from vibecut.analysis.focus import FocusSpec
-from vibecut.analysis.plan import CandidateWindow, EvidenceRef, ModelSelection, SegmentDraft, SelectionPlan
+from vibecut.analysis.framing import compare_person_moments, recurring_views, stable_person_spans, steady_person, valid_person_cut
+from vibecut.analysis.plan import CandidateWindow, EvidenceRef, ModelSelection, Observation, SegmentDraft, SelectionPlan
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,7 @@ def build_selection_plan(
     params: SelectionParams | None = None,
     *,
     direction_of=None,
+    observations: tuple[Observation, ...] | list[Observation] = (),
 ) -> SelectionPlan:
     params = params or SelectionParams()
     by_id = {c.candidate_id: c for c in candidates}
@@ -74,45 +76,84 @@ def build_selection_plan(
     chosen = []
     total = Fraction(0)
     target = focus.target_duration_s
-    for group in sorted(groups, key=lambda g: -max(s.weight for _, s in g["items"])):
+    compare = compare_person_moments(focus, duration_s)
+    repeated = recurring_views(candidates, observations, target) if compare else set()
+
+    def person_weight(start, end, anchor, selected):
+        # Give each retained sample equal weight, including interior samples
+        # not sent to the selector. Never transfer support from another view.
+        score = selected.weight * (2 if anchor.view_id in repeated else 1)
+        if not compare:
+            return score
+        inside = [o for o in observations if o.view_id == anchor.view_id and start <= o.time_rel < end]
+        if not inside:
+            return score / 2
+        # Only the retained half-open interval can establish stability. A
+        # single steady sample can support quality, but contributes no span.
+        spans = stable_person_spans(inside, target)
+        quality = int(all(steady_person(o) for o in inside))
+        coverage = sum(min(target, spans.get(o.img_id, Fraction(0))) for o in inside) / (target * len(inside))
+        stability = (quality + coverage) / 2
+        return score * float((1 + stability) / 2)
+
+    def available_cuts(group, remaining):
         intervals = [(group["start"], group["end"])]
-        # Remove already consumed source intervals, including alternative views.
         for used_start, used_end, *_ in chosen:
             intervals = [(lo, hi) for start, end in intervals
                          for lo, hi in ((start, min(end, used_start)), (max(start, used_end), end)) if lo < hi]
-        while intervals and len(chosen) < params.max_segments:
-            remaining = target - total
-            if remaining <= 0 or (total > 0 and remaining <= params.tolerance_s):
-                break
-            options = []
-            for index, (lo, hi) in enumerate(intervals):
-                for cand, sel in group["items"]:
-                    for iid, t in zip(sel.img_ids, sel.times_rel):
-                        if lo <= t < hi:
-                            options.append((sel.weight, index, cand, sel, iid, t))
-            if not options:
-                break  # no actual image supports another retained segment
-            _, index, anchor, selected, anchor_img, time_rel = max(options, key=lambda option: option[0])
-            lo, hi = intervals.pop(index)
+        evidence = [(c, s, iid, t) for c, s in group["items"] for iid, t in zip(s.img_ids, s.times_rel)]
+        for lo, hi in intervals:
             take = min(hi - lo, params.max_segment_s, remaining)
-            if take < min(params.min_take_s, duration_s):
-                continue
-            start, end = _clip_window(time_rel - lo, take, hi - lo)
-            start, end = start + lo, end + lo
-            refs = [(cand, sel, iid, t) for cand, sel in group["items"]
-                    if cand.view_id == anchor.view_id and cand.source_id == anchor.source_id
-                    for iid, t in zip(sel.img_ids, sel.times_rel) if start <= t < end]
-            if not refs:
-                continue
-            refs = refs[:4]
-            anchor_ref = (anchor, selected, anchor_img, time_rel)
-            if anchor_ref not in refs:
-                refs[-1] = anchor_ref
-            chosen.append((start, end, anchor, selected, refs))
-            total += end - start
-            intervals.extend((a, b) for a, b in ((lo, start), (end, hi)) if a < b)
-        if target - total <= params.tolerance_s and chosen:
+            for ref in evidence:
+                anchor, selected, _, t = ref
+                if not lo <= t < hi:
+                    continue
+                left, right = lo, hi
+                a, b = _clip_window(t - lo, take, hi - lo)
+                start, end = lo + a, lo + b
+                if focus.priority == "person" and any(
+                    o.view_id == anchor.view_id and o.person_framing == "partial"
+                    and start <= o.time_rel < end for o in observations
+                ):
+                    # A right boundary is exclusive. On the left use the midpoint
+                    # to the anchor so that the partial sample stays outside.
+                    for o in observations:
+                        if (o.view_id == anchor.view_id and o.person_framing == "partial"
+                                and lo <= o.time_rel < hi):
+                            if o.time_rel < t:
+                                left = max(left, (o.time_rel + t) / 2)
+                            else:
+                                right = min(right, o.time_rel)
+                    if t >= right:
+                        continue
+                    a, b = _clip_window(t - left, min(take, right - left), right - left)
+                    start, end = left + a, left + b
+                if end - start < min(params.min_take_s, duration_s):
+                    continue
+                refs = [item for item in evidence if start <= item[3] < end][:4]
+                if ref not in refs:
+                    refs[-1] = ref
+                if focus.priority == "person" and not valid_person_cut(anchor, start, end, refs, observations):
+                    continue
+                yield end - start == take, (start, end, anchor, selected, refs)
+
+    while len(chosen) < params.max_segments:
+        remaining = target - total
+        if remaining <= 0 or (chosen and remaining <= params.tolerance_s):
             break
+        options = []
+        for group in groups:
+            group_score = max(s.weight for _, s in group["items"])
+            for full, cut in available_cuts(group, remaining):
+                start, end, anchor, selected, _ = cut
+                score = (person_weight(start, end, anchor, selected)
+                         if focus.priority == "person" else group_score)
+                options.append(((full, score, selected.weight), cut))
+        if not options:
+            break
+        _, best = max(options, key=lambda option: option[0])
+        chosen.append(best)
+        total += best[1] - best[0]
 
     segments = []
     for index, (start, end, anchor, selected, refs) in enumerate(sorted(chosen, key=lambda item: item[0])):
