@@ -236,3 +236,46 @@ def test_one_stable_moment_beats_scattered_high_scores_without_borrowing_evidenc
     assert segment.view_id == "clear"
     assert [e.img_id for e in segment.evidence] == ["clear-6"]
     assert segment.cut_out_rel <= 8
+
+
+def test_person_ranking_checks_unsent_samples_of_actual_cut_not_only_best_anchor():
+    from dataclasses import replace
+
+    from vibecut.analysis.focus import parse_focus
+    from vibecut.analysis.select import build_selection_plan
+
+    def steady(view, t):
+        return replace(sample(view, t, "primary"), quality="good", motion_hint="static")
+
+    candidates = (window("a", "left", 4), window("b", "right", 12))
+    selected = (ModelSelection("a", True, .9, .9, "a", img_ids=("left-5",), times_rel=(F(5),)),
+                ModelSelection("b", True, .85, .85, "b", img_ids=("right-14",), times_rel=(F(14),)))
+    focus = parse_focus("人物", priority="person", target_duration_s=F(4))
+    samples = (steady("left", 1), steady("left", 5), steady("right", 12), steady("right", 14),
+               steady("right", 16))
+    for time, expected in ((7, "right"), (8, "left")):
+        extra = replace(steady("left", time), motion_hint="slight")
+        plan = build_selection_plan(candidates, selected, focus, F(20), observations=(*samples, extra))
+        segment, = plan.segments
+        assert segment.view_id == expected
+        assert len(segment.evidence) == 1
+
+
+def test_unrelated_low_score_stable_cut_cannot_flip_existing_order():
+    from dataclasses import replace
+
+    from vibecut.analysis.focus import parse_focus
+    from vibecut.analysis.select import build_selection_plan
+
+    candidates = (window("a", "repeat"), window("b", "single", 4), window("c", "third", 8),
+                  window("d", "repeat", 12))
+    observations = (sample("repeat", 1, "primary"), sample("repeat", 13, "primary"),
+                    sample("single", 6, "primary"),
+                    *(replace(sample("third", t, "primary"), quality="good", motion_hint="static") for t in (9, 10)))
+    selected = tuple(ModelSelection(key, True, weight, 1, key, img_ids=(o.img_id,), times_rel=(o.time_rel,))
+                     for key, weight, o in (("a", .55, observations[0]), ("b", .85, observations[2]),
+                                            ("c", .1, observations[3])))
+    focus = parse_focus("人物", priority="person", target_duration_s=F(4))
+    for choices in (selected[:2], selected):
+        plan = build_selection_plan(candidates, choices, focus, F(16), observations=observations)
+        assert [s.view_id for s in plan.segments] == ["repeat"]

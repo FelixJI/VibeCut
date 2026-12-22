@@ -79,9 +79,20 @@ def build_selection_plan(
     compare = compare_person_moments(focus, duration_s)
     repeated = recurring_views(candidates, observations, target) if compare else set()
     spans = stable_person_spans(observations, target) if compare else {}
-    # Unselected samples alone must not change the balance between votes.
-    cited = {iid for _, selection in items for iid in selection.img_ids}
-    spans = {iid: span for iid, span in spans.items() if iid in cited}
+
+    def person_weight(start, end, anchor, selected):
+        # Give each retained sample equal weight, including interior samples
+        # not sent to the selector. Never transfer support from another view.
+        score = selected.weight * (2 if anchor.view_id in repeated else 1)
+        if not compare:
+            return score
+        support = [min(target, spans.get(o.img_id, Fraction(0))) for o in observations
+                   if o.view_id == anchor.view_id and start <= o.time_rel < end]
+        # A neutral baseline preserves the relative order of unsupported
+        # shots. Stability can at most double that baseline, independent of
+        # which other candidates were selected.
+        stability = sum(support) / (target * len(support)) if support else Fraction(0)
+        return score * float((1 + stability) / 2)
 
     def available_cuts(group, remaining):
         intervals = [(group["start"], group["end"])]
@@ -122,7 +133,7 @@ def build_selection_plan(
                     refs[-1] = ref
                 if focus.priority == "person" and not valid_person_cut(anchor, start, end, refs, observations):
                     continue
-                yield end - start == take, ref[2], (start, end, anchor, selected, refs)
+                yield end - start == take, (start, end, anchor, selected, refs)
 
     while len(chosen) < params.max_segments:
         remaining = target - total
@@ -131,17 +142,10 @@ def build_selection_plan(
         options = []
         for group in groups:
             group_score = max(s.weight for _, s in group["items"])
-            for full, image_id, cut in available_cuts(group, remaining):
-                _, _, anchor, selected, _ = cut
-                # Keep the two-vote cap. When steady samples exist, split
-                # the second vote between recurrence and local stability.
-                if focus.priority == "person":
-                    bonus = int(anchor.view_id in repeated)
-                    if spans:
-                        bonus = (bonus + min(1, spans.get(image_id, Fraction(0)) / target)) / 2
-                    score = selected.weight * (1 + float(bonus))
-                else:
-                    score = group_score
+            for full, cut in available_cuts(group, remaining):
+                start, end, anchor, selected, _ = cut
+                score = (person_weight(start, end, anchor, selected)
+                         if focus.priority == "person" else group_score)
                 options.append(((full, score, selected.weight), cut))
         if not options:
             break
