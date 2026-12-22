@@ -469,7 +469,7 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
             "time_start_s": round(float(c.start_rel), 3), "time_end_s": round(float(c.end_rel), 3),
             "observed": [{"img_id": o.img_id, "time_rel": f"{o.time_rel.numerator}/{o.time_rel.denominator}",
                           "subjects": list(o.subjects), "scene": o.scene, "quality": o.quality,
-                          **({"person_framing": o.person_framing} if focus.priority == "person" else {})}
+                          **({"person_framing": o.person_framing or "unknown"} if focus.priority == "person" else {})}
                          for o in top],
         }
 
@@ -478,7 +478,8 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
     if focus.priority == "person" and not candidates_payload and observations:
         diagnostics.append({"stage": "select", "code": "no-person-framing",
                             "message": "没有同一机位的清晰人物构图证据，请人工复核候选。"})
-        return build_selection_plan(candidates, (), focus, sampling.duration_s, selection_params), diagnostics
+        plan = build_selection_plan(candidates, (), focus, sampling.duration_s, selection_params)
+        return replace(plan, shortfall_reason=diagnostics[-1]["message"]), diagnostics
     grounded_ids = {c["candidate_id"] for c in candidates_payload}
     evidence = {c["candidate_id"]: {o["img_id"]: Fraction(o["time_rel"]) for o in c["observed"]} for c in candidates_payload}
     key = cachekeys.selection_key(

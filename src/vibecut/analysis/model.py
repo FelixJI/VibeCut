@@ -46,7 +46,7 @@ from vibecut.analysis.plan import MeteringReport, ModelSelection, Observation
 
 OBSERVE_PROMPT_VERSION = "observe-v3-person-framing"
 SELECT_PROMPT_VERSION = "select-v6-same-time-framing"
-SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v4"
+SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v5"
 
 _CHAT_PATH = "/v1/chat/completions"
 _OOM_MESSAGE = re.compile(r"\b(?:oom|out of memory|not enough memory)\b")

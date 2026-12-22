@@ -91,9 +91,48 @@ def test_observation_framing_validates_new_and_legacy_records():
 
     item = {"img_id": "i", "subjects": [], "scene": "scene", "quality": "good", "motion_hint": "static"}
     raw, frames = {"observations": [item]}, {"i": (F(1), "left")}
-    assert observations_for_batch(raw, frames)[0].person_framing == "unknown"
+    assert observations_for_batch(raw, frames)[0].person_framing is None
     item["person_framing"] = "partial"
     assert observations_for_batch(raw, frames)[0].to_json()["person_framing"] == "partial"
     item["person_framing"] = "unrecognized"
     with pytest.raises(ValidationFailureError):
         observations_for_batch(raw, frames)
+
+
+def test_two_clear_views_are_compared_with_spare_capacity():
+    original = window("one", "left")
+    observations = (sample("left", 1, "primary"), sample("right", 1, "primary"))
+    result = person_candidates((original,), observations, max_candidates=2)
+    assert result[0] == original and result[1].view_id == "right"
+    assert person_candidates((original,), observations, max_candidates=1) == (original,)
+
+
+def test_legacy_fallback_is_local_and_explicit_unknown_cannot_establish_framing():
+    candidate = window("one", "left")
+    legacy = Observation("left-1", F(1), "left", (), "", "", "")
+    other = (sample("right", 1, "absent"), sample("left", 4, "partial"))
+    selected = ModelSelection("one", True, 1, 1, "legacy", img_ids=("left-1",), times_rel=(F(1),))
+    refs = [(candidate, selected, "left-1", F(1))]
+    for obs, accepted in ((legacy, True), (sample("left", 1, "unknown"), False)):
+        observations = (obs, *other)
+        index = {(o.view_id, o.time_rel): o for o in observations}
+        assert bool(person_samples(candidate, index, [obs])) == accepted
+        assert valid_person_cut(candidate, F(0), F(4), refs, observations) == accepted
+    assert not valid_person_cut(candidate, F(0), F(4), [(candidate, selected, "missing", F(1))], (legacy,))
+
+
+def test_rejected_first_anchor_preserves_later_evidence_in_same_interval():
+    from dataclasses import replace
+
+    from vibecut.analysis.focus import parse_focus
+    from vibecut.analysis.select import build_selection_plan
+
+    candidate = replace(window("one", "left"), end_rel=F(12))
+    observations = (sample("left", 1, "primary"), sample("left", 2, "partial"),
+                    sample("left", 10, "primary"), sample("left", 11, "primary"))
+    selected = ModelSelection("one", True, 1, 1, "clear", img_ids=("left-1", "left-11"), times_rel=(F(1), F(11)))
+    focus = parse_focus("人物", priority="person", target_duration_s=F(4))
+    plan = build_selection_plan((candidate,), (selected,), focus, F(12), observations=observations)
+    assert plan.status == "complete"
+    assert [(s.cut_in_rel, s.cut_out_rel) for s in plan.segments] == [(8, 12)]
+    assert [e.img_id for e in plan.segments[0].evidence] == ["left-11"]

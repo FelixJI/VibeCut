@@ -116,8 +116,8 @@ def validate_observations(raw: Any, provided_img_ids: frozenset[str]) -> list[di
         if item.get("motion_hint") not in MOTION_VALUES:
             issues.append(f"item {i}: motion_hint must be one of {MOTION_VALUES}")
             continue
-        framing = item.get("person_framing", "unknown")
-        if framing not in PERSON_FRAMING_VALUES:
+        framing = item.get("person_framing")
+        if "person_framing" in item and framing not in PERSON_FRAMING_VALUES:
             issues.append(f"item {i}: invalid person_framing")
             continue
         out.append({"img_id": img_id, "subjects": subjects, "scene": scene, "person_framing": framing,

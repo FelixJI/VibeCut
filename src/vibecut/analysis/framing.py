@@ -35,8 +35,12 @@ def person_candidates(
     weak = {i for i, c in enumerate(candidates) if c.view_id not in options[i]}
     motion = [i for i in sorted(weak) if candidates[i].origin == "motion"]
     coverage = {c.view_id: i for i, c in enumerate(candidates) if c.origin == "coverage"}
-    for i, original in enumerate(candidates):
-        if i not in weak:
+    # Rescue weak windows first. Offer another clear composition with spare
+    # slots, without swapping out an already clear camera.
+    strong = [i for i in range(len(candidates)) if i not in weak]
+    for i in sorted(weak) + strong:
+        original = candidates[i]
+        if i not in weak and (i not in strong or len(result) >= max_candidates):
             continue
         for view in options[i]:
             if any(c.view_id == view and c.start_rel == original.start_rel and c.end_rel == original.end_rel
@@ -66,7 +70,7 @@ def person_candidates(
                 weak.remove(slot)
             else:
                 continue
-            weak.remove(i)
+            weak.discard(i)
             break
     return tuple(sorted(result, key=lambda c: (c.start_rel, c.view_id)))
 
@@ -77,7 +81,7 @@ def person_samples(
     """Keep the original endpoint behavior for older observation batches."""
     samples = [o for (view, t), o in observations.items()
                if view == candidate.view_id and candidate.start_rel <= t < candidate.end_rel]
-    if all(o.person_framing == "unknown" for o in observations.values()):
+    if all(o.person_framing is None for o in samples):
         return top
     clear = sorted((o for o in samples if o.person_framing == "primary"), key=lambda o: o.time_rel)
     if len(clear) > 2:
@@ -96,9 +100,9 @@ def valid_person_cut(
         return True
     if not inside or "partial" in inside.values():
         return False
-    required = "unknown" if all(o.person_framing == "unknown" for o in observations) else "primary"
+    required = None if all(role is None for role in inside.values()) else "primary"
     return bool(refs) and all(
         c.view_id == anchor.view_id and c.source_id == anchor.source_id
-        and inside.get((iid, time)) == required
+        and (iid, time) in inside and inside[iid, time] == required
         for c, _, iid, time in refs
     )

@@ -82,6 +82,7 @@ def build_selection_plan(
         for used_start, used_end, *_ in chosen:
             intervals = [(lo, hi) for start, end in intervals
                          for lo, hi in ((start, min(end, used_start)), (max(start, used_end), end)) if lo < hi]
+        rejected = set()
         while intervals and len(chosen) < params.max_segments:
             remaining = target - total
             if remaining <= 0 or (total > 0 and remaining <= params.tolerance_s):
@@ -90,28 +91,29 @@ def build_selection_plan(
             for index, (lo, hi) in enumerate(intervals):
                 for cand, sel in group["items"]:
                     for iid, t in zip(sel.img_ids, sel.times_rel):
-                        if lo <= t < hi:
+                        if lo <= t < hi and (lo, hi, cand.candidate_id, iid) not in rejected:
                             options.append((sel.weight, index, cand, sel, iid, t))
             if not options:
                 break  # no actual image supports another retained segment
             _, index, anchor, selected, anchor_img, time_rel = max(options, key=lambda option: option[0])
-            lo, hi = intervals.pop(index)
+            lo, hi = intervals[index]
             take = min(hi - lo, params.max_segment_s, remaining)
             if take < min(params.min_take_s, duration_s):
+                intervals.pop(index)
                 continue
             start, end = _clip_window(time_rel - lo, take, hi - lo)
             start, end = start + lo, end + lo
             refs = [(cand, sel, iid, t) for cand, sel in group["items"]
                     if cand.view_id == anchor.view_id and cand.source_id == anchor.source_id
                     for iid, t in zip(sel.img_ids, sel.times_rel) if start <= t < end]
-            if not refs:
-                continue
             refs = refs[:4]
             anchor_ref = (anchor, selected, anchor_img, time_rel)
             if anchor_ref not in refs:
                 refs[-1] = anchor_ref
             if focus.priority == "person" and not valid_person_cut(anchor, start, end, refs, observations):
+                rejected.add((lo, hi, anchor.candidate_id, anchor_img))
                 continue
+            intervals.pop(index)
             chosen.append((start, end, anchor, selected, refs))
             total += end - start
             intervals.extend((a, b) for a, b in ((lo, start), (end, hi)) if a < b)

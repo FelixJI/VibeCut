@@ -31,14 +31,14 @@ class Observation:
     scene: str
     quality: str
     motion_hint: str
-    person_framing: str = "unknown"
+    person_framing: str | None = None  # Missing on legacy records only.
 
     def to_json(self) -> dict:
         return {
             "img_id": self.img_id, "time_rel": frac_str(self.time_rel), "view_id": self.view_id,
             "subjects": list(self.subjects), "scene": self.scene,
             "quality": self.quality, "motion_hint": self.motion_hint,
-            "person_framing": self.person_framing,
+            **({"person_framing": self.person_framing} if self.person_framing is not None else {}),
         }
 
 
