@@ -2,6 +2,7 @@
 
 import shutil
 from fractions import Fraction as F
+from pathlib import Path
 
 import pytest
 
@@ -302,6 +303,7 @@ def test_preflight_process_failure_records_a_failed_job(tools, tmp_path, monkeyp
 @requires_ffmpeg
 @pytest.mark.parametrize("bad", [
     "mirror", "frame", "stretch", "flat", "codec-crop", "edge-crop", "resized",
+    "other-key", "other-source", "loose", "unpublished",
 ])
 def test_reopened_proxy_cannot_change_the_analysis_or_tracking_view(tools, tmp_path, bad):
     from dataclasses import replace
@@ -316,14 +318,26 @@ def test_reopened_proxy_cannot_change_the_analysis_or_tracking_view(tools, tmp_p
     cache = Cache(tmp_path / "cache")
     proxy = ensure_proxy(source, tools, cache, width=320, height=160)
     path = tmp_path / "substitute.mp4"
-    if bad == "flat":
+    if bad in ("other-key", "other-source"):
+        other = probe_source(_marker(tools, tmp_path / "other.mp4", -90, 0), tools,
+                             declared_projection="equirect")
+        alt = ensure_proxy(other, tools, cache, width=160, height=80)
+        path = alt.path
+        if bad == "other-source":
+            proxy = replace(proxy, asset_id=alt.asset_id)
+    elif bad == "loose":
+        _encode_gray_video(tools, path, [bytes(160 * 80)] * 2, 160, 80, F(2))
+    elif bad == "unpublished":
+        # A filename from the same family does not make a temporary
+        # generation the file committed by the producer.
+        path = Path(proxy.path).with_name(Path(proxy.path).name.split(".")[0] + ".payload-unpublished.bin")
+        shutil.copyfile(proxy.path, path)
+    elif bad == "flat":
         _encode_gray_video(tools, path, [bytes(320 * 180)] * 2, 320, 180, F(2))
     elif bad == "resized":
         # Even a complete 2:1 substitute can disagree with the registered
         # proxy size. Keep the original synthetic producer manifest.
         _encode_gray_video(tools, path, [bytes(160 * 80)] * 2, 160, 80, F(2))
-        shutil.copyfile(path, proxy.path)
-        path = proxy.path
     else:
         before = ["-display_hflip:v:0"] if bad == "mirror" else []
         crop = "h264_metadata=crop_left=64:crop_right=96:crop_top=40:crop_bottom=40"
@@ -332,6 +346,10 @@ def test_reopened_proxy_cannot_change_the_analysis_or_tracking_view(tools, tmp_p
                  "frame": ["-bsf:v", "h264_metadata=display_orientation=insert:flip=vertical"]}[bad]
         result = run_ffmpeg(tools, [*before, "-i", proxy.path, "-c", "copy", *after, str(path)])
         assert result.returncode == 0, result.stderr
+    if bad in ("mirror", "frame", "stretch", "flat", "codec-crop", "edge-crop", "resized"):
+        # Exercise geometry with the original published path and record intact.
+        shutil.copyfile(path, proxy.path)
+        path = proxy.path
     asset = replace(proxy, path=str(path))
 
     class NoModel:
@@ -402,7 +420,7 @@ def test_encoder_padding_keeps_the_whole_panorama(tools, tmp_path):
     assert (source.video.width, source.video.height) == (644, 322)
     proxy = ensure_proxy(source, tools, Cache(tmp_path / "cache"), width=644, height=322)
     timing = probe_asset_timing(tools, proxy.path, expected_fps=F(2), expected_frames=2,
-                                proxy_id=proxy.asset_id)
+                                proxy=proxy)
     assert timing.first_pts == 0
     frames = decode_gray_frames(tools, proxy.path, 644, 322)
     assert len(frames) == 2 and all(f[161 * 644 + 483] > 160 for f in frames)

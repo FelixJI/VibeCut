@@ -80,7 +80,7 @@ def track_subject(
     if content_fingerprint(Path(source.path), check=remaining) != fingerprint:
         raise AnalysisError("source content changed since ingest", stage="director", code="source-changed")
     timing = probe_asset_timing(tools, asset.path, expected_fps=fps, expected_frames=frame_count,
-                                proxy_id=asset.asset_id if asset.kind == "proxy" else None,
+                                proxy=asset if asset.kind == "proxy" else None,
                                 timeout_s=min(30, remaining()), cancel_event=cancel_event)
     ticks = (1 / fps) / timing.time_base
     first = timing.first_pts + int(start * fps) * int(ticks)

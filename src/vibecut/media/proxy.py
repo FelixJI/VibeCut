@@ -9,10 +9,10 @@ stale object handed in after the file changed cannot produce a false hit.
 from __future__ import annotations
 
 import math
-import re
-import threading
 import os
+import re
 import tempfile
+import threading
 import time
 from fractions import Fraction
 from pathlib import Path
@@ -27,22 +27,24 @@ from vibecut.media.probe import (
 )
 
 
-def registered_proxy_size(path: Path, asset_id: str) -> tuple[int, int] | None:
+def registered_proxy_size(path: Path, proxy: NormalizedAsset) -> tuple[int, int]:
     """Read the producer's width and height without scanning for generations."""
     match = re.fullmatch(r"([0-9a-f]{64})(?:\.payload-[^.]+)?\.bin", path.name)
-    if not match or asset_id != f"v1:{match[1][:16]}":
-        return None
-    # Older generations for this key have the same target size. The
-    # published manifest is authoritative even if its payload is newer.
+    if not match or proxy.asset_id != f"v1:{match[1][:16]}":
+        raise ArtifactValidationError("代理文件与登记编号不符，请用原片重新登记代理")
+    # Neither a loose copy nor an unpublished generation can attest
+    # to the target size by reporting its own coded dimensions.
     try:
         hit = Cache(path.parent).get(match[1])
     except CacheError as exc:
         raise ArtifactValidationError("invalid proxy cache record") from exc
-    if hit is None:
-        return None
+    if hit is None or hit[1] != path:
+        raise ArtifactValidationError("无法核对已发布的代理文件，请用原片重新登记代理")
     meta, _ = hit
+    if meta.get("kind") != "proxy" or meta.get("source_id") != proxy.source_id:
+        raise ArtifactValidationError("代理记录与原片不符")
     w, h = meta.get("width"), meta.get("height")
-    if meta.get("kind") != "proxy" or type(w) is not int or type(h) is not int or not (w > 0 and h > 0):
+    if type(w) is not int or type(h) is not int or not (w > 0 and h > 0):
         raise ArtifactValidationError("invalid registered proxy dimensions")
     return w, h
 

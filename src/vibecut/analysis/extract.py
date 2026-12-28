@@ -25,6 +25,7 @@ from typing import Optional
 
 from vibecut.analysis.errors import ExtractionError, ModelCancelledError
 from vibecut.analysis.views import ViewSpec
+from vibecut.core.contracts import NormalizedAsset
 
 _THUMB_WIDTH = 192
 _THUMB_HEIGHT = 96
@@ -91,7 +92,7 @@ class AssetTiming:
 
 
 def probe_asset_timing(tools, media_path, *, expected_fps, expected_frames, cancel_event=None,
-                       timeout_s=30.0, proxy_id: str | None = None):
+                       timeout_s=30.0, proxy: NormalizedAsset | None = None):
     """Check normalized geometry and packet timing without decoding the full panorama."""
     from vibecut.media.probe import (
         _probe_rendered_video, _video_packet_pts, _verify_cfr, ArtifactValidationError, ProbeError, UnsupportedSourceError,
@@ -111,16 +112,11 @@ def probe_asset_timing(tools, media_path, *, expected_fps, expected_frames, canc
         )
         if int(video["width"]) != 2 * int(video["height"]):
             raise ArtifactValidationError("expected a 2:1 panorama")
-        if proxy_id is not None:
+        if proxy is not None:
             from vibecut.media.proxy import registered_proxy_size
 
-            size = registered_proxy_size(Path(media_path), proxy_id)
-            # A loose copy does not prove that apparent right/bottom
-            # padding was requested. Existing unpadded copies still work.
-            if size is None:
-                size = (video["coded_width"], video["coded_height"])
-            if (video["width"], video["height"]) != size:
-                raise ArtifactValidationError("proxy display size disagrees with its recorded or coded dimensions")
+            if (video["width"], video["height"]) != registered_proxy_size(Path(media_path), proxy):
+                raise ArtifactValidationError("proxy display size disagrees with its recorded dimensions")
         time_base = Fraction(video["time_base"])
         pts = _video_packet_pts(tools, Path(media_path), int(video["index"]),
                                 timeout_s=remaining(), cancel_event=cancel_event)
@@ -134,7 +130,7 @@ def probe_asset_timing(tools, media_path, *, expected_fps, expected_frames, canc
         return AssetTiming(first, time_base, origin, fps)
     except ArtifactValidationError as exc:
         raise ExtractionError(
-            f"全景代理或母版的显示方向或比例有误，请恢复原文件或在新工程重新生成（{exc}）",
+            f"全景代理或母版的登记、显示方向或比例有误，请恢复原文件或在新工程重新生成（{exc}）",
             stage="asset-geometry",
         ) from exc
     except ProbeCancelledError as exc:
