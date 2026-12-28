@@ -105,7 +105,9 @@ def probe_asset_timing(tools, media_path, *, expected_fps, expected_frames, canc
             raise ProbeTimeoutError("analysis asset probe timed out")
         return budget
     try:
-        data, video = _probe_rendered_video(Path(media_path), tools, timeout_s=remaining(), cancel_event=cancel_event)
+        data, video = _probe_rendered_video(
+            Path(media_path), tools, timeout_s=remaining(), cancel_event=cancel_event, video_only=True,
+        )
         if int(video["width"]) != 2 * int(video["height"]):
             raise ArtifactValidationError("expected a 2:1 panorama")
         time_base = Fraction(video["time_base"])

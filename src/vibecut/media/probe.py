@@ -590,12 +590,15 @@ def _spherical_markers(probe: dict[str, Any]) -> list[str]:
 
 def _probe_rendered_video(
     path: Path, tools: FFmpegTools, *, timeout_s: float, cancel_event: Optional[threading.Event],
+    video_only: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Read one displayed video that must already be in final pixel coordinates."""
-    # Keep all streams for audio/metadata checks. AAC priming can precede
-    # the video, so inspect a small packet prefix in the same invocation.
+    # A master can have arbitrarily early audio. Count only video packets
+    # for analysis, keeping every video stream and the container origin.
+    # Final exports need all tracks for audio and metadata validation.
+    selection = ["-select_streams", "v"] if video_only else []
     probe = _ffprobe_json(tools, path, [
-        "-show_format", "-show_streams", "-read_intervals", "%+#4", "-show_frames",
+        *selection, "-show_format", "-show_streams", "-read_intervals", "%+#4", "-show_frames",
         "-show_entries", "format:stream:frame=stream_index,sample_aspect_ratio"
                          ":frame_side_data=side_data_type,displaymatrix,rotation",
     ], timeout_s=timeout_s, cancel_event=cancel_event)

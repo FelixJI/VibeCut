@@ -300,3 +300,37 @@ def test_reopened_proxy_cannot_change_the_analysis_or_tracking_view(tools, tmp_p
         track_subject(source, asset, tools, start=F(0), end=F(1),
                       view=ViewSpec("high", 90, 35, width=192, height=108), seed_bbox=(0.4, 0.4, 0.6, 0.6))
     assert failure.value.stage == "asset-geometry"
+
+
+@requires_ffmpeg
+def test_leading_audio_does_not_hide_the_canonical_picture(tools, tmp_path):
+    from conftest import make_tone_audio
+    from vibecut.analysis.errors import ExtractionError
+    from vibecut.analysis.extract import probe_asset_timing
+
+    # The first packets are all AAC. Video is stream 1, half a second
+    # after the container origin. Preserve both clocks when reading it.
+    video = make_marker_equirect(tools, tmp_path / "marker.mp4", yaw_deg=-90, pitch_deg=0,
+                                 span_deg=12, fps=F(10), frames=15)
+    audio = make_tone_audio(tools, tmp_path / "tone.m4a", seconds=2, onset_s=1)
+    master = tmp_path / "master.mp4"
+    result = run_ffmpeg(tools, ["-i", str(audio), "-itsoffset", "0.5", "-i", str(video),
+                                "-map", "0:a", "-map", "1:v", "-c", "copy", str(master)])
+    assert result.returncode == 0, result.stderr
+
+    def timing(path):
+        return probe_asset_timing(tools, path, expected_fps=F(10), expected_frames=15)
+
+    checked = timing(master)
+    assert checked.timeline_origin == 0
+    assert checked.first_pts * checked.time_base == F(1, 2)
+    for variant, flags in [
+        ("mirrored", ["-bsf:v", "h264_metadata=display_orientation=insert:flip=vertical"]),
+        ("two-videos", ["-map", "0:v"]),
+    ]:
+        other = tmp_path / f"{variant}.mp4"
+        result = run_ffmpeg(tools, ["-i", str(master), "-map", "0", "-c", "copy", *flags, str(other)])
+        assert result.returncode == 0, result.stderr
+        with pytest.raises(ExtractionError) as failure:
+            timing(other)
+        assert failure.value.stage == "asset-geometry"
