@@ -42,8 +42,6 @@ def probe_backends(tools, directory, timeout_s, cancel_event):
 
 
 def _video_sampling(src, clip, start: Fraction, end: Fraction, fps: Fraction) -> str:
-    from vibecut.render.static import _dec
-
     # Convert the original window at the original phase. Only then
     # discard output ticks. Audio and camera time use the edited cut.
     origin = clip.cut_in_rel
@@ -55,12 +53,9 @@ def _video_sampling(src, clip, start: Fraction, end: Fraction, fps: Fraction) ->
     # to fill the entire skipped prefix after a late seek.
     pad = "" if head and head * src.video.fps > 1 else ":start_time=0"
     crop = f",trim=start_pts={int(head * fps)}" if head else ""
-    if clip.path.camera.provenance != "derived":
-        return (f"trim=start={_dec(start)}:end={_dec(end)},"
-                f"setpts=PTS-({_dec(start)})/TB,fps={fps}{pad}{crop}")
-
-    # The first picture in the original take might have been skipped by
-    # the seek. Compute its PTS on the verified CFR grid in that case.
+    # Decimal seconds / TB can put an exact cut just past its tick.
+    # Trim and rebase on the verified source grid for both camera types.
+    # A late seek might already have skipped the original first picture.
     tb = src.video.time_base
     rate = src.video.fps
     delay = math.ceil(origin * rate) / rate - origin
@@ -68,15 +63,21 @@ def _video_sampling(src, clip, start: Fraction, end: Fraction, fps: Fraction) ->
     timing = (f"settb=expr={tb},trim=start_pts={math.ceil(start / tb)}:end_pts={math.ceil(end / tb)},"
               f"setpts=PTS-{reset}")
     if delay:
-        # Keep the first picture's offset from the cut without truncating
-        # a fractional tick. Reset before rescaling to avoid large absolute PTS.
+        # Rebase before rescaling to avoid large absolute PTS.
         scale = math.lcm(rate.numerator, origin.denominator)
+        if scale >= 2**31 and clip.path.camera.provenance == "user":
+            # Nearest-tick decisions change only at half output ticks.
+            # This grid contains every such boundary AND each input
+            # interval. Flooring the nonnegative offset on it cannot
+            # cross a boundary, and preserves exact ties.
+            scale = math.lcm(rate.numerator, (2 * fps).numerator)
         if scale >= 2**31:
-            raise ValueError("automatic shot needs an unrepresentable video time base")
+            raise ValueError("shot needs an unrepresentable video time base")
         timing += f",settb=expr=1/{scale},setpts=PTS+{int(delay * scale)}"
-    # A new picture takes effect at the first output tick at or after
-    # its PTS. This is also the rule used by analysis.draft.
-    return f"{timing},fps={fps}{pad}:round=up{crop}"
+    # Manual shots retain nearest-tick sampling. Automatic shots wait
+    # for the first tick at or after the PTS, as in analysis.draft.
+    rounding = "up" if clip.path.camera.provenance == "derived" else "near"
+    return f"{timing},fps={fps}{pad}:round={rounding}{crop}"
 
 
 def build_sequence_argv(sources, plan: SequencePlan, config, tmp_out: Path, directory: Path, *, nvdec=False, nvenc=False, cancel_event=None):
@@ -141,11 +142,15 @@ def build_sequence_argv(sources, plan: SequencePlan, config, tmp_out: Path, dire
                 graph.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={_dec(clip.duration_rel)},asetpts=PTS-STARTPTS[a{i}]")
     inputs = "".join(f"[v{i}]" + (f"[a{i}]" if plan.audio else "") for i in range(len(plan.clips)))
     join = f"{inputs}concat=n={len(plan.clips)}:v=1:a={int(plan.audio)}"
-    if plan.has_video_only_single_frame_join:
-        # With no audio or second timestamp, concat can start the next
-        # segment on the same tick. Number the already sampled pictures.
-        join += f",settb=1/{plan.project_fps.numerator},setpts=N*{plan.project_fps.denominator}"
-    graph.append(join + ("[v][a]" if plan.audio else "[v]"))
+    audio = "[a]" if plan.audio else ""
+    if len(plan.clips) > 1:
+        # Each input is capped at its own frame count. Number the actual
+        # pictures so a join cannot borrow the next shot to fill an audio
+        # gap or lose a single-frame clip to coincident timestamps.
+        graph.append(join + "[joined]" + audio)
+        graph.append(f"[joined]settb=1/{plan.project_fps.numerator},setpts=N*{plan.project_fps.denominator}[v]")
+    else:
+        graph.append(join + "[v]" + audio)
     args += ["-filter_complex", ";".join(graph), "-map", "[v]"]
     if plan.audio:
         args += ["-map", "[a]", "-c:a", "aac", "-b:a", config.audio_bitrate, "-ar", "48000", "-ac", "2"]

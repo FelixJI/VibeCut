@@ -195,11 +195,6 @@ class SequencePlan:
     def duration_rel(self):
         return sum((c.duration_rel for c in self.clips), Fraction(0))
 
-    @property
-    def has_video_only_single_frame_join(self) -> bool:
-        """A one-frame segment before another shot has no timestamp interval of its own."""
-        return not self.audio and any(c.duration_rel * self.project_fps == 1 for c in self.clips[:-1])
-
     def validate_sources(self, sources: dict[str, MediaSource]):
         for clip in self.clips:
             _check(clip.source_id in sources, "sequence source missing")
@@ -207,6 +202,11 @@ class SequencePlan:
             _check(not src.vfr and bool(src.video.nb_frames), "source needs verified CFR packet count")
             duration = Fraction(src.video.nb_frames) / src.video.fps
             _check(clip.cut_out_rel <= duration, "clip exceeds source range")
+            # A retained output tick may be holding an earlier picture from
+            # the original shot, but an empty original window has no picture.
+            left, right = clip.sampling_window or (clip.cut_in_rel, clip.cut_out_rel)
+            _check(math.ceil(left * src.video.fps) < right * src.video.fps,
+                   "no displayed source frame inside the original shot")
             _check(clip.path.camera.keys[-1][0] <= duration, "camera key exceeds source range")
 
     def to_json(self):

@@ -46,7 +46,8 @@ def test_held_camera_emits_only_changes_and_resets_for_each_clip(tmp_path):
     camera = path("asset", F(1), keys=((F(0), a), (cuts[0], b), (cuts[1], a), (F(1), a)), cuts=cuts)
     clip = SequenceClip("asset", F(0), F(1), camera)
     plan = SequencePlan((clip, clip), F(30), audio=False)
-    source = SimpleNamespace(path="synthetic.mp4", video=SimpleNamespace(index=0), audio=None, timeline_origin=F(0),
+    video = SimpleNamespace(index=0, time_base=F(1, 30), fps=F(30))
+    source = SimpleNamespace(path="synthetic.mp4", video=video, audio=None, timeline_origin=F(0),
                              cut_window_absolute=lambda start, end: (start, end))
     build_sequence_argv({"asset": source}, plan, StaticRenderConfig(), tmp_path / "out.mp4", tmp_path)
     for i in range(2):

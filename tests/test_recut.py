@@ -200,3 +200,82 @@ def test_join_retained_single_frames_without_audio(tools, tmp_path, fps, origin,
         assert not any(name == "cache-hit" for name, _ in render(legacy, "fresh").events)
         assert cache.has(prior.cache_key)
         assert any(name == "cache-hit" for name, _ in render(legacy, "cached").events)
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("start, fps, offset", [
+    (F(28, 25), F(25), 0),        # 1.12 / (1/25) can be slightly greater than 28
+    (F(1, 100), F(30), 0),        # a cut between two coarse ticks
+    (F(4, 25), F(25), 37.68),     # nonzero initial PTS
+])
+def test_recut_cannot_fill_the_previous_shot_with_the_next_picture(tools, tmp_path, start, fps, offset):
+    levels = [20 + 52 * (i % 5) for i in range(75)]
+    src = _encode_gray_video(tools, tmp_path / "ticks.mp4",
+                             [bytes([y]) * (160 * 80) for y in levels], 160, 80, F(25),
+                             ts_offset=offset, extra_out=["-video_track_timescale", "25"])
+    source = probe_source(src, tools, declared_projection="equirect")
+    assert source.video.time_base == F(1, 25)
+    sid = source.source_id
+    path = BoundCameraPath(sid, "16:9", CameraPath(CONTRACT_VERSION, ((F(0), CameraView()), (F(3), CameraView()))))
+    clips = (SequenceClip(sid, start, start + 1, path), SequenceClip(sid, F(0), F(1), path))
+    # The audio clock advances one full second even if video is short.
+    # Check actual pictures, as the encoded total can still be correct.
+    plan = SequencePlan(clips, fps, audio=True)
+    cfg = StaticRenderConfig(out_width=160, out_height=90, backend="cpu", preview=True, crf=10)
+
+    def expected(left):
+        # Manual timing uses the nearer output tick for each new picture.
+        indices = [i for i in range(len(levels)) if left <= F(i, 25) < left + 1]
+        return [levels[max((i for i in indices if (F(i, 25) - left) * fps < n + F(1, 2)),
+                           default=indices[0])] for n in range(int(fps))]
+
+    def pixels(version, name):
+        out = tmp_path / f"{name}.mp4"
+        result = render_sequence(SequencePlan.from_json(version.to_json()), {sid: source}, tools, out, cfg)
+        assert result.status == "succeeded", result.error
+        return list(center_pixels(tools, out))
+
+    first, second = expected(start), expected(F(0))
+    before = pixels(plan, "both")
+    after = pixels(recut_sequence(plan, trims=[(2, 1, 0)]), "changed-second")
+    assert after[:int(fps)] == pytest.approx(before[:int(fps)], abs=10)
+    assert before == pytest.approx(first + second, abs=10)
+    assert after == pytest.approx(first + second[1:], abs=10)
+    alone = recut_sequence(plan, keep=[1], trims=[(1, 1, 0)])
+    assert pixels(alone, "first-only") == pytest.approx(first[1:], abs=10)
+
+
+@requires_ffmpeg
+def test_manual_window_without_a_picture_cannot_borrow_another_shot(tools, tmp_path):
+    src = _encode_gray_video(tools, tmp_path / "sparse.mp4", [bytes([90]) * (160 * 80)] * 25, 160, 80, F(25),
+                             extra_out=["-video_track_timescale", "25"])
+    source = probe_source(src, tools, declared_projection="equirect")
+    sid = source.source_id
+    path = BoundCameraPath(sid, "16:9", CameraPath(CONTRACT_VERSION, ((F(0), CameraView()), (F(1), CameraView()))))
+    clips = (SequenceClip(sid, F(1, 100), F(2, 100), path), SequenceClip(sid, F(0), F(1, 5), path))
+    plan = SequencePlan(clips, F(100), audio=True)
+    out = tmp_path / "invalid.mp4"
+    cfg = StaticRenderConfig(out_width=160, out_height=90, backend="cpu", preview=True)
+    result = render_sequence(plan, {sid: source}, tools, out, cfg)
+    assert result.status == "failed" and not out.exists()
+
+
+@requires_ffmpeg
+def test_precise_manual_cuts_on_either_side_of_half_a_tick(tools, tmp_path):
+    rate = F(30)
+    levels = [25 + 48 * (i % 5) for i in range(60)]
+    src = _encode_gray_video(tools, tmp_path / "fine.mp4",
+                             [bytes([y]) * (160 * 80) for y in levels], 160, 80, rate)
+    source = probe_source(src, tools, declared_projection="equirect")
+    sid = source.source_id
+    path = BoundCameraPath(sid, "16:9", CameraPath(CONTRACT_VERSION, ((F(0), CameraView()), (F(2), CameraView()))))
+    half, delta = F(1, 60), F(1, 10**9)
+    # Keeping the literal common denominator needs more than 31 bits.
+    clips = tuple(SequenceClip(sid, t, t + 1, path) for t in (half - delta, half + delta))
+    plan = SequencePlan(clips, rate, audio=False)
+    edited = recut_sequence(plan, trims=[(1, 1, 0), (2, 1, 0)])
+    out = tmp_path / "trim.mp4"
+    cfg = StaticRenderConfig(out_width=160, out_height=90, backend="cpu", preview=True)
+    result = render_sequence(edited, {sid: source}, tools, out, cfg)
+    assert result.status == "succeeded", result.error
+    assert list(center_pixels(tools, out)) == pytest.approx(levels[1:30] + levels[2:31], abs=10)
