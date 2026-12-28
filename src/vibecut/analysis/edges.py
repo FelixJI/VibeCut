@@ -152,6 +152,8 @@ def _decode(tools, path, timing, view, first, stop, remaining, cancel_event):
         except (ProcessError, TimeoutExpired, OSError) as exc:
             remaining()
             raise ExtractionError(f"local view extraction failed: {exc}") from exc
+        # Cancellation may race a child failure or an incomplete output.
+        remaining()
         _require_ffmpeg_ok(res, "local view")
         if fh.seek(0, 2) != frame_size * (stop - first):
             raise ExtractionError("local view does not match the verified frame count")

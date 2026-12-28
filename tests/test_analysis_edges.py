@@ -140,7 +140,10 @@ def test_local_view_matches_fractional_pts_and_protects_both_aspects(tools, tmp_
     assert fresh.cache["edge_windows_miss"] == 1
 
 
-@pytest.mark.parametrize("failure", ["short", "timeout", "cancel", "decoder", "expired", "job"])
+@pytest.mark.parametrize("failure", [
+    "short", "timeout", "cancel", "decoder", "expired", "job",
+    "cancel-short", "cancel-timeout", "cancel-error",
+])
 def test_failed_local_check_never_publishes_partial_states(tmp_path, monkeypatch, failure):
     from vibecut.core import proc
 
@@ -156,17 +159,18 @@ def test_failed_local_check_never_publishes_partial_states(tmp_path, monkeypatch
         files.append(stdout_file)
         if failure == "job":
             raise proc.ProcessError("cannot start")
-        stdout_file.write(bytes(160 * 160 * 3 // 2 * (1 if failure == "short" else 2)))
-        if failure == "cancel":
+        stdout_file.write(bytes(160 * 160 * 3 // 2 * (1 if failure.endswith("short") else 2)))
+        if failure.startswith("cancel"):
             event.set()
-        return SimpleNamespace(cancelled=False, timed_out=failure == "timeout", returncode=0,
+        return SimpleNamespace(cancelled=False, timed_out=failure.endswith("timeout"),
+                               returncode=2 if failure == "cancel-error" else 0,
                                stderr_tail=b"corrupt video" if failure == "decoder" else b"")
 
     monkeypatch.setattr(proc, "run_bounded", run)
     tools = SimpleNamespace(ffmpeg_argv=lambda *args: args)
     deadline = time.monotonic() - 1 if failure == "expired" else None
     read = reader("test.mp4", timing, tools, cache, MeteringReport(), event=event, deadline=deadline)
-    with pytest.raises(ModelCancelledError if failure == "cancel" else ExtractionError):
+    with pytest.raises(ModelCancelledError if failure.startswith("cancel") else ExtractionError):
         read(VIEW, 0, 2)
     assert all(f.closed for f in files) and not list(cache.root.glob("*.json"))
 
