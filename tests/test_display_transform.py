@@ -25,6 +25,23 @@ def _remux(tools, src, dest, *orientation):
     return dest
 
 
+def _aperture(original, path, width, height):
+    import struct
+
+    # Synthetic MP4 with its movie box after the samples. Adding the
+    # clean aperture here keeps the offsets of the media bytes unchanged.
+    data = bytearray(original.read_bytes())
+    box = struct.pack(">I4s8i", 40, b"clap", width, 1, height, 1, 0, 1, 0, 1)
+    offset = data.index(b"mdat")
+    for kind in (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"avc1"):
+        offset = data.index(kind, offset + 4)
+        size = int.from_bytes(data[offset - 4:offset], "big")
+        data[offset - 4:offset] = (size + len(box)).to_bytes(4, "big")
+    end = offset - 4 + size
+    data[end:end] = box
+    path.write_bytes(data)
+    return path
+
 def _marker(tools, path, yaw, pitch):
     return make_marker_equirect(tools, path, yaw_deg=yaw, pitch_deg=pitch, span_deg=12,
                                 fps=F(2), frames=2)
@@ -163,8 +180,8 @@ def test_frame_only_or_repeated_orientation_stops_before_editing(tmp_path, tools
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("audio", [False, True])
-def test_frame_mirrored_cache_hit_fails_before_commit_and_can_retry(tools, tmp_path, audio):
+@pytest.mark.parametrize("audio,transform", [(False, "mirror"), (True, "mirror"), (False, "crop")])
+def test_transformed_cache_hit_fails_before_commit_and_can_retry(tools, tmp_path, audio, transform):
     from conftest import make_tone_audio, mux_av
 
     src = _marker(tools, tmp_path / "source.mp4", 90, 45)
@@ -182,15 +199,15 @@ def test_frame_mirrored_cache_hit_fails_before_commit_and_can_retry(tools, tmp_p
     original = tmp_path / "first.mp4"
     first = preview(original)
     assert first.status == "succeeded", first.error
-    # Mirror the frame inside H.264, with no display matrix on the stream.
     # AAC priming can put an audio packet before the first video packet.
-    flipped = tmp_path / "flipped.mp4"
-    res = run_ffmpeg(tools, ["-i", str(original), "-map", "0", "-c", "copy", "-bsf:v",
-                             "h264_metadata=display_orientation=insert:flip=vertical", str(flipped)])
+    remuxed = tmp_path / "remuxed.mp4"
+    flags = ["-bsf:v", "h264_metadata=display_orientation=insert:flip=vertical"] if transform == "mirror" else []
+    res = run_ffmpeg(tools, ["-i", str(original), "-map", "0", "-c", "copy", *flags, str(remuxed)])
     assert res.returncode == 0, res.stderr
+    bad = _aperture(remuxed, tmp_path / "cropped.mp4", 80, 90) if transform == "crop" else remuxed
     key = first.cache_key
     meta, _ = cache.get(key)
-    cache.put_atomic(key, meta=meta, payload_writer=lambda path: shutil.copyfile(flipped, path))
+    cache.put_atomic(key, meta=meta, payload_writer=lambda path: shutil.copyfile(bad, path))
     dest = tmp_path / "retry.mp4"
     hit = preview(dest)
     assert hit.status == "failed" and "display" in hit.error
@@ -202,11 +219,22 @@ def test_frame_mirrored_cache_hit_fails_before_commit_and_can_retry(tools, tmp_p
 
 
 @requires_ffmpeg
-def test_reject_stretched_pixels_on_ingest_reopen_and_output(tools, tmp_path, monkeypatch):
+@pytest.mark.parametrize("geometry", ["stretch", "crop"])
+def test_reject_invalid_geometry_on_ingest_reopen_and_output(tools, tmp_path, monkeypatch, geometry):
+    from vibecut.analysis.errors import ExtractionError
+    from vibecut.analysis.extract import probe_asset_timing
+
     stored = _marker(tools, tmp_path / "stored.mp4", 90, 35)
-    src = tmp_path / "stretched.mp4"
-    res = run_ffmpeg(tools, ["-i", str(stored), "-c", "copy", "-aspect", "4:1", str(src)])
-    assert res.returncode == 0, res.stderr
+    if geometry == "crop":
+        # Still 2:1 after the crop, but not the complete sphere.
+        src = _aperture(stored, tmp_path / "cropped.mp4", 320, 160)
+    else:
+        src = tmp_path / "stretched.mp4"
+        res = run_ffmpeg(tools, ["-i", str(stored), "-c", "copy", "-aspect", "4:1", str(src)])
+        assert res.returncode == 0, res.stderr
+    with pytest.raises(ExtractionError) as failure:
+        probe_asset_timing(tools, src, expected_fps=F(2), expected_frames=2)
+    assert failure.value.stage == "asset-geometry"
     with pytest.raises(UnsupportedSourceError, match="pixel"):
         probe_source(src, tools, declared_projection="equirect")
     with pytest.raises(ArtifactValidationError, match="pixel"):
@@ -334,3 +362,11 @@ def test_leading_audio_does_not_hide_the_canonical_picture(tools, tmp_path):
         with pytest.raises(ExtractionError) as failure:
             timing(other)
         assert failure.value.stage == "asset-geometry"
+
+
+def test_only_complete_zero_crop_is_a_noop():
+    side = dict(side_data_type="Frame Cropping", crop_left=0, crop_right=0, crop_top=0, crop_bottom=0)
+    assert probe._display_axes({"side_data_list": [side]}) is None
+    del side["crop_bottom"]
+    with pytest.raises(UnsupportedSourceError, match="crop"):
+        probe._display_axes({"side_data_list": [side]})

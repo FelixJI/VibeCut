@@ -500,6 +500,10 @@ def probe_source(
     )
 
 
+_CROP_FIELDS = ("crop_left", "crop_top", "crop_right", "crop_bottom")
+_DISPLAY_SIDE_FIELDS = "side_data_type,displaymatrix,rotation," + ",".join(_CROP_FIELDS)
+
+
 def _display_axes(stream: dict[str, Any]) -> tuple[int, int] | None:
     """Accept only axis reflections and half turns of a complete 2:1 sphere.
 
@@ -516,7 +520,16 @@ def _display_axes(stream: dict[str, Any]) -> tuple[int, int] | None:
         )
     if stream.get("tags", {}).get("rotate", "0") not in (0, "0"):
         raise UnsupportedSourceError("ambiguous display rotation tag")
-    matrices = [side for side in stream.get("side_data_list", [])
+    # A container clean aperture changes what v360 sees, even when both
+    # the encoded and the cropped sizes have the expected aspect ratio.
+    sides = stream.get("side_data_list") or []
+    for side in sides:
+        if side.get("side_data_type") == "Frame Cropping" or any(key in side for key in _CROP_FIELDS):
+            if any(type(side.get(key)) is not int or side[key] != 0 for key in _CROP_FIELDS):
+                raise UnsupportedSourceError(
+                    "unsupported display crop: need all original pixels。请先导出不含显示裁切的完整画面"
+                )
+    matrices = [side for side in sides
                 if side.get("side_data_type") == "Display Matrix"
                 or "displaymatrix" in side or "rotation" in side]
     if not matrices:
@@ -555,8 +568,8 @@ def probe_display_transform(path: Path, tools: FFmpegTools, index: int, *, timeo
     report = _ffprobe_json(tools, path, [
         "-select_streams", str(index), "-read_intervals", "%+#1", "-show_streams", "-show_frames",
         "-show_entries", "stream=index,codec_type,sample_aspect_ratio:stream_tags=rotate"
-                         ":stream_side_data=side_data_type,displaymatrix,rotation"
-                         ":frame=stream_index,sample_aspect_ratio:frame_side_data=side_data_type,displaymatrix,rotation",
+                         f":stream_side_data={_DISPLAY_SIDE_FIELDS}"
+                         f":frame=stream_index,sample_aspect_ratio:frame_side_data={_DISPLAY_SIDE_FIELDS}",
     ], timeout_s=timeout_s, cancel_event=cancel_event)
     streams = report.get("streams", [])
     if len(streams) != 1 or streams[0].get("index") != index or streams[0].get("codec_type") != "video":
@@ -600,7 +613,7 @@ def _probe_rendered_video(
     probe = _ffprobe_json(tools, path, [
         *selection, "-show_format", "-show_streams", "-read_intervals", "%+#4", "-show_frames",
         "-show_entries", "format:stream:frame=stream_index,sample_aspect_ratio"
-                         ":frame_side_data=side_data_type,displaymatrix,rotation",
+                         f":frame_side_data={_DISPLAY_SIDE_FIELDS}",
     ], timeout_s=timeout_s, cancel_event=cancel_event)
     streams = probe.get("streams", [])
     video = [s for s in streams if s.get("codec_type") == "video"]
