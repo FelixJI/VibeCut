@@ -217,11 +217,8 @@ class Project:
                             f"project {self.path} is locked by another writer"
                         )
                     time.sleep(min(0.05, remaining))
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                os.write(fd, uuid.uuid4().hex[:8].encode("ascii"))
-            except OSError:
-                pass
+            # The OS lock also works on an empty file. The path may
+            # already contain unrelated data, so never write a marker.
             self._lock_owner = threading.get_ident()
             self._lock_fd = fd
             yield fd
