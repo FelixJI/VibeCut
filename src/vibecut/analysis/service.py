@@ -253,7 +253,7 @@ def analyze(
             candidates = person_candidates(candidates, observations, max_candidates=config.max_candidates)
         elif sampling_plan is None:
             candidates = observed_candidates(candidates, observations, sampling,
-                                             max_candidates=config.max_candidates,
+                                             verified_fps=asset_timing.fps, max_candidates=config.max_candidates,
                                              min_take_s=selection_params.min_take_s)
 
         with _StageTimer(metering, "select"):

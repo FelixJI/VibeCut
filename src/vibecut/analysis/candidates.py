@@ -12,6 +12,7 @@ Guarantees (task #5 contract):
 
 from __future__ import annotations
 
+import math
 from fractions import Fraction
 
 from vibecut.analysis.features import SECTOR_COUNT, SampleFeatures, sector_yaw_center
@@ -150,7 +151,7 @@ def _dense_take(t, views, lookup, duration, minimum):
 
 def observed_candidates(
     candidates: tuple[CandidateWindow, ...], observations: list[Observation] | tuple[Observation, ...],
-    plan: SamplingPlan, *, max_candidates: int, min_take_s: Fraction = Fraction(1),
+    plan: SamplingPlan, *, max_candidates: int, verified_fps: Fraction, min_take_s: Fraction = Fraction(1),
 ) -> tuple[CandidateWindow, ...]:
     """Use spare coverage slots for clear directions missed at a sampled instant."""
     slots = max_candidates - len(candidates)
@@ -165,6 +166,14 @@ def observed_candidates(
     # A long candidate can span a good picture without ever presenting
     # it. Only count images that the selection request actually includes.
     offered = {(o.view_id, o.time_rel) for c in candidates for o in candidate_observations(c, lookup)}
+    # One second may end inside a source frame. The model can select
+    # either endpoint image, so keep both whole on the verified grid.
+    rate = Fraction(verified_fps)
+
+    def edge(when):
+        return math.ceil(when * rate) / rate
+
+    minimum = min(min_take_s, plan.duration_s)
     options = []
     for i, t in enumerate(plan.times):
         frame = by_time.get(t)
@@ -180,14 +189,16 @@ def observed_candidates(
         # selector even when only the two endpoint samples are sent.
         lo = (plan.times[i - 1] + t) / 2 if i else Fraction(0)
         hi = (t + plan.times[i + 1]) / 2 if i + 1 < len(plan.times) else plan.duration_s
-        start, end = max(lo, t - 2), min(hi, t + 2)
-        minimum = min(min_take_s, plan.duration_s)
+        start, end = edge(max(lo, t - 2)), min(edge(min(hi, t + 2)), plan.duration_s)
         view = min(views)
         if end - start < minimum:
             take = _dense_take(t, views, lookup, plan.duration_s, minimum)
             if take is None:
                 continue
             view, start, end = take
+            # Keep the exact minimum at the end of a short source. Moving
+            # the start backwards can hide the first image in the summary.
+            end = min(edge(end), plan.duration_s)
         options.append((t, best, views, view, start, end))
 
     result = list(candidates)
