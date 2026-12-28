@@ -5,6 +5,7 @@ Commands:
   inspect     probe a source and print its MediaSource contract
   add-source  ingest a probed source into a project (fingerprint baseline)
   export      run the static fixed-view export and record job events
+  autocut     analyze a panorama and create an editable preview
   shots       list versions and inspect their shots
   recut       re-render or edit a saved version
 
@@ -47,6 +48,28 @@ def _parse_fps(text: str) -> Fraction:
     if fps <= 0:
         raise argparse.ArgumentTypeError(f"fps must be > 0, got {text!r}")
     return fps
+
+
+def _analysis_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("project", type=Path, help="工程目录或已有的 vibecut.project.json")
+    parser.add_argument("input", type=Path, help="标准单目全景原片（SDR）")
+    parser.add_argument("--focus", required=True, help="中文重点描述（人物/风景/时长/排除项）")
+    parser.add_argument("--person-priority", action="store_true", help="人物优先")
+    parser.add_argument("--scenery-priority", action="store_true", help="风景优先")
+    parser.add_argument("--target-duration", type=_parse_time, default=None, metavar="SEC",
+                        help="目标总时长（秒，允许误差 ≤1s）")
+    parser.add_argument("--endpoint", default="http://127.0.0.1:1234",
+                        help="本地回环模型服务（仅 127.0.0.1/::1/localhost，禁止公网）")
+    parser.add_argument("--model", default=None, help="模型 ID（默认 qwen3.8-27b@q4_k_xl，探测核实）")
+    parser.add_argument("--samples", type=int, default=12, help="全片均匀采样点数（1..64）")
+    parser.add_argument("--projection", choices=["equirect"], default=None,
+                        help="确认输入为等距柱状投影时指定，缺少投影元数据时必填")
+    parser.add_argument("--max-requests", type=int, default=32, help="模型请求预算（含重试）")
+    parser.add_argument("--images-per-request", type=int, default=8, help="每次视觉请求的图片上限（1..8）")
+    parser.add_argument("--model-budget", type=float, default=900.0, help="模型探测及推理的累计时限（秒）")
+    parser.add_argument("--timeout", type=float, default=300.0, help="单次模型请求超时秒")
+    parser.add_argument("--allow-jit-load", action="store_true",
+                        help="模型未加载时允许首个推理请求触发 JIT 加载（需显式授权 GPU 窗口；默认拒绝无人值守加载）")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -126,27 +149,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_track.add_argument("--no-audio", action="store_true")
     p_track.add_argument("--timeout", type=float, default=90)
     p_an = sub.add_parser("analyze", help="AI candidate analysis (local loopback model only, task #5)")
-    p_an.add_argument("project", type=Path, help="path to vibecut.project.json (or its directory)")
-    p_an.add_argument("input", type=Path, help="synthetic/canonical equirect source")
-    p_an.add_argument("--focus", required=True, help="中文重点描述（人物/风景/时长/排除项）")
-    p_an.add_argument("--person-priority", action="store_true", help="人物优先")
-    p_an.add_argument("--scenery-priority", action="store_true", help="风景优先")
-    p_an.add_argument("--target-duration", type=_parse_time, default=None, metavar="SEC",
-                      help="目标总时长（秒，允许误差 ≤1s）")
-    p_an.add_argument("--endpoint", default="http://127.0.0.1:1234",
-                      help="本地回环模型服务（仅 127.0.0.1/::1/localhost，禁止公网）")
-    p_an.add_argument("--model", default=None, help="模型 ID（默认用户已选 qwen3.8-27b@q4_k_xl，探测核实）")
-    p_an.add_argument("--samples", type=int, default=12, help="全片均匀采样点数（1..64）")
-    p_an.add_argument("--projection", choices=["equirect"], default=None)
-    p_an.add_argument("--max-requests", type=int, default=32, help="模型请求预算（含重试）")
-    p_an.add_argument("--images-per-request", type=int, default=8, help="每次视觉请求的图片上限（1..8）")
-    p_an.add_argument("--model-budget", type=float, default=900.0, help="模型探测及推理的累计时限（秒）")
-    p_an.add_argument("--timeout", type=float, default=300.0, help="单次模型请求超时秒")
+    _analysis_arguments(p_an)
     p_an.add_argument("--json", action="store_true", help="stdout 输出完整 JSON 结果")
-    p_an.add_argument("--allow-jit-load", action="store_true",
-                      help="模型未加载时允许首个推理请求触发 JIT 加载（需显式授权 GPU 窗口；默认拒绝无人值守加载）")
     p_an.add_argument("--out", type=Path, default=None,
                       help="把完整 JSON 写入一个新文件（原子写入，绝不覆盖已有文件）")
+    p_auto = sub.add_parser("autocut", help="从全景原片和中文重点直接生成可重剪的平面预览",
+                            epilog="示例  vibecut autocut ./trip panorama.mp4 draft.mp4 "
+                                   "--projection equirect --focus 风景优先，剪出12秒 --aspect 9:16")
+    _analysis_arguments(p_auto)
+    p_auto.add_argument("output", type=Path, help="新预览 .mp4，旁边同时保存同名 .analysis.json")
+    p_auto.add_argument("--aspect", choices=("16:9", "9:16"), default="16:9", help="预览画幅，默认 16:9")
+    p_auto.add_argument("--source-fps", action="store_true", help="按原片帧率预览，保留既有工程帧率设置")
+    p_auto.add_argument("--cpu", action="store_true", help="只用 CPU 预览")
+    p_auto.add_argument("--render-timeout", type=float, default=600.0, help="预览渲染限时秒")
+    p_auto.set_defaults(preview=True, accept_derived=False, unique_suffix=False, json=False)
     p_cast = sub.add_parser("cast-candidates", help="experiment: infer recurring subjects from local perspective images")
     p_cast.add_argument("manifest", type=Path, help="verified image and window manifest")
     p_cast.add_argument("output", type=Path, help="new candidate evidence JSON")
@@ -531,6 +547,10 @@ def _sequence_input(args, project):
         except (KeyError, TypeError, OverflowError) as exc:
             raise ValueError(f"invalid sequence JSON: {exc}") from exc
 
+    return _analysis_sequence(args, project, data)
+
+
+def _analysis_sequence(args, project, data):
     from vibecut.analysis.draft import sequence_from_analysis
 
     plan = sequence_from_analysis(data, project.sources, project.fps, args.aspect or "16:9",
@@ -545,11 +565,6 @@ def _sequence_input(args, project):
 
 
 def _cmd_sequence(args):
-    import vibecut.core.jobs as jobs
-    from vibecut.core.cache import Cache
-    from vibecut.render.dynamic import render_sequence
-    from vibecut.render.static import StaticRenderConfig
-
     tools = _resolve_tools()
     if tools is None:
         return EXIT_TOOLS
@@ -557,38 +572,56 @@ def _cmd_sequence(args):
     with project.exclusive_lock(timeout_s=0):
         project.check_revision()
         plan = _sequence_input(args, project)
-        if not (args.preview or args.accept_derived) and any(
-            clip.path.camera.provenance == "derived" for clip in plan.clips
-        ):
-            raise ValueError("包含自动机位，请用 --preview 预览。确认后加 --accept-derived 输出成片")
-        plan.validate_sources(project.sources)
-        job_id = jobs.new_job_id()
+        return _render_plan_locked(args, project, tools, plan)
 
-        def register():
-            project.sequences[job_id] = plan
-            project.save()
-            for status in ("queued", "running"):
-                project.add_job_event(jobs.make_event(job_id, project.revision, status))
 
-        # Check the media before saving a new draft or revision. Reuse the
-        # renderer's source check without another full read of the panorama.
-        defer_registration = args.command == "recut" or args.from_analysis
-        if not defer_registration:
-            register()
-        width, height = (640, 360) if args.preview else (1920, 1080)
-        if plan.aspect == "9:16":
-            width, height = height, width
-        config = StaticRenderConfig(out_width=width, out_height=height, crf=26 if args.preview else 18,
-                                    timeout_s=args.timeout, backend="cpu" if args.cpu else "auto", preview=args.preview)
-        result = render_sequence(plan, project.sources, tools, args.output, config,
-                                 on_exists="unique" if args.unique_suffix else "fail",
-                                 cache=Cache(project.path.parent / ".vibecut-cache"), job_id=job_id,
-                                 accept_derived=args.accept_derived, on_ready=register if defer_registration else None)
-        for status, note in result.events:
-            print(f"{status}: {note}")
-        if job_id not in project.sequences:
-            return _render_failure(result)
-        return _record_result(project, result, job_id)
+def _render_plan_locked(args, project, tools, plan):
+    import vibecut.core.jobs as jobs
+    from vibecut.core.cache import Cache
+    from vibecut.render.dynamic import render_sequence
+    from vibecut.render.static import StaticRenderConfig
+
+    if not (args.preview or args.accept_derived) and any(
+        clip.path.camera.provenance == "derived" for clip in plan.clips
+    ):
+        raise ValueError("包含自动机位，请用 --preview 预览。确认后加 --accept-derived 输出成片")
+    plan.validate_sources(project.sources)
+    job_id = jobs.new_job_id()
+
+    def register():
+        project.sequences[job_id] = plan
+        project.save()
+        for status in ("queued", "running"):
+            project.add_job_event(jobs.make_event(job_id, project.revision, status))
+
+    # Check the media before saving a new draft or revision. Reuse the
+    # renderer's source check without another full read of the panorama.
+    defer_registration = args.command in ("recut", "autocut") or args.from_analysis
+    if not defer_registration:
+        register()
+    width, height = (640, 360) if args.preview else (1920, 1080)
+    if plan.aspect == "9:16":
+        width, height = height, width
+    config = StaticRenderConfig(out_width=width, out_height=height, crf=26 if args.preview else 18,
+                                timeout_s=getattr(args, "render_timeout", args.timeout),
+                                backend="cpu" if args.cpu else "auto", preview=args.preview)
+    result = render_sequence(plan, project.sources, tools, args.output, config,
+                             on_exists="unique" if args.unique_suffix else "fail",
+                             cache=Cache(project.path.parent / ".vibecut-cache"), job_id=job_id,
+                             accept_derived=args.accept_derived, on_ready=register if defer_registration else None)
+    for status, note in result.events:
+        print(f"{status}: {note}")
+    if job_id not in project.sequences:
+        return _render_failure(result)
+    code = _record_result(project, result, job_id)
+    if code == EXIT_OK and args.command == "autocut":
+        print(f"预览版本  {job_id}")
+        project_arg = _example_path(project.path, "工程路径")
+        flags = " --cpu" if args.cpu else ""
+        print(f"查看镜头  vibecut shots {project_arg} {job_id}")
+        print(f"重剪预览  vibecut recut {project_arg} {job_id} 新文件.mp4 --preview{flags}")
+        print("请先看过预览，确认自动机位后再将 --preview 换成 --accept-derived 导出成片。")
+    return code
 
 
 def _record_result(project, result, job_id):
@@ -682,6 +715,97 @@ def _cmd_cast_candidates(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _autocut_project(args):
+    """Reject name collisions before creating a project or starting media work."""
+    from vibecut.core.project import PROJECT_FILENAME, Project, ProjectError
+
+    if not math.isfinite(args.render_timeout) or args.render_timeout <= 0:
+        raise ValueError("--render-timeout 需要大于 0 的有限秒数")
+    if args.output.suffix.lower() != ".mp4":
+        raise ValueError("请为预览指定新的 .mp4 文件")
+    if not args.input.is_file():
+        raise ValueError("找不到全景原片")
+    draft = args.output.with_suffix(".analysis.json")
+    if args.output.exists() or args.output.is_symlink():
+        raise ProjectError(f"预览目标已存在，请更换文件名  {args.output}")
+    if draft.exists() or draft.is_symlink():
+        raise ProjectError(f"分析记录已存在，请更换预览文件名  {draft}。"
+                           "如其中有有效选片，可用 render-sequence 的 --from-analysis --preview 继续。")
+    location = args.project
+    if location.resolve() == args.input.resolve():
+        raise ProjectError("原片不能用作工程文件")
+    if location.is_file() and location.suffix.lower() != ".json":
+        raise ValueError("请指定工程目录或已有工程 JSON")
+    if location.is_file() or (location.name == PROJECT_FILENAME and not location.is_dir()):
+        path = location
+    else:
+        if not location.is_dir() and location.suffix.lower() == ".json":
+            raise ValueError(f"新建工程请指定目录或 {PROJECT_FILENAME}")
+        path = location / PROJECT_FILENAME
+
+    record = path.resolve()
+    if record == args.input.resolve():
+        raise ProjectError("原片不能用作工程文件")
+    for item in (path, args.output):
+        for parent in item.parents:
+            if parent.is_dir():
+                break
+            if parent.exists() or parent.is_symlink():
+                raise ProjectError(f"上级路径无法用作目录  {parent}")
+    targets = (args.output.resolve(), draft.resolve())
+
+    def conflicts(other):
+        # A file cannot later be restored where we have made a directory
+        # (or where we have taken the name of its parent directory).
+        return any(other.is_relative_to(t) or t.is_relative_to(other) for t in targets)
+
+    if conflicts(record):
+        raise ProjectError("工程路径与预览或分析文件冲突")
+    if path.is_symlink():
+        raise ProjectError("请直接指定工程文件所在目录，不要使用工程文件的符号链接")
+    if path.is_file():
+        project = _load_project(path)
+        if any(conflicts(Path(item.path).resolve()) for item in (*project.sources.values(), *project.assets)):
+            raise ProjectError("输出路径与已登记的工程素材冲突，请选择其他位置")
+        return project, draft, False
+    if path.exists():
+        raise ProjectError("工程文件位置被目录占用")
+    return Project.create(path.parent), draft, True
+
+
+def _register_autocut_source(project, source, new_project):
+    if new_project:
+        project.fps = source.video.fps
+    previous = project.sources.get(source.source_id)
+    project.add_source(source)
+    registered = project.sources[source.source_id]
+    if registered != previous:
+        project.save()
+    return registered
+
+
+def _example_path(path, placeholder):
+    """Quote ordinary paths literally in both PowerShell and POSIX examples."""
+    name = str(path.absolute())
+    if not name.isprintable() or any(mark in name for mark in "'‘’‚‛"):
+        return placeholder
+    return f"'{name}'"
+
+
+def _preview_analysis_locked(args, project, tools, payload, draft):
+    if payload.get("plan_status") not in ("short", "complete"):
+        print("没有可预览的选片。请检查分析记录、重点与请求预算，用新的输出名重试。", file=sys.stderr)
+        return EXIT_RENDER
+    project_arg = _example_path(project.path, "工程路径")
+    draft_arg = _example_path(draft, "分析文件路径")
+    flags = (" --source-fps" if args.source_fps else "") + (" --cpu" if args.cpu else "")
+    print(f"离线重试或换画幅  vibecut render-sequence {project_arg} {draft_arg} 新文件.mp4 "
+          f"--from-analysis --preview --aspect {args.aspect}{flags}", flush=True)
+    plan = _analysis_sequence(args, project, payload)
+    print(f"制作平面预览  {args.output}", flush=True)
+    return _render_plan_locked(args, project, tools, plan)
+
+
 def _cmd_analyze(args: argparse.Namespace) -> int:
     import threading
 
@@ -713,15 +837,22 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     tools = _resolve_tools()
     if tools is None:
         return EXIT_TOOLS
-    if args.out is not None and Path(args.out).exists():
-        # fail fast: never spend GPU time just to discover the target exists
-        print(f"error: output already exists (never overwritten): {args.out}", file=sys.stderr)
-        return EXIT_CONFLICT
 
-    project = _load_project(args.project)
+    autocut = args.command == "autocut"
+    if autocut:
+        project, out, new_project = _autocut_project(args)
+    else:
+        out = args.out
+        if out is not None and out.exists():
+            print(f"error: output already exists (never overwritten): {out}", file=sys.stderr)
+            return EXIT_CONFLICT
+        project = _load_project(args.project)
+
     # Hold the project job lock from probe through revision-checked publication.
     with project.exclusive_lock(timeout_s=0):
         project.check_revision()
+        if autocut:
+            print(f"检查全景原片  {args.input}", flush=True)
         source, code = _probe_or_exit(args.input, tools, args.projection)
         if source is None:
             return code
@@ -730,6 +861,10 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
                     and existing.content_fingerprint != source.content_fingerprint:
                 print("error: source content changed since ingest", file=sys.stderr)
                 return EXIT_CONFLICT
+        if autocut:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            source = _register_autocut_source(project, source, new_project)
+            print(f"工程  {project.path}  分析重点与候选镜头", flush=True)
         asset = next((a for a in project.assets if a.source_id == source.source_id and a.kind == "proxy"), None)
 
         cache = Cache(Path(project.path).parent / ".vibecut-cache")
@@ -744,17 +879,28 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
 
         project.check_revision()
         payload = result.to_json()
-        if args.out is not None and not _write_result_noclobber(Path(args.out), payload):
-            print(f"error: output already exists (never overwritten): {args.out}", file=sys.stderr)
+        if out is not None and not _write_result_noclobber(out, payload, before_publish=project.check_revision):
+            print(f"error: output already exists (never overwritten): {out}", file=sys.stderr)
             return EXIT_CONFLICT
 
+        if autocut:
+            print(f"分析状态  {result.status}  记录  {out}", flush=True)
         if args.json:
             import json as _json
 
             print(_json.dumps(payload, ensure_ascii=False, indent=1, sort_keys=True))
         else:
             _print_analysis_summary(result)
+        code = _analysis_exit_code(result)
+        if not autocut:
+            return code
+        if code != EXIT_OK:
+            print("未生成预览。排除上述问题后请换一个新输出名重试。", file=sys.stderr)
+            return code
+        return _preview_analysis_locked(args, project, tools, payload, out)
 
+
+def _analysis_exit_code(result):
     if result.status == "ai-unavailable":
         diag = result.diagnostics[0] if result.diagnostics else {}
         print(f"AI 不可用（stage={diag.get('stage')} code={diag.get('code')}）：{diag.get('message', '')}", file=sys.stderr)
@@ -894,6 +1040,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "add-x6": _cmd_add_x6,
         "export": _cmd_export,
         "analyze": _cmd_analyze,
+        "autocut": _cmd_analyze,
         "cast-candidates": _cmd_cast_candidates,
         "track-subject": _cmd_track_subject,
         "render-sequence": _cmd_sequence,

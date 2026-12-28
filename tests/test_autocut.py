@@ -1,0 +1,256 @@
+"""From one local focus request to an editable preview and offline recovery."""
+import json
+from fractions import Fraction as F
+
+import pytest
+from analysis_offline_server import OfflineLM, select_payload
+from conftest import (audio_onset_seconds, make_marker_equirect, make_tone_audio, mux_av,
+                      requires_ffmpeg, run_ffprobe_json)
+from test_analysis_service import fill_observe_script
+from test_recut import center_pixels
+
+from vibecut import cli
+from vibecut.core.contracts import CONTRACT_VERSION, CameraPath, CameraView, EditPlan
+from vibecut.core.project import PROJECT_FILENAME, Project
+
+
+def run(*args):
+    return cli.main(list(map(str, args)))
+
+
+def focus_args(lm):
+    return ["--focus", "风景优先，剪出4秒", "--samples", 2, "--projection", "equirect",
+            "--endpoint", lm.base_url, "--cpu"]
+
+
+def recommend(lm):
+    lm.chat_script.append({"content": select_payload([
+        dict(candidate_id=cid, img_ids=[image], relevance=0.98, confidence=0.95, reason="clear")
+        for cid, image in [("c0003", "s00.eq-90"), ("c0010", "s01.eq+90")]
+    ])})
+
+
+@requires_ffmpeg
+def test_one_step_preview_reopens_reuses_and_reedits_without_a_model(tools, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tools.ffmpeg))
+    monkeypatch.setenv("VIBECUT_FFPROBE", str(tools.ffprobe))
+    pano = make_marker_equirect(tools, tmp_path / "marker.mp4", yaw_deg=-90, pitch_deg=0, span_deg=9, frames=120)
+    tone = make_tone_audio(tools, tmp_path / "tone.m4a", seconds=4, onset_s=2.5)
+    src = mux_av(tools, pano, tone, tmp_path / "旅行 原片.mp4", audio_offset_s=0)
+    root = tmp_path / "新 工程"
+    dest = root / "预览 竖版.mp4"
+    draft = dest.with_suffix(".analysis.json")
+    lm = OfflineLM().start()
+    try:
+        fill_observe_script(lm, 2)
+        recommend(lm)
+        args = ["autocut", root, src, dest, "--aspect", "9:16", *focus_args(lm)]
+        assert run(*args) == 0
+        report = capsys.readouterr().out
+        assert [c["images"] for c in lm.chat_calls] == [8, 6, 8, 6, 0]
+        doc = json.loads(draft.read_text(encoding="utf-8"))
+        assert doc["plan_status"] == "complete" and len(doc["plan"]["segments"]) == 2
+        saved = Project.load(root / PROJECT_FILENAME)
+        sid, = saved.sources
+        job, = saved.sequences
+        sequence = saved.sequences[job]
+        assert saved.jobs[-1].status == "succeeded"
+        assert sequence.aspect == "9:16" and sequence.duration_rel == 4 and sequence.project_fps == 30
+        assert all(word in report for word in (str(draft), job[:8], "9:16", "30 fps", "recut"))
+        v, a = run_ffprobe_json(tools, dest)["streams"]
+        assert (v["width"], v["height"], int(v["nb_frames"])) == (360, 640, 120)
+        assert a["codec_name"] == "aac" and audio_onset_seconds(tools, dest) == pytest.approx(2.5, abs=0.04)
+        pixels = center_pixels(tools, dest)
+        assert min(pixels[:60]) > 200 and max(pixels[60:]) < 40
+        automatic = draft.read_bytes()
+        manual = EditPlan(CONTRACT_VERSION, sid, F(0), F(1), saved.fps,
+                          CameraPath(CONTRACT_VERSION, ((F(0), CameraView(12)),)))
+        saved.plans["locked"] = manual
+        saved.save()
+        before = saved.path.read_bytes()
+        assert run(*args) == 5
+        assert saved.path.read_bytes() == before and draft.read_bytes() == automatic
+
+        repeat = tmp_path / "另一版.mp4"
+        assert run("autocut", saved.path, src, repeat, *focus_args(lm)) == 0
+        assert len(lm.chat_calls) == 5
+        meter = json.loads(repeat.with_suffix(".analysis.json").read_text(encoding="utf-8"))["metering"]
+        assert meter["request_count"] == 0 and meter["cache"]["observation_batches_hit"] == 4
+        assert meter["cache"]["selection"] == "hit"
+
+        # Another application wins the output name while selection runs.
+        # The saved analysis should suffice for a retry without the model.
+        busy = tmp_path / "busy.mp4"
+        recommend(lm)
+        publish = cli._write_result_noclobber
+
+        def competing_output(*args, **kwargs):
+            with busy.open("xb") as f:
+                f.write(b"other output")
+            return publish(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(cli, "_write_result_noclobber", competing_output)
+            assert run("autocut", root, src, busy, *focus_args(lm), "--target-duration", 3) == 5
+        assert busy.read_bytes() == b"other output" and len(lm.chat_calls) == 6
+        recovery = busy.with_suffix(".analysis.json")
+        retry_data = json.loads(recovery.read_text(encoding="utf-8"))
+        assert retry_data["metering"]["cache"]["observation_batches_hit"] == 4
+        assert retry_data["metering"]["request_count"] == 1 and retry_data["plan"]["segments"]
+    finally:
+        lm.stop()
+    current = Project.load(saved.path)
+    assert current.plans["locked"] == manual and current.sequences[job] == sequence
+    assert len(current.sequences) == 2 and current.sequences[current.jobs[-1].job_id].aspect == "16:9"
+    recovered = tmp_path / "retry.mp4"
+    assert run("render-sequence", root, recovery, recovered, "--from-analysis", "--preview", "--cpu") == 0
+    assert recovered.is_file() and busy.read_bytes() == b"other output"
+    assert run("shots", root, job[:8]) == 0
+    edited = tmp_path / "edit.mp4"
+    assert run("recut", root, job[:8], edited, "--keep", 1, "--cpu") == 2
+    assert not edited.exists()
+    assert run("recut", root, job[:8], edited, "--keep", 1, "--preview", "--cpu") == 0
+    assert len(center_pixels(tools, edited)) == 60 and draft.read_bytes() == automatic
+
+
+@pytest.mark.parametrize("case,exit_code", [
+    ("source", 5), ("existing", 5), ("analysis", 5), ("type", 2),
+    ("endpoint", 2), ("directory", 5), ("project", 5), ("ancestor", 5),
+    ("parent", 5), ("missing_file", 2), ("record", 5), ("invalid_time", 2),
+])
+def test_refuse_conflicts_and_invalid_inputs_before_probe(tmp_path, monkeypatch, case, exit_code):
+    source = tmp_path / "in.mp4"
+    source.write_bytes(b"source")
+    output = tmp_path / "out.mp4"
+    root = tmp_path / "project"
+    extra = []
+    if case == "source":
+        output = source
+    elif case == "existing":
+        output.write_bytes(b"previous")
+    elif case == "analysis":
+        output.with_suffix(".analysis.json").write_bytes(b"saved analysis")
+    elif case == "type":
+        output = output.with_suffix(".avi")
+    elif case == "endpoint":
+        extra = ["--endpoint", "https://example.invalid"]
+    elif case == "directory":
+        output.mkdir()
+    elif case == "project":
+        root = output
+    elif case == "ancestor":
+        root = output / "subfolder"
+    elif case == "parent":
+        output = source / "draft.mp4"
+    elif case == "missing_file":
+        root = tmp_path / "missing.json"
+    elif case == "record":
+        root = output.with_suffix(".analysis.json") / "nested"
+    elif case == "invalid_time":
+        extra = ["--render-timeout", "inf"]
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("obvious collisions must not start the media pipeline")
+
+    monkeypatch.setattr(cli, "_probe_or_exit", unexpected)
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    files = {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    assert run("autocut", root, source, output, "--focus", "风景", *extra) == exit_code
+    assert {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == files
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("conflict", ["same", "child", "parent", "analysis"])
+def test_missing_registered_source_is_never_replaced_by_preview(tmp_path, monkeypatch, capsys, conflict):
+    from dataclasses import replace
+    from test_contracts import make_source
+
+    src = tmp_path / "new.mp4"
+    src.write_bytes(b"another source")
+    out = tmp_path / "missing.mp4"
+    saved = Project.create(tmp_path / "saved")
+    registered = out
+    if conflict == "child":
+        out = registered / "draft.mp4"
+    elif conflict == "parent":
+        registered = out / "recording.mp4"
+    elif conflict == "analysis":
+        registered = out.with_suffix(".analysis.json") / "recording.mp4"
+    saved.add_source(replace(make_source(), path=str(registered)))
+    saved.save()
+    before = saved.path.read_bytes()
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    monkeypatch.setattr(cli, "_probe_or_exit", lambda *a: pytest.fail("known source conflict"))
+    assert run("autocut", saved.path, src, out, "--focus", "人物") == 5
+    assert "工程素材" in capsys.readouterr().err and not out.exists()
+    assert not registered.exists()
+    assert saved.path.read_bytes() == before
+
+
+@requires_ffmpeg
+def test_unsupported_panorama_stops_before_model_or_new_project(tmp_path, tools, monkeypatch):
+    from vibecut.analysis import service
+
+    src = make_marker_equirect(tools, tmp_path / "unknown.mp4", yaw_deg=0, pitch_deg=0, frames=5)
+    raw = src.read_bytes()
+    root = tmp_path / "project"
+    target = tmp_path / "target.mp4"
+    monkeypatch.setattr(cli, "_resolve_tools", lambda: tools)
+    monkeypatch.setattr(service, "analyze", lambda *a, **kw: pytest.fail("unsupported source reached analysis"))
+    assert run("autocut", root, src, target, "--focus", "风景") != 0
+    assert not (root / PROJECT_FILENAME).exists()
+    assert not target.exists() and not target.with_suffix(".analysis.json").exists()
+    assert src.read_bytes() == raw
+
+
+@pytest.mark.parametrize("status", ["empty", "cancelled", "ai-unavailable", "failed", "late", "existing"])
+def test_autocut_never_publishes_a_false_preview(tmp_path, monkeypatch, capsys, status):
+    from dataclasses import replace
+    from test_contracts import make_source
+    from vibecut.analysis import service
+    from vibecut.analysis.plan import AnalysisResult, MeteringReport, SelectionPlan
+    from vibecut.core.project import ProjectLockedError
+
+    src = tmp_path / "in.mp4"
+    src.write_bytes(b"owned fixture")
+    root = tmp_path / "project"
+    out = tmp_path / "out.mp4"
+    draft = out.with_suffix(".analysis.json")
+    path = root / PROJECT_FILENAME
+    source = replace(make_source(), path=str(src))
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    monkeypatch.setattr(cli, "_probe_or_exit", lambda *args: (source, 0))
+
+    def analyze(*args, **kwargs):
+        saved = Project.load(path)
+        assert saved.sources[source.source_id] == source
+        with pytest.raises(ProjectLockedError), saved.exclusive_lock(timeout_s=0):
+            pytest.fail("a competing project task got the lock")
+        if status == "existing":
+            draft.write_bytes(b"competing writer")
+        plan = SelectionPlan("empty", (), F(3), F(0), "no selection") if status == "empty" else None
+        return AnalysisResult(status="succeeded" if plan else "failed" if status in ("late", "existing") else status,
+                              plan_status="empty" if plan else None, source_id=source.source_id, asset_id="proxy",
+                              focus={}, plan=plan, candidates=(), observations=(), model_info=None,
+                              diagnostics=({"stage": "select", "message": "no selection"},), metering=MeteringReport())
+
+    monkeypatch.setattr(service, "analyze", analyze)
+    if status == "late":
+        publish = cli._write_result_noclobber
+
+        def late(*args, **kwargs):
+            old = json.loads(path.read_text(encoding="utf-8"))
+            old["revision"] += 1
+            path.write_text(json.dumps(old), encoding="utf-8")
+            return publish(*args, **kwargs)
+
+        monkeypatch.setattr(cli, "_write_result_noclobber", late)
+    assert run("autocut", root, src, out, "--focus", "人物优先") == (5 if status in ("late", "existing") else 4)
+    assert not out.exists() and not Project.load(path).sequences
+    assert "预览版本" not in capsys.readouterr().out
+    if status == "late":
+        assert not draft.exists()
+    elif status == "existing":
+        assert draft.read_bytes() == b"competing writer"
+    else:
+        assert json.loads(draft.read_text(encoding="utf-8"))["status"] == ("succeeded" if status == "empty" else status)
