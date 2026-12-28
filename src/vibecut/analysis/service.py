@@ -30,7 +30,8 @@ from pathlib import Path
 from typing import Optional
 
 from vibecut.analysis import cachekeys
-from vibecut.analysis.candidates import discover_candidates
+from vibecut.analysis.candidates import candidate_observations as _candidate_observations
+from vibecut.analysis.candidates import discover_candidates, observed_candidates
 from vibecut.analysis.framing import compare_person_moments, person_candidates, person_samples, recurring_views, stable_person_spans
 from vibecut.analysis.errors import AIUnavailableError, AnalysisError, BudgetExhaustedError, ExtractionError, ModelCancelledError, SourceUnavailableError
 from vibecut.analysis.features import compute_features, features_from_json, features_to_json
@@ -142,7 +143,7 @@ def analyze(
     the verified source duration, the asset's real displayed-frame grid and
     the effective request/view/size budgets, and runs through exactly the
     same asset, probe and source-content checks. ``None`` keeps the default
-    flow and its cache identities byte-for-byte.
+    uniform sampling flow. Changed candidates invalidate only the selection.
     """
     cancel_event = cancel_event or threading.Event()
     metering = MeteringReport(budget=config.budget_json())
@@ -250,6 +251,10 @@ def analyze(
 
         if focus.priority == "person":
             candidates = person_candidates(candidates, observations, max_candidates=config.max_candidates)
+        elif sampling_plan is None:
+            candidates = observed_candidates(candidates, observations, sampling,
+                                             verified_fps=asset_timing.fps, max_candidates=config.max_candidates,
+                                             min_take_s=selection_params.min_take_s)
 
         with _StageTimer(metering, "select"):
             plan, select_diagnostics = _select(
@@ -439,21 +444,6 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
         metering.cache["observation_batches_hit"] = hits
         metering.cache["observation_batches_miss"] = misses
     return observations, partial_reason
-
-
-def _candidate_observations(
-    candidate: CandidateWindow, observations: dict[tuple[str, Fraction], Observation],
-) -> list[Observation]:
-    """Use the first and last available same-view samples inside the half-open window."""
-    start, end = candidate.start_rel, candidate.end_rel
-    samples = sorted(
-        (o for (view, t), o in observations.items() if view == candidate.view_id and start <= t < end),
-        key=lambda o: o.time_rel,
-    )
-    if len(samples) > 2:
-        samples = [samples[0], samples[-1]]
-    # Preserve the selector's existing nearest-boundary-first presentation order.
-    return sorted(samples, key=lambda o: min(o.time_rel - start, end - o.time_rel))
 
 
 def _select(source, asset, cache, client, config, focus, candidates, observations, sampling, metering, cancel_event, selection_params):
