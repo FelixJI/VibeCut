@@ -90,7 +90,8 @@ class AssetTiming:
     fps: Fraction
 
 
-def probe_asset_timing(tools, media_path, *, expected_fps, expected_frames, cancel_event=None, timeout_s=30.0):
+def probe_asset_timing(tools, media_path, *, expected_fps, expected_frames, cancel_event=None,
+                       timeout_s=30.0, proxy_id: str | None = None):
     """Check normalized geometry and packet timing without decoding the full panorama."""
     from vibecut.media.probe import (
         _probe_rendered_video, _video_packet_pts, _verify_cfr, ArtifactValidationError, ProbeError, UnsupportedSourceError,
@@ -110,6 +111,16 @@ def probe_asset_timing(tools, media_path, *, expected_fps, expected_frames, canc
         )
         if int(video["width"]) != 2 * int(video["height"]):
             raise ArtifactValidationError("expected a 2:1 panorama")
+        if proxy_id is not None:
+            from vibecut.media.proxy import registered_proxy_size
+
+            size = registered_proxy_size(Path(media_path), proxy_id)
+            # A loose copy does not prove that apparent right/bottom
+            # padding was requested. Existing unpadded copies still work.
+            if size is None:
+                size = (video["coded_width"], video["coded_height"])
+            if (video["width"], video["height"]) != size:
+                raise ArtifactValidationError("proxy display size disagrees with its recorded or coded dimensions")
         time_base = Fraction(video["time_base"])
         pts = _video_packet_pts(tools, Path(media_path), int(video["index"]),
                                 timeout_s=remaining(), cancel_event=cancel_event)

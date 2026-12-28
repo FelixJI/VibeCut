@@ -502,6 +502,35 @@ def probe_source(
 
 _CROP_FIELDS = ("crop_left", "crop_top", "crop_right", "crop_bottom")
 _DISPLAY_SIDE_FIELDS = "side_data_type,displaymatrix,rotation," + ",".join(_CROP_FIELDS)
+_DISPLAY_FRAME_FIELDS = "stream_index,width,height,sample_aspect_ratio," + ",".join(_CROP_FIELDS)
+
+
+def _check_coded_window(stream: dict[str, Any], frames: list[dict[str, Any]]) -> None:
+    """Read the decoder's untrimmed window without changing actual playback."""
+    width, height = stream.get("width"), stream.get("height")
+    coded_w, coded_h = stream.get("coded_width"), stream.get("coded_height")
+    if not all(type(n) is int and n > 0 for n in (width, height, coded_w, coded_h)):
+        raise ProbeError("cannot verify coded display dimensions")
+
+    # AVC macroblocks can be paired for interlacing. HEVC coding tree
+    # blocks can span 64 samples. Allow padding up to the next boundary,
+    # but never discard whole blocks or move the panorama's origin.
+    interlaced = stream.get("field_order") in ("tt", "bb", "tb", "bt")
+    block_w, block_h = (64, 64) if stream.get("codec_name") == "hevc" else (16, 32 if interlaced else 16)
+    message = "unsupported display crop: need all original pixels。请先导出无偏移、无裁切的完整画面"
+    pad_w, pad_h = (-width) % block_w, (-height) % block_h
+    if not (0 <= coded_w - width <= pad_w and 0 <= coded_h - height <= pad_h):
+        raise UnsupportedSourceError(message)
+    for frame in frames:
+        if not all(type(frame.get(k)) is int and frame[k] > 0 for k in ("width", "height")):
+            raise ProbeError("cannot verify uncropped frame dimensions")
+        edges = [frame.get(name) for name in _CROP_FIELDS]
+        if not all(type(n) is int and n >= 0 for n in edges):
+            raise ProbeError("cannot verify codec crop offsets")
+        left, top, right, bottom = edges
+        if (left or top or (frame["width"], frame["height"]) != (coded_w, coded_h)
+                or width + right != coded_w or height + bottom != coded_h):
+            raise UnsupportedSourceError(message)
 
 
 def _display_axes(stream: dict[str, Any]) -> tuple[int, int] | None:
@@ -566,16 +595,20 @@ def probe_display_transform(path: Path, tools: FFmpegTools, index: int, *, timeo
     decode the entire source or mistake a discard packet for a timing anchor.
     """
     report = _ffprobe_json(tools, path, [
-        "-select_streams", str(index), "-read_intervals", "%+#1", "-show_streams", "-show_frames",
-        "-show_entries", "stream=index,codec_type,sample_aspect_ratio:stream_tags=rotate"
+        "-apply_cropping", "0", "-select_streams", str(index), "-read_intervals", "%+#1",
+        "-show_streams", "-show_frames",
+        "-show_entries", "stream=index,codec_type,codec_name,field_order,width,height,coded_width,coded_height,"
+                         "sample_aspect_ratio:stream_tags=rotate"
                          f":stream_side_data={_DISPLAY_SIDE_FIELDS}"
-                         f":frame=stream_index,sample_aspect_ratio:frame_side_data={_DISPLAY_SIDE_FIELDS}",
+                         f":frame={_DISPLAY_FRAME_FIELDS}:frame_side_data={_DISPLAY_SIDE_FIELDS}",
     ], timeout_s=timeout_s, cancel_event=cancel_event)
     streams = report.get("streams", [])
     if len(streams) != 1 or streams[0].get("index") != index or streams[0].get("codec_type") != "video":
         raise ProbeError("cannot verify video display transform")
     axes = _display_axes(streams[0])
-    for frame in report.get("frames", []):
+    frames = report.get("frames", [])
+    _check_coded_window(streams[0], frames)
+    for frame in frames:
         frame_axes = _display_axes(frame)
         if frame_axes is not None and frame_axes != axes:
             raise UnsupportedSourceError("frame-level display transform has no matching stream matrix")
@@ -611,8 +644,8 @@ def _probe_rendered_video(
     # Final exports need all tracks for audio and metadata validation.
     selection = ["-select_streams", "v"] if video_only else []
     probe = _ffprobe_json(tools, path, [
-        *selection, "-show_format", "-show_streams", "-read_intervals", "%+#4", "-show_frames",
-        "-show_entries", "format:stream:frame=stream_index,sample_aspect_ratio"
+        "-apply_cropping", "0", *selection, "-show_format", "-show_streams", "-read_intervals", "%+#4", "-show_frames",
+        "-show_entries", f"format:stream:frame={_DISPLAY_FRAME_FIELDS}"
                          f":frame_side_data={_DISPLAY_SIDE_FIELDS}",
     ], timeout_s=timeout_s, cancel_event=cancel_event)
     streams = probe.get("streams", [])
@@ -627,6 +660,7 @@ def _probe_rendered_video(
     try:
         if any(_display_axes(item) not in (None, (65536, 65536)) for item in [v, *frames]):
             raise ArtifactValidationError("output carries an unapplied display transform")
+        _check_coded_window(v, frames)
     except UnsupportedSourceError as exc:
         raise ArtifactValidationError(f"invalid output display transform: {exc}") from exc
     return probe, v

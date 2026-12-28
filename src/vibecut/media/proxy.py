@@ -9,6 +9,7 @@ stale object handed in after the file changed cannot produce a false hit.
 from __future__ import annotations
 
 import math
+import re
 import threading
 import os
 import tempfile
@@ -21,9 +22,29 @@ from vibecut.core.cache import Cache, CacheError, copy_file_checked, normalized_
 from vibecut.core.contracts import CONTRACT_VERSION, ColorContract, MediaSource, NormalizedAsset, TimeMap
 from vibecut.media.ffmpeg import FFmpegMissingError, FFmpegTools
 from vibecut.media.probe import (
-    ProbeCancelledError, ProbeError, ProbeTimeoutError, UnsupportedSourceError,
+    ArtifactValidationError, ProbeCancelledError, ProbeError, ProbeTimeoutError, UnsupportedSourceError,
     content_fingerprint, probe_display_transform, validate_output,
 )
+
+
+def registered_proxy_size(path: Path, asset_id: str) -> tuple[int, int] | None:
+    """Read the producer's width and height without scanning for generations."""
+    match = re.fullmatch(r"([0-9a-f]{64})(?:\.payload-[^.]+)?\.bin", path.name)
+    if not match or asset_id != f"v1:{match[1][:16]}":
+        return None
+    # Older generations for this key have the same target size. The
+    # published manifest is authoritative even if its payload is newer.
+    try:
+        hit = Cache(path.parent).get(match[1])
+    except CacheError as exc:
+        raise ArtifactValidationError("invalid proxy cache record") from exc
+    if hit is None:
+        return None
+    meta, _ = hit
+    w, h = meta.get("width"), meta.get("height")
+    if meta.get("kind") != "proxy" or type(w) is not int or type(h) is not int or not (w > 0 and h > 0):
+        raise ArtifactValidationError("invalid registered proxy dimensions")
+    return w, h
 
 
 def _source_duration_s(source: MediaSource) -> Fraction:

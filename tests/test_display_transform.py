@@ -42,6 +42,7 @@ def _aperture(original, path, width, height):
     path.write_bytes(data)
     return path
 
+
 def _marker(tools, path, yaw, pitch):
     return make_marker_equirect(tools, path, yaw_deg=yaw, pitch_deg=pitch, span_deg=12,
                                 fps=F(2), frames=2)
@@ -219,7 +220,7 @@ def test_transformed_cache_hit_fails_before_commit_and_can_retry(tools, tmp_path
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("geometry", ["stretch", "crop"])
+@pytest.mark.parametrize("geometry", ["stretch", "crop", "offset", "overscan"])
 def test_reject_invalid_geometry_on_ingest_reopen_and_output(tools, tmp_path, monkeypatch, geometry):
     from vibecut.analysis.errors import ExtractionError
     from vibecut.analysis.extract import probe_asset_timing
@@ -228,6 +229,14 @@ def test_reject_invalid_geometry_on_ingest_reopen_and_output(tools, tmp_path, mo
     if geometry == "crop":
         # Still 2:1 after the crop, but not the complete sphere.
         src = _aperture(stored, tmp_path / "cropped.mp4", 320, 160)
+    elif geometry in ("offset", "overscan"):
+        # Same 2:1 aspect. Either the origin moves inside one macroblock
+        # or whole macroblocks disappear from the right and bottom.
+        crop = ("crop_left=4:crop_right=4:crop_top=2:crop_bottom=2" if geometry == "offset"
+                else "crop_right=320:crop_bottom=160")
+        src = tmp_path / "cropped.mp4"
+        res = run_ffmpeg(tools, ["-i", str(stored), "-c", "copy", "-bsf:v", "h264_metadata=" + crop, str(src)])
+        assert res.returncode == 0, res.stderr
     else:
         src = tmp_path / "stretched.mp4"
         res = run_ffmpeg(tools, ["-i", str(stored), "-c", "copy", "-aspect", "4:1", str(src)])
@@ -291,7 +300,9 @@ def test_preflight_process_failure_records_a_failed_job(tools, tmp_path, monkeyp
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("bad", ["mirror", "frame", "stretch", "flat"])
+@pytest.mark.parametrize("bad", [
+    "mirror", "frame", "stretch", "flat", "codec-crop", "edge-crop", "resized",
+])
 def test_reopened_proxy_cannot_change_the_analysis_or_tracking_view(tools, tmp_path, bad):
     from dataclasses import replace
 
@@ -307,9 +318,17 @@ def test_reopened_proxy_cannot_change_the_analysis_or_tracking_view(tools, tmp_p
     path = tmp_path / "substitute.mp4"
     if bad == "flat":
         _encode_gray_video(tools, path, [bytes(320 * 180)] * 2, 320, 180, F(2))
+    elif bad == "resized":
+        # Even a complete 2:1 substitute can disagree with the registered
+        # proxy size. Keep the original synthetic producer manifest.
+        _encode_gray_video(tools, path, [bytes(160 * 80)] * 2, 160, 80, F(2))
+        shutil.copyfile(path, proxy.path)
+        path = proxy.path
     else:
         before = ["-display_hflip:v:0"] if bad == "mirror" else []
-        after = {"mirror": [], "stretch": ["-aspect", "4:1"],
+        crop = "h264_metadata=crop_left=64:crop_right=96:crop_top=40:crop_bottom=40"
+        after = {"mirror": [], "stretch": ["-aspect", "4:1"], "codec-crop": ["-bsf:v", crop],
+                 "edge-crop": ["-bsf:v", "h264_metadata=crop_right=12:crop_bottom=6"],
                  "frame": ["-bsf:v", "h264_metadata=display_orientation=insert:flip=vertical"]}[bad]
         result = run_ffmpeg(tools, [*before, "-i", proxy.path, "-c", "copy", *after, str(path)])
         assert result.returncode == 0, result.stderr
@@ -370,3 +389,20 @@ def test_only_complete_zero_crop_is_a_noop():
     del side["crop_bottom"]
     with pytest.raises(UnsupportedSourceError, match="crop"):
         probe._display_axes({"side_data_list": [side]})
+
+
+@requires_ffmpeg
+def test_encoder_padding_keeps_the_whole_panorama(tools, tmp_path):
+    from vibecut.analysis.extract import probe_asset_timing
+
+    # AVC encodes these pictures as 656x336, padding on the right and below.
+    src = make_marker_equirect(tools, tmp_path / "padded.mp4", width=644, height=322,
+                               yaw_deg=90, pitch_deg=0, frames=2, fps=F(2))
+    source = probe_source(src, tools, declared_projection="equirect")
+    assert (source.video.width, source.video.height) == (644, 322)
+    proxy = ensure_proxy(source, tools, Cache(tmp_path / "cache"), width=644, height=322)
+    timing = probe_asset_timing(tools, proxy.path, expected_fps=F(2), expected_frames=2,
+                                proxy_id=proxy.asset_id)
+    assert timing.first_pts == 0
+    frames = decode_gray_frames(tools, proxy.path, 644, 322)
+    assert len(frames) == 2 and all(f[161 * 644 + 483] > 160 for f in frames)
