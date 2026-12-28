@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import math
 from fractions import Fraction
 
+from vibecut.analysis.frames import fit_frame_window
 from vibecut.analysis.plan import ANALYSIS_SCHEMA_VERSION
 from vibecut.analysis.sampling import plan_sampling
 from vibecut.analysis.select import SelectionParams
@@ -104,41 +104,14 @@ def _whole_frames(start: Fraction, end: Fraction, fps: Fraction, times: list[Fra
                   source: MediaSource) -> tuple[Fraction, Fraction]:
     """Match the displayed source picture at each output PTS."""
     rate = source.video.fps
-    first = math.ceil(start * rate) / rate
-    if (end - start) * fps < 1:
-        raise ValueError("镜头不足一帧，无法以工程帧率导出")
-
-    # Only move the cut inward. Either the original phase works, or we
-    # can put an evidence picture exactly on its preceding output tick.
-    starts = {start, first} | {t - int((t - start) * fps) / fps for t in times}
-
-    best = None
-    for left in sorted(starts):
-        # The fps filter holds the first in-window picture back to output
-        # time zero. Bound the visible cut as well as the stored start.
-        visible = math.ceil(left * rate) / rate
-        if visible - start > 1 / fps:
-            break
-        # The renderer needs a common signed 32-bit FFmpeg time base.
-        if math.lcm(rate.numerator, left.denominator) >= 2**31:
-            continue
-        frames = int((end - left) * fps)
-        if frames < 1:
-            break
-        retained = 0
-        for t in times:
-            # The first output tick at or after t must precede the next
-            # displayed source picture and the end of this shot.
-            n = math.ceil((t - left) * fps)
-            if left <= t and n < frames and n / fps < t - left + 1 / rate:
-                retained += 1
-        # Avoid dropping a valid output frame just to snap to an input PTS.
-        score = retained, frames, visible == left
-        if retained and (best is None or score > best[0]):
-            best = score, left, left + frames / fps
-    if best is None:
-        raise ValueError("无法在一个输出帧误差内保留镜头的图像证据，请尝试 --source-fps 使用原片帧率")
-    return best[1], best[2]
+    result = fit_frame_window(start, end, fps, times, rate)
+    if result is not None:
+        return result
+    message = ("镜头不足一帧，无法以当前帧率导出" if (end - start) * fps < 1
+               else "无法在一个输出帧误差内保留镜头的图像证据")
+    if fps != rate and fit_frame_window(start, end, rate, times, rate):
+        raise ValueError(f"{message}，请尝试 --source-fps 使用原片帧率")
+    raise ValueError(f"{message}，请重新分析并检查目标时长和选段范围")
 
 
 def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_fps: Fraction,

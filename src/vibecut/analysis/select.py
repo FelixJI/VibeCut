@@ -16,10 +16,12 @@ Rules (task #5 contract):
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from fractions import Fraction
 
 from vibecut.analysis.focus import FocusSpec
+from vibecut.analysis.frames import displays_picture, fit_frame_window
 from vibecut.analysis.framing import compare_person_moments, recurring_views, stable_person_spans, steady_person, valid_person_cut
 from vibecut.analysis.plan import CandidateWindow, EvidenceRef, ModelSelection, Observation, SegmentDraft, SelectionPlan
 
@@ -40,6 +42,35 @@ def _clip_window(center: Fraction, length: Fraction, duration: Fraction) -> tupl
     end = min(duration, start + length)
     start = max(Fraction(0), end - length)
     return start, end
+
+
+def _keep_picture(start: Fraction, end: Fraction, right: Fraction, t: Fraction,
+                  rate: Fraction, fps: Fraction) -> tuple[Fraction, Fraction, tuple[Fraction, Fraction]] | None:
+    """Return the take and its playable window on one output clock."""
+    window = fit_frame_window(start, end, fps, [t], rate)
+    if window is not None:
+        return start, end, window
+
+    length = end - start
+    # A slow input picture can occur too far after the proposed cut.
+    # Try a displayed start, leaving space for the whole anchor picture
+    # whenever the duration allows. Never borrow the next occupied range.
+    first = math.ceil(start * rate) / rate
+    earliest = max(start, t + 1 / rate - length)
+    aligned = math.ceil(earliest * rate) / rate
+    options = (aligned, earliest, first, t)
+    best = None
+    for begin in dict.fromkeys(options):
+        if begin > t:
+            continue
+        stop = min(begin + length, right)
+        window = fit_frame_window(begin, stop, fps, [t], rate)
+        if window is not None:
+            if stop - begin == length:
+                return begin, stop, window
+            if best is None or begin < best[0]:
+                best = begin, stop, window
+    return best
 
 
 def _merge_selected(items):
@@ -63,9 +94,41 @@ def build_selection_plan(
     params: SelectionParams | None = None,
     *,
     direction_of=None,
+    verified_fps: Fraction | None = None,
+    project_fps: Fraction | None = None,
     observations: tuple[Observation, ...] | list[Observation] = (),
 ) -> SelectionPlan:
+    # A single sequence must play on one clock. Never combine cuts
+    # playable only at the project rate with source-rate-only cuts.
     params = params or SelectionParams()
+
+    def plan_at(fps):
+        return _build_plan(candidates, selections, focus, duration_s, params,
+                           direction_of, observations, verified_fps, fps)
+
+    plan = plan_at(project_fps or verified_fps)
+    if (verified_fps and project_fps and project_fps != verified_fps
+            and plan.status != "complete"):
+        original = plan_at(verified_fps)
+        if not plan.segments and original.segments:
+            return original
+        # Prefer a directly playable project. Only switch away from it
+        # when whole source frames bring a short cut within tolerance.
+        if original.status == "complete":
+            duration = Fraction(0)
+            for segment in original.segments:
+                window = fit_frame_window(segment.cut_in_rel, segment.cut_out_rel, verified_fps,
+                                          [r.time_rel for r in segment.evidence], verified_fps)
+                if window is None:
+                    return plan
+                duration += window[1] - window[0]
+            if focus.target_duration_s - duration <= params.tolerance_s:
+                return original
+    return plan
+
+
+def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
+                observations, verified_fps, output_fps):
     by_id = {c.candidate_id: c for c in candidates}
     items = []
     for sel in selections:
@@ -101,7 +164,10 @@ def build_selection_plan(
         stability = (quality + coverage) / 2
         return score * float((1 + stability) / 2)
 
+    frame_limited = False
+
     def available_cuts(group, remaining, occupied):
+        nonlocal frame_limited
         intervals = [(group["start"], group["end"])]
         for used_start, used_end, *_ in occupied:
             intervals = [(lo, hi) for start, end in intervals
@@ -133,13 +199,25 @@ def build_selection_plan(
                         continue
                     a, b = _clip_window(t - left, min(take, right - left), right - left)
                     start, end = left + a, left + b
-                if end - start < min(params.min_take_s, duration_s):
+                minimum = min(params.min_take_s, duration_s)
+                if end - start < minimum:
                     continue
+                window = None
+                if verified_fps is not None:
+                    adjusted = _keep_picture(start, end, right, t, verified_fps, output_fps)
+                    if adjusted is None or adjusted[1] - adjusted[0] < minimum:
+                        frame_limited = True
+                        continue
+                    start, end, window = adjusted
                 refs = [item for item in evidence if start <= item[3] < end][:4]
                 if ref not in refs:
                     refs[-1] = ref
                 if focus.priority == "person" and not valid_person_cut(anchor, start, end, refs, observations):
                     continue
+                if window is not None and len(refs) > 1:
+                    # A higher count of secondary pictures must never win
+                    # over the picture for which this cut was selected.
+                    refs = [r for r in refs if displays_picture(*window, output_fps, r[3], verified_fps)]
                 yield end - start == take, (start, end, anchor, selected, refs)
 
     while len(chosen) < params.max_segments:
@@ -190,7 +268,8 @@ def build_selection_plan(
     if not segments:
         return SelectionPlan(
             status="empty", segments=(), target_duration_s=target, total_duration_s=Fraction(0),
-            shortfall_reason="零匹配：模型未选中任何相关候选，请人工审阅候选窗口后手动选择",
+            shortfall_reason=("无法在可用时段内保留所选证据帧，请检查目标时长、候选范围或工程帧率"
+                              if frame_limited else "零匹配：模型未选中任何相关候选，请人工审阅候选窗口后手动选择"),
         )
     if target - total > params.tolerance_s:
         shortfall = target - total
@@ -199,6 +278,7 @@ def build_selection_plan(
             shortfall_reason=(
                 f"可用相关素材不足：目标 {float(target):.1f}s，实际可选 {float(total):.1f}s，"
                 f"缺 {float(shortfall):.1f}s；不虚构、不循环凑时长"
+                + ("。部分时段无法保留所选证据帧" if frame_limited else "")
             ),
         )
     return SelectionPlan(status="complete", segments=tuple(segments), target_duration_s=target, total_duration_s=total)
