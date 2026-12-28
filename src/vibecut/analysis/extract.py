@@ -130,6 +130,49 @@ def probe_asset_timing(tools, media_path, *, expected_fps, expected_frames, canc
         raise ExtractionError("cannot verify analysis asset displayed timing") from exc
 
 
+def _display_pts(timing: AssetTiming, t_rel: Fraction) -> int:
+    ticks = Fraction(t_rel) / timing.time_base
+    if t_rel < 0 or ticks.denominator != 1 or (t_rel * timing.fps).denominator != 1:
+        raise ExtractionError("image time is not a verified displayed frame")
+    return timing.first_pts + int(ticks)
+
+
+def _write_perspectives(tools, media_path, timing, pts, outputs, cancel_event, timeout_s):
+    from subprocess import TimeoutExpired
+
+    from vibecut.core.contracts import CameraView
+    from vibecut.core.geometry import v360_filter
+    from vibecut.core.proc import ProcessError
+
+    tb = timing.time_base
+    seek = max(0, int(pts * tb - timing.timeline_origin) - 1)
+    # One decoder. Repeat every output option, including the exact PTS
+    # gate, so each filter graph sees the very same displayed picture.
+    args = [
+        "-n", "-xerror", "-abort_on", "empty_output_stream", "-filter_threads", "1",
+        "-copyts", "-ss", str(seek), "-i", str(media_path),
+    ]
+    for view, path in outputs:
+        camera = CameraView(view.yaw_deg, view.pitch_deg, view.roll_deg, view.h_fov_deg)
+        vf = (f"settb=expr={tb.numerator}/{tb.denominator},trim=start_pts={pts}:end_pts={pts + 1},"
+              + v360_filter(camera, view.width, view.height))
+        args.extend(["-map", "0:v:0", "-an", "-frames:v", "1", "-fps_mode", "passthrough",
+                     "-vf", vf, "-q:v", "4", str(path)])
+    try:
+        res = tools.run(tools.ffmpeg_argv(*args), timeout_s=timeout_s, cancel_event=cancel_event)
+    except (OSError, ProcessError, TimeoutExpired) as exc:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ModelCancelledError("perspective extraction cancelled", stage="extraction") from exc
+        if isinstance(exc, TimeoutExpired):
+            raise ExtractionError("perspective extraction timed out", code="timeout") from exc
+        raise ExtractionError(f"perspective extraction failed: {exc}") from exc
+    if cancel_event is not None and cancel_event.is_set():
+        raise ModelCancelledError("perspective extraction cancelled", stage="extraction")
+    _require_ffmpeg_ok(res, f"perspective extraction at PTS {pts}")
+    if any(not path.is_file() or not path.stat().st_size for _, path in outputs):
+        raise ExtractionError("perspective jpeg missing or empty")
+
+
 def extract_perspective_jpeg(
     tools,
     media_path: str,
@@ -142,28 +185,63 @@ def extract_perspective_jpeg(
     timeout_s: float = 120.0,
 ) -> Path:
     """One perspective JPEG for (time, view) via the frozen v360 mapping."""
-    from vibecut.core.contracts import CameraView
-    from vibecut.core.geometry import v360_filter
-
-    cv = CameraView(yaw_deg=view.yaw_deg, pitch_deg=view.pitch_deg,
-                    roll_deg=view.roll_deg, h_fov_deg=view.h_fov_deg)
-    vf = v360_filter(cv, view.width, view.height)
+    pts = _display_pts(timing, t_rel)
     safe_view = "".join(c if c.isalnum() or c in "+-._" else "_" for c in view.view_id)
-    ticks = Fraction(t_rel) / timing.time_base
-    if t_rel < 0 or ticks.denominator != 1 or (t_rel * timing.fps).denominator != 1:
-        raise ExtractionError("image time is not a verified displayed frame")
-    target_pts = timing.first_pts + int(ticks)
-    # Input seek avoids decoding from the beginning; retain original PTS for exact trim.
-    seek = max(0, int(target_pts * timing.time_base - timing.timeline_origin) - 1)
-    vf = (f"settb=expr={timing.time_base.numerator}/{timing.time_base.denominator},"
-          f"trim=start_pts={target_pts}:end_pts={target_pts + 1}," + vf)
-    out = out_dir / f"pts{target_pts}_v{safe_view}.jpg"
-    argv = tools.ffmpeg_argv(
-        "-copyts", "-ss", str(seek), "-i", str(media_path), "-map", "0:v:0", "-an",
-        "-frames:v", "1", "-fps_mode", "passthrough", "-vf", vf, "-q:v", "4", "-y", str(out),
-    )
-    res = tools.run(argv, timeout_s=timeout_s, cancel_event=cancel_event)
-    _require_ffmpeg_ok(res, f"perspective jpeg {view.view_id}@{float(t_rel):.3f}s")
-    if not out.is_file() or out.stat().st_size == 0:
-        raise ExtractionError(f"perspective jpeg missing for {view.view_id}@{float(t_rel):.3f}s")
+    out = out_dir / f"pts{pts}_v{safe_view}.jpg"
+    _write_perspectives(tools, media_path, timing, pts, [(view, out)], cancel_event, timeout_s)
     return out
+
+
+# Limit simultaneous v360 projection maps to the standard eight views.
+# A larger individual view still works, in a process of its own.
+_MAX_BATCH_PIXELS = 8 * 768 * 432
+
+
+def extract_perspective_batch(
+    tools, media_path: str, t_rel: Fraction, views: tuple[ViewSpec, ...], *,
+    cancel_event: Optional[threading.Event], timing: AssetTiming,
+    timeout_s: float = 120.0, max_input_bytes: int | None = None,
+) -> tuple[bytes, ...]:
+    """Read exactly one observation request, in order, or return no images."""
+    from vibecut.analysis.errors import BudgetExhaustedError
+
+    deadline = time.monotonic() + timeout_s
+
+    def remaining():
+        if cancel_event is not None and cancel_event.is_set():
+            raise ModelCancelledError("perspective extraction cancelled", stage="extraction")
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise ExtractionError("perspective extraction timed out", code="timeout")
+        return budget
+
+    if not 1 <= len(views) <= 8:
+        raise ExtractionError("expected one observation batch of 1 to 8 views")
+    pts = _display_pts(timing, t_rel)
+    remaining()
+    images = []
+    encoded_bytes = 0
+    with tempfile.TemporaryDirectory(prefix="vibecut-analysis-views-") as folder:
+        while len(images) < len(views):
+            outputs = []
+            pixels = 0
+            for i in range(len(images), len(views)):
+                view = views[i]
+                pixels += view.width * view.height
+                if outputs and pixels > _MAX_BATCH_PIXELS:
+                    break
+                # Never use a view ID as a filename, even on case-insensitive volumes.
+                outputs.append((view, Path(folder) / f"{i}.jpg"))
+            _write_perspectives(tools, media_path, timing, pts, outputs, cancel_event, remaining())
+            for _, path in outputs:
+                remaining()
+                # Lower bound. ModelClient still checks the entire serialised request.
+                encoded_bytes += 4 * ((path.stat().st_size + 2) // 3)
+                if max_input_bytes is not None and encoded_bytes > max_input_bytes:
+                    raise BudgetExhaustedError("request exceeds image/input-byte budget")
+                image = path.read_bytes()
+                if not image.startswith(b"\xff\xd8\xff") or not image.endswith(b"\xff\xd9"):
+                    raise ExtractionError("incomplete perspective jpeg")
+                images.append(image)
+    remaining()
+    return tuple(images)
