@@ -424,3 +424,84 @@ def test_encoder_padding_keeps_the_whole_panorama(tools, tmp_path):
     assert timing.first_pts == 0
     frames = decode_gray_frames(tools, proxy.path, 644, 322)
     assert len(frames) == 2 and all(f[161 * 644 + 483] > 160 for f in frames)
+
+
+def _hevc_marker(tools, tmp_path, width, ctu, minimum):
+    raw = make_marker_equirect(tools, tmp_path / "input.mp4", width=width, height=width // 2,
+                                yaw_deg=90, pitch_deg=0, span_deg=12, frames=3, fps=F(2))
+    src = tmp_path / "panorama.mp4"
+    result = run_ffmpeg(tools, [
+        "-i", str(raw), "-c:v", "libx265", "-preset", "ultrafast", "-tag:v", "hvc1",
+        "-x265-params", f"ctu={ctu}:min-cu-size={minimum}:pools=1:frame-threads=1", str(src),
+    ])
+    assert result.returncode == 0, result.stderr
+    return src
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("ctu, right", [(16, 16), (16, 32), (32, 32)])
+def test_hevc_crop_loses_whole_coding_trees(tools, tmp_path, ctu, right):
+    from vibecut.analysis.errors import ExtractionError
+    from vibecut.analysis.extract import probe_asset_timing
+
+    # Both dimensions still describe a 2:1 panorama. Using a fixed 64-pixel
+    # threshold would accept the missing columns and shift the +90° view.
+    full = _hevc_marker(tools, tmp_path, 960, ctu, 8)
+    cropped = tmp_path / "cropped.mp4"
+    result = run_ffmpeg(tools, [
+        "-i", str(full), "-c:v", "copy", "-bsf:v",
+        f"hevc_metadata=crop_right={right}:crop_bottom={right // 2}", str(cropped),
+    ])
+    assert result.returncode == 0, result.stderr
+    with pytest.raises(UnsupportedSourceError, match="crop"):
+        probe_source(cropped, tools, declared_projection="equirect")
+    with pytest.raises(ExtractionError) as failure:
+        probe_asset_timing(tools, cropped, expected_fps=F(2), expected_frames=3)
+    assert failure.value.stage == "asset-geometry"
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("ctu, minimum", [(16, 8), (32, 16), (64, 32)])
+def test_hevc_encoder_padding_preserves_the_visible_view(tools, tmp_path, ctu, minimum):
+    from vibecut.analysis.extract import probe_asset_timing
+
+    # The 32-pixel minimum produces a coded 928x480 for the same 900x450
+    # image. Rejecting *all* padding over 15 pixels breaks this input.
+    full = _hevc_marker(tools, tmp_path, 900, ctu, minimum)
+    source = probe_source(full, tools, declared_projection="equirect")
+    assert (source.video.width, source.video.height) == (900, 450)
+    timing = probe_asset_timing(tools, full, expected_fps=F(2), expected_frames=3)
+    assert timing.first_pts == 0
+    frames = decode_gray_frames(tools, full, 900, 450)
+    assert len(frames) == 3 and all(f[225 * 900 + 675] > 160 for f in frames)
+
+
+@requires_ffmpeg
+def test_hevc_large_margin_requires_complete_header_evidence(tools, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    src = _hevc_marker(tools, tmp_path, 900, 64, 32)
+    run = probe.run_bounded
+    trace = None
+
+    def capture(argv, **kwargs):
+        nonlocal trace
+        result = run(argv, **kwargs)
+        if "trace_headers" in argv:
+            trace = result
+        return result
+
+    monkeypatch.setattr(probe, "run_bounded", capture)
+    assert not probe.probe_display_transform(src, tools, 0, timeout_s=10, cancel_event=None)
+    assert trace is not None
+    for failure, error in [
+        (replace(trace, pipes_drained=False), probe.ProbeError),
+        (replace(trace, stderr_tail=b""), probe.ProbeError),
+        (replace(trace, stderr_tail=trace.stderr_tail + trace.stderr_tail.replace(
+            b"log2_diff_max_min_luma_coding_block_size", b"unknown")), probe.ProbeError),
+        (replace(trace, timed_out=True), probe.ProbeTimeoutError),
+        (replace(trace, cancelled=True), probe.ProbeCancelledError),
+    ]:
+        monkeypatch.setattr(probe, "run_bounded", lambda *a, **kw: failure)
+        with pytest.raises(error):
+            probe.probe_display_transform(src, tools, 0, timeout_s=10, cancel_event=None)
