@@ -773,14 +773,18 @@ def _autocut_project(args):
         raise ProjectError("工程路径与预览或分析文件冲突")
     if path.is_symlink():
         raise ProjectError("请直接指定工程文件所在目录，不要使用工程文件的符号链接")
-    if path.is_file():
-        project = _load_project(path)
-        if any(conflicts(Path(item.path).resolve()) for item in (*project.sources.values(), *project.assets)):
-            raise ProjectError("输出路径与已登记的工程素材冲突，请选择其他位置")
-        return project, draft, False
-    if path.exists():
+    new_project = not path.is_file()
+    if new_project and path.exists():
         raise ProjectError("工程文件位置被目录占用")
-    return Project.create(path.parent), draft, True
+    project = Project.create(path.parent) if new_project else _load_project(path)
+    lock = project.lock_path
+    if conflicts(lock.resolve()):
+        raise ProjectError("输出路径与工程锁冲突，请更换预览位置")
+    if lock.is_file() and lock.samefile(args.input):
+        raise ProjectError("原片与工程锁指向同一文件，请更换工程目录")
+    if any(conflicts(Path(item.path).resolve()) for item in (*project.sources.values(), *project.assets)):
+        raise ProjectError("输出路径与已登记的工程素材冲突，请选择其他位置")
+    return project, draft, new_project
 
 
 def _register_autocut_source(project, source, new_project):

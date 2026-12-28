@@ -160,6 +160,33 @@ def test_refuse_conflicts_and_invalid_inputs_before_probe(tmp_path, monkeypatch,
     assert not root.exists()
 
 
+@pytest.mark.parametrize("case", ["source", "alias", "destination_parent"])
+def test_project_lock_conflicts_do_not_start_media_work(tmp_path, monkeypatch, capsys, case):
+    import os
+
+    root = tmp_path / "project"
+    root.mkdir()
+    saved = Project.create(root)
+    src = tmp_path / "in.mp4"
+    src.write_bytes(b"panorama")
+    out = tmp_path / "out.mp4"
+    if case == "destination_parent":
+        out = saved.lock_path / out.name
+    else:
+        os.link(src, saved.lock_path)
+        if case == "source":
+            src = saved.lock_path
+
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    monkeypatch.setattr(cli, "_probe_or_exit", lambda *args: pytest.fail("probed despite a lock conflict"))
+    assert run("autocut", root, src, out, "--focus", "风景") == 5
+    assert "工程锁" in capsys.readouterr().err
+    assert src.read_bytes() == b"panorama" and not saved.path.exists()
+    assert not out.exists() and not out.with_suffix(".analysis.json").exists()
+    if case == "destination_parent":
+        assert not saved.lock_path.exists()
+
+
 @pytest.mark.parametrize("conflict", ["same", "child", "parent", "analysis"])
 def test_missing_registered_source_is_never_replaced_by_preview(tmp_path, monkeypatch, capsys, conflict):
     from dataclasses import replace
