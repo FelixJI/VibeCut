@@ -43,8 +43,9 @@ def test_asset_probe_aborts_blocked_child_and_cleans_temp(tmp_path,monkeypatch,p
         return original_mkstemp(*args,**kwargs)
     monkeypatch.setattr(subprocess,"Popen",spawn)
     monkeypatch.setattr(tempfile,"mkstemp",temporary)
-    metadata = {"streams":[{"codec_type":"video","index":0,"time_base":"1/1","avg_frame_rate":"1/1","start_pts":0}],
-                "format":{"start_time":"0"}}
+    metadata = {"streams":[{"codec_type":"video","index":0,"width":2,"height":1,
+                          "time_base":"1/1","avg_frame_rate":"1/1","start_pts":0}],
+                "frames":[{"stream_index":0}], "format":{"start_time":"0"}}
     class Tools:
         def ffprobe_argv(self,*args):
             packets = "-show_packets" in args

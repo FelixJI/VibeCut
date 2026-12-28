@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 from fractions import Fraction
@@ -35,7 +36,7 @@ from vibecut.core.contracts import (
     VideoStream,
     parse_frac,
 )
-from vibecut.core.proc import run_bounded
+from vibecut.core.proc import ProcessError, run_bounded
 from vibecut.media.ffmpeg import FFmpegTools
 
 PROBE_TIMEOUT_S = 30.0
@@ -101,7 +102,14 @@ def content_fingerprint(
 def _ffprobe_json(tools: FFmpegTools, path: Path, argv_extra: list[str], *, timeout_s: float = PROBE_TIMEOUT_S, cancel_event: Optional[threading.Event] = None) -> dict[str, Any]:
     argv = tools.ffprobe_argv("-print_format", "json", *argv_extra, "-i", str(path))
     _check_probe_cancel(cancel_event)
-    res = tools.run(argv, timeout_s=timeout_s, cancel_event=cancel_event)
+    try:
+        res = tools.run(argv, timeout_s=timeout_s, cancel_event=cancel_event)
+    except subprocess.TimeoutExpired as exc:
+        _check_probe_cancel(cancel_event)
+        raise ProbeTimeoutError("ffprobe did not exit in time") from exc
+    except (ProcessError, OSError) as exc:
+        _check_probe_cancel(cancel_event)
+        raise ProbeError(f"ffprobe process failed: {exc}") from exc
     _check_probe_cancel(cancel_event)
     if res.cancelled:
         raise ProbeCancelledError("ffprobe metadata cancelled")
@@ -499,6 +507,13 @@ def _display_axes(stream: dict[str, Any]) -> tuple[int, int] | None:
     for small rotations. Check the actual 16.16 axes and 2.30 perspective
     terms before relying on FFmpeg's automatic display transform.
     """
+    # Without a declared pixel aspect ratio the existing 2:1 contract
+    # treats pixels as square. An explicit stretch changes that geometry.
+    sar = stream.get("sample_aspect_ratio")
+    if sar not in (None, "N/A", "0:1", "1:1"):
+        raise UnsupportedSourceError(
+            f"unsupported display geometry: need square pixels, got {sar!r}。请使用方形像素的画面"
+        )
     if stream.get("tags", {}).get("rotate", "0") not in (0, "0"):
         raise UnsupportedSourceError("ambiguous display rotation tag")
     matrices = [side for side in stream.get("side_data_list", [])
@@ -539,8 +554,9 @@ def probe_display_transform(path: Path, tools: FFmpegTools, index: int, *, timeo
     """
     report = _ffprobe_json(tools, path, [
         "-select_streams", str(index), "-read_intervals", "%+#1", "-show_streams", "-show_frames",
-        "-show_entries", "stream=index,codec_type:stream_tags=rotate:stream_side_data=side_data_type,displaymatrix,rotation"
-                         ":frame=stream_index:frame_side_data=side_data_type,displaymatrix,rotation",
+        "-show_entries", "stream=index,codec_type,sample_aspect_ratio:stream_tags=rotate"
+                         ":stream_side_data=side_data_type,displaymatrix,rotation"
+                         ":frame=stream_index,sample_aspect_ratio:frame_side_data=side_data_type,displaymatrix,rotation",
     ], timeout_s=timeout_s, cancel_event=cancel_event)
     streams = report.get("streams", [])
     if len(streams) != 1 or streams[0].get("index") != index or streams[0].get("codec_type") != "video":
@@ -572,6 +588,34 @@ def _spherical_markers(probe: dict[str, Any]) -> list[str]:
     return markers
 
 
+def _probe_rendered_video(
+    path: Path, tools: FFmpegTools, *, timeout_s: float, cancel_event: Optional[threading.Event],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Read one displayed video that must already be in final pixel coordinates."""
+    # Keep all streams for audio/metadata checks. AAC priming can precede
+    # the video, so inspect a small packet prefix in the same invocation.
+    probe = _ffprobe_json(tools, path, [
+        "-show_format", "-show_streams", "-read_intervals", "%+#4", "-show_frames",
+        "-show_entries", "format:stream:frame=stream_index,sample_aspect_ratio"
+                         ":frame_side_data=side_data_type,displaymatrix,rotation",
+    ], timeout_s=timeout_s, cancel_event=cancel_event)
+    streams = probe.get("streams", [])
+    video = [s for s in streams if s.get("codec_type") == "video"]
+    if len(video) != 1:
+        raise ArtifactValidationError(f"expected exactly 1 video stream, found {len(video)}")
+    v = video[0]
+    frames = [f for f in probe.get("frames", []) if f.get("stream_index") == v.get("index")]
+    if not frames:
+        # An inconclusive probe is not proof of a corrupt cache entry.
+        raise ProbeError("cannot verify output frame display geometry")
+    try:
+        if any(_display_axes(item) not in (None, (65536, 65536)) for item in [v, *frames]):
+            raise ArtifactValidationError("output carries an unapplied display transform")
+    except UnsupportedSourceError as exc:
+        raise ArtifactValidationError(f"invalid output display transform: {exc}") from exc
+    return probe, v
+
+
 def validate_output(
     path: Path,
     tools: FFmpegTools,
@@ -589,25 +633,14 @@ def validate_output(
 
     Must pass before an artifact is committed or a success event published.
     """
-    probe = _ffprobe_json(tools, path, ["-show_format", "-show_streams"],
-                          timeout_s=timeout_s, cancel_event=cancel_event)
-    streams = probe.get("streams", [])
-    video = [s for s in streams if s.get("codec_type") == "video"]
-    audio = [s for s in streams if s.get("codec_type") == "audio"]
-    if len(video) != 1:
-        raise ArtifactValidationError(f"expected exactly 1 video stream, found {len(video)}")
-    v = video[0]
+    probe, v = _probe_rendered_video(path, tools, timeout_s=timeout_s, cancel_event=cancel_event)
+    audio = [s for s in probe["streams"] if s.get("codec_type") == "audio"]
     if int(v["width"]) != expected_width or int(v["height"]) != expected_height:
         raise ArtifactValidationError(f"resolution {v['width']}x{v['height']} != {expected_width}x{expected_height}")
     if str(v.get("codec_name")) != "h264":
         raise ArtifactValidationError(f"video codec {v.get('codec_name')!r} != h264")
     if v.get("pix_fmt") != "yuv420p":
         raise ArtifactValidationError(f"output pixel format {v.get('pix_fmt')!r} != yuv420p")
-    try:
-        if _display_axes(v) not in (None, (65536, 65536)):
-            raise ArtifactValidationError("output carries an unapplied display transform")
-    except UnsupportedSourceError as exc:
-        raise ArtifactValidationError(f"invalid output display transform: {exc}") from exc
     out_fps = parse_frac(v.get("avg_frame_rate") or "0", name="out fps")
     if out_fps != expected_fps:
         raise ArtifactValidationError(f"output fps {v.get('avg_frame_rate')} != {expected_fps}")

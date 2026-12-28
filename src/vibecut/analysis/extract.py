@@ -91,9 +91,9 @@ class AssetTiming:
 
 
 def probe_asset_timing(tools, media_path, *, expected_fps, expected_frames, cancel_event=None, timeout_s=30.0):
-    """Reuse #2's packet validation once per asset, without hashing/decoding it."""
+    """Check normalized geometry and packet timing without decoding the full panorama."""
     from vibecut.media.probe import (
-        _ffprobe_json, _video_packet_pts, _verify_cfr, ProbeError, UnsupportedSourceError,
+        _probe_rendered_video, _video_packet_pts, _verify_cfr, ArtifactValidationError, ProbeError, UnsupportedSourceError,
         ProbeCancelledError, ProbeTimeoutError,
     )
     deadline = time.monotonic() + timeout_s
@@ -105,12 +105,9 @@ def probe_asset_timing(tools, media_path, *, expected_fps, expected_frames, canc
             raise ProbeTimeoutError("analysis asset probe timed out")
         return budget
     try:
-        data = _ffprobe_json(tools, Path(media_path), ["-show_format", "-show_streams"],
-                             timeout_s=remaining(), cancel_event=cancel_event)
-        videos = [s for s in data.get("streams", []) if s.get("codec_type") == "video"]
-        if len(videos) != 1:
-            raise ExtractionError("analysis asset must contain exactly one video stream")
-        video = videos[0]
+        data, video = _probe_rendered_video(Path(media_path), tools, timeout_s=remaining(), cancel_event=cancel_event)
+        if int(video["width"]) != 2 * int(video["height"]):
+            raise ArtifactValidationError("expected a 2:1 panorama")
         time_base = Fraction(video["time_base"])
         pts = _video_packet_pts(tools, Path(media_path), int(video["index"]),
                                 timeout_s=remaining(), cancel_event=cancel_event)
@@ -122,6 +119,11 @@ def probe_asset_timing(tools, media_path, *, expected_fps, expected_frames, canc
         origin = Fraction(data.get("format", {}).get("start_time", str(first * time_base)))
         remaining()
         return AssetTiming(first, time_base, origin, fps)
+    except ArtifactValidationError as exc:
+        raise ExtractionError(
+            f"全景代理或母版的显示方向或比例有误，请恢复原文件或在新工程重新生成（{exc}）",
+            stage="asset-geometry",
+        ) from exc
     except ProbeCancelledError as exc:
         raise ModelCancelledError("analysis asset timing probe cancelled", stage="asset-timing") from exc
     except ProbeTimeoutError as exc:

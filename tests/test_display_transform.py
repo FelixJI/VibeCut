@@ -160,3 +160,143 @@ def test_frame_only_or_repeated_orientation_stops_before_editing(tmp_path, tools
     # together with the stream transform is ambiguous even at time zero.
     with pytest.raises(UnsupportedSourceError, match="display"):
         probe_source(src, tools, declared_projection="equirect")
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("audio", [False, True])
+def test_frame_mirrored_cache_hit_fails_before_commit_and_can_retry(tools, tmp_path, audio):
+    from conftest import make_tone_audio, mux_av
+
+    src = _marker(tools, tmp_path / "source.mp4", 90, 45)
+    if audio:
+        tone = make_tone_audio(tools, tmp_path / "tone.m4a", seconds=1, onset_s=0.5)
+        src = mux_av(tools, src, tone, tmp_path / "av.mp4", audio_offset_s=0)
+    source = probe_source(src, tools, declared_projection="equirect")
+    plan = SequencePlan((_shot(source),), F(2), audio=audio)
+    cfg = StaticRenderConfig(out_width=160, out_height=90, preview=True, backend="cpu")
+    cache = Cache(tmp_path / "cache")
+
+    def preview(name):
+        return render_sequence(plan, {source.source_id: source}, tools, name, cfg, cache=cache)
+
+    original = tmp_path / "first.mp4"
+    first = preview(original)
+    assert first.status == "succeeded", first.error
+    # Mirror the frame inside H.264, with no display matrix on the stream.
+    # AAC priming can put an audio packet before the first video packet.
+    flipped = tmp_path / "flipped.mp4"
+    res = run_ffmpeg(tools, ["-i", str(original), "-map", "0", "-c", "copy", "-bsf:v",
+                             "h264_metadata=display_orientation=insert:flip=vertical", str(flipped)])
+    assert res.returncode == 0, res.stderr
+    key = first.cache_key
+    meta, _ = cache.get(key)
+    cache.put_atomic(key, meta=meta, payload_writer=lambda path: shutil.copyfile(flipped, path))
+    dest = tmp_path / "retry.mp4"
+    hit = preview(dest)
+    assert hit.status == "failed" and "display" in hit.error
+    events = [name for name, _ in hit.events]
+    assert "cache-hit" in events and "cache-corrupt" in events and "committed" not in events
+    assert not dest.exists() and not cache.has(key)
+    assert preview(dest).status == "succeeded"
+    assert decode_gray_frames(tools, dest, 160, 90) == decode_gray_frames(tools, original, 160, 90)
+
+
+@requires_ffmpeg
+def test_reject_stretched_pixels_on_ingest_reopen_and_output(tools, tmp_path, monkeypatch):
+    stored = _marker(tools, tmp_path / "stored.mp4", 90, 35)
+    src = tmp_path / "stretched.mp4"
+    res = run_ffmpeg(tools, ["-i", str(stored), "-c", "copy", "-aspect", "4:1", str(src)])
+    assert res.returncode == 0, res.stderr
+    with pytest.raises(UnsupportedSourceError, match="pixel"):
+        probe_source(src, tools, declared_projection="equirect")
+    with pytest.raises(ArtifactValidationError, match="pixel"):
+        validate_output(src, tools, expected_width=640, expected_height=320,
+                        expected_fps=F(2), expected_duration_s=1, expect_audio=False)
+
+    with monkeypatch.context() as old:
+        old.setattr(probe, "probe_display_transform", lambda *args, **kwargs: False)
+        source = probe_source(src, tools, declared_projection="equirect")
+    with pytest.raises(ExportError, match="pixel"):
+        ensure_proxy(source, tools, Cache(tmp_path / "cache"))
+    plan = SequencePlan((_shot(source),), F(2), audio=False)
+    cfg = StaticRenderConfig(out_width=160, out_height=90, preview=True, backend="cpu")
+    dest = tmp_path / "output.mp4"
+    result = render_sequence(plan, {source.source_id: source}, tools, dest, cfg)
+    assert result.status == "failed" and "pixel" in result.error
+    assert not dest.exists()
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("timeout", [False, True])
+def test_preflight_process_failure_records_a_failed_job(tools, tmp_path, monkeypatch, timeout):
+    import json
+    import subprocess
+
+    from vibecut import cli
+    from vibecut.core.proc import ProcessError
+    from vibecut.core.project import Project
+
+    src = _marker(tools, tmp_path / "source.mp4", 90, 35)
+    source = probe_source(src, tools, declared_projection="equirect")
+    project = Project.create(tmp_path / "project")
+    project.add_source(source)
+    project.save()
+    plan = SequencePlan((_shot(source),), F(2), audio=False)
+    draft = tmp_path / "draft.json"
+    draft.write_text(json.dumps(plan.to_json()), encoding="utf-8")
+    dest = tmp_path / "preview.mp4"
+    real = type(tools).run
+
+    def interrupt(self, argv, **kwargs):
+        if "-show_frames" in argv:
+            if timeout:
+                raise subprocess.TimeoutExpired("ffprobe", 3)
+            raise ProcessError("failed to assign child to job")
+        return real(self, argv, **kwargs)
+
+    monkeypatch.setattr(type(tools), "run", interrupt)
+    assert cli.main(["render-sequence", str(project.path.parent), str(draft), str(dest),
+                     "--preview", "--cpu"]) == 4
+    reopened = Project.load(project.path)
+    assert [job.status for job in reopened.jobs] == ["queued", "running", "failed"]
+    assert not dest.exists()
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("bad", ["mirror", "frame", "stretch", "flat"])
+def test_reopened_proxy_cannot_change_the_analysis_or_tracking_view(tools, tmp_path, bad):
+    from dataclasses import replace
+
+    from vibecut.analysis import AnalysisConfig, analyze, parse_focus
+    from vibecut.analysis.errors import ExtractionError
+    from vibecut.analysis.views import ViewSpec
+    from vibecut.director.service import track_subject
+
+    source = probe_source(_marker(tools, tmp_path / "source.mp4", 90, 35), tools,
+                          declared_projection="equirect")
+    cache = Cache(tmp_path / "cache")
+    proxy = ensure_proxy(source, tools, cache, width=320, height=160)
+    path = tmp_path / "substitute.mp4"
+    if bad == "flat":
+        _encode_gray_video(tools, path, [bytes(320 * 180)] * 2, 320, 180, F(2))
+    else:
+        before = ["-display_hflip:v:0"] if bad == "mirror" else []
+        after = {"mirror": [], "stretch": ["-aspect", "4:1"],
+                 "frame": ["-bsf:v", "h264_metadata=display_orientation=insert:flip=vertical"]}[bad]
+        result = run_ffmpeg(tools, [*before, "-i", proxy.path, "-c", "copy", *after, str(path)])
+        assert result.returncode == 0, result.stderr
+    asset = replace(proxy, path=str(path))
+
+    class NoModel:
+        def get_json(self, *args, **kwargs):
+            pytest.fail("invalid proxy reached the model")
+
+    report = analyze(source, asset, tools, cache, AnalysisConfig(samples=1), parse_focus("看风景"),
+                     transport=NoModel())
+    assert report.status == "failed" and report.plan is None
+    assert report.diagnostics[0]["stage"] == "asset-geometry"
+    assert not report.candidates and not report.observations and not report.metering.requests
+    with pytest.raises(ExtractionError) as failure:
+        track_subject(source, asset, tools, start=F(0), end=F(1),
+                      view=ViewSpec("high", 90, 35, width=192, height=108), seed_bbox=(0.4, 0.4, 0.6, 0.6))
+    assert failure.value.stage == "asset-geometry"
