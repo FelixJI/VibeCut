@@ -8,16 +8,14 @@ for the subject. Neither the source nor any saved edit is changed.
 from __future__ import annotations
 
 import math
-import os
 import tempfile
 import time
-from contextlib import nullcontext
 from dataclasses import replace
 from fractions import Fraction
 from subprocess import TimeoutExpired
 
 from vibecut.analysis.cachekeys import cheap_features_key
-from vibecut.analysis.errors import ExtractionError, ModelCancelledError, SourceUnavailableError
+from vibecut.analysis.errors import ExtractionError, ModelCancelledError
 from vibecut.analysis.extract import AssetTiming, _require_ffmpeg_ok
 from vibecut.analysis.frames import fit_frame_window
 from vibecut.core.cache import CacheError
@@ -28,9 +26,9 @@ _MAX_WINDOWS = 10
 _MAX_FRAMES = 4800
 _MAX_WINDOW_FRAMES = 960
 _SIZE = 160
-_KIND = "local-view-edges-v3"
-_KINDS = {None: (_KIND, "BD?"), "black": ("source-view-black-v3", "B?"),
-          "detail": ("source-view-detail-v2", "D?")}
+_KIND = "local-view-edges-v4"
+_KINDS = {None: (_KIND, "BD?"), "black": ("source-view-black-v4", "B?"),
+          "detail": ("source-view-detail-v3", "D?")}
 
 
 def _bounds(signal, left, right, anchor, sustained, minimum):
@@ -208,7 +206,7 @@ def _source_states(fh, begin, step, count, remaining, proof):
     return "".join(states)
 
 
-def _decode(tools, path, timing, view, first, stop, remaining, cancel_event, source_index, proof, original):
+def _decode(tools, media, timing, view, first, stop, remaining, cancel_event, source_index, proof):
     from vibecut.core.proc import ProcessError, run_bounded
 
     tb = timing.time_base
@@ -240,7 +238,7 @@ def _decode(tools, path, timing, view, first, stop, remaining, cancel_event, sou
     seek = max(0, math.floor(begin * tb - timing.timeline_origin) - 1)
     argv = tools.ffmpeg_argv(
         "-xerror", "-err_detect", "explode", "-copyts", *(("-ss", str(seek)) if seek else ()), "-noautorotate",
-        "-i", "fd:" if original is not None else str(path), "-map", stream, "-an",
+        "-i", "fd:", "-map", stream, "-an",
         "-vf", vf, "-frames:v", str(stop - first),
         "-fps_mode", "passthrough", *output,
     )
@@ -248,7 +246,7 @@ def _decode(tools, path, timing, view, first, stop, remaining, cancel_event, sou
     with tempfile.TemporaryFile() as fh:
         try:
             res = run_bounded(argv, cancel_event=cancel_event, timeout_s=remaining(),
-                              stdin_file=original, stdout_file=fh)
+                              stdin_file=media, stdout_file=fh)
         except (ProcessError, TimeoutExpired, OSError) as exc:
             remaining()
             raise ExtractionError(f"local view extraction failed: {exc}") from exc
@@ -270,26 +268,25 @@ def _decode(tools, path, timing, view, first, stop, remaining, cancel_event, sou
         return "".join(states)
 
 
-def _source_stamp(stream):
-    # A change can veto publication. This does not establish content
-    # equality or become part of the persistent cache key.
-    info = os.fstat(stream.fileno())
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
-def publish_source_checks(pending, source, cache, cancel_event):
-    """Publish only after the analysis service revalidates the original."""
-    with open(source.path, "rb") as original:
-        current = _source_stamp(original)
-    if any(before != current for before, _ in pending.values()):
-        raise SourceUnavailableError("source changed during local checks", code="source-changed")
-    for key, (_, meta) in pending.items():
-        if cancel_event.is_set():
-            raise ModelCancelledError("cancelled before local source cache commit", stage="shot-edges")
+def _commit(cache, key, meta, cancel_event):
+    if cancel_event.is_set():
+        raise ModelCancelledError("cancelled before local view cache commit", stage="shot-edges")
+    try:
         cache.put_atomic(key, meta=meta)
+    except (CacheError, OSError) as exc:
+        if cancel_event.is_set():
+            raise ModelCancelledError("cancelled during local view cache commit", stage="shot-edges") from exc
+        raise ExtractionError(f"local view cache write failed: {exc}", stage="shot-edges") from exc
 
 
-def signal_reader(source, asset, timing, tools, cache, probe_tools, metering, cancel_event, deadline, *, pending):
+def publish_source_checks(pending, inputs, cache, cancel_event):
+    """Publish only after the analysis service revalidates the original."""
+    inputs.verify()
+    for key, meta in pending.items():
+        _commit(cache, key, meta, cancel_event)
+
+
+def signal_reader(source, asset, timing, tools, cache, probe_tools, metering, cancel_event, deadline, *, pending, inputs):
     """Bound the whole stage, including lookups, decoding and frame reads."""
     build = None
     counters = metering.cache
@@ -342,19 +339,17 @@ def signal_reader(source, asset, timing, tools, cache, probe_tools, metering, ca
                 return states
 
         counters[counter + "_miss"] += 1
-        # Give FFmpeg the same open file we checked. The fd protocol
-        # keeps input seeking on a regular file even if the name is moved.
-        with open(path, "rb") if proof else nullcontext() as original:
-            stamp = _source_stamp(original) if proof else None
-            states = _decode(tools, path, grid, view, first, stop, remaining, cancel_event, stream, proof, original)
+        media = inputs.rewind(path)
+        states = _decode(tools, media, grid, view, first, stop, remaining, cancel_event, stream, proof)
         remaining()
         counters["edge_frames_decoded"] += len(states)
         meta = {"kind": kind, "sample": sample, "states": states}
         if proof:
             counters["edge_source_frames"] += len(states)
-            pending[key] = (stamp, meta)
+            pending[key] = meta
         else:
-            cache.put_atomic(key, meta=meta)
+            inputs.verify()
+            _commit(cache, key, meta, cancel_event)
         remaining()
         return states
 

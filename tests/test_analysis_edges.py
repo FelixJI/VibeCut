@@ -10,6 +10,7 @@ import time
 import pytest
 from conftest import _encode_gray_video, requires_ffmpeg
 
+from vibecut.analysis.edge_inputs import EdgeInputs
 from vibecut.analysis.edges import publish_source_checks, refine_edges, signal_reader
 from vibecut.analysis.errors import ExtractionError, ModelCancelledError
 from vibecut.analysis.extract import AssetTiming, probe_asset_timing
@@ -104,16 +105,25 @@ def test_budget_applies_even_when_all_windows_are_cached(rate, checks):
     assert len(calls) == checks and sum(calls) <= 4800
 
 
-def reader(path, timing, tools, cache, meter, *, event=None, deadline=None, build="test-build"):
+@pytest.fixture()
+def inputs():
+    handles = EdgeInputs()
+    try:
+        yield handles
+    finally:
+        handles.close()
+
+
+def reader(inputs, path, timing, tools, cache, meter, *, event=None, deadline=None, build="test-build"):
     return signal_reader(
         SimpleNamespace(content_fingerprint="synthetic"), SimpleNamespace(asset_id="proxy", path=path),
         timing, tools, cache, lambda: build, meter, event or threading.Event(),
-        time.monotonic() + 30 if deadline is None else deadline, pending={},
+        time.monotonic() + 30 if deadline is None else deadline, pending={}, inputs=inputs,
     )
 
 
 @requires_ffmpeg
-def test_local_view_matches_fractional_pts_and_protects_both_aspects(tools, tmp_path):
+def test_local_view_matches_fractional_pts_and_protects_both_aspects(inputs, tools, tmp_path):
     width, height = 960, 480
     black = bytes(width * height)
 
@@ -136,13 +146,13 @@ def test_local_view_matches_fractional_pts_and_protects_both_aspects(tools, tmp_
     assert timing.first_pts * timing.time_base > 3
     cache = Cache(tmp_path / "features")
     meter = MeteringReport()
-    read = reader(source, timing, tools, cache, meter)
+    read = reader(inputs, source, timing, tools, cache, meter)
     stop = start + len(frames)
     states = read(VIEW, start, stop)
     assert states[:5] == "B??D?" and states[5] != "B" and states[6] == "B"
     assert meter.cache["edge_frames_decoded"] == len(frames)
     fresh = MeteringReport()
-    assert reader(source, timing, tools, cache, fresh)(VIEW, start, stop) == states
+    assert reader(inputs, source, timing, tools, cache, fresh)(VIEW, start, stop) == states
     assert fresh.cache["edge_windows_hit"] == 1 and fresh.cache["edge_frames_decoded"] == 0
 
     # A valid JSON manifest with damaged states must be recomputed.
@@ -153,7 +163,7 @@ def test_local_view_matches_fractional_pts_and_protects_both_aspects(tools, tmp_
     assert read(VIEW, start, stop) == states
     assert meter.cache["edge_windows_miss"] == 2
     assert read(replace(VIEW, yaw_deg=0), start, start + 4) == "BBBB"
-    assert reader(source, timing, tools, cache, fresh, build="new")(VIEW, start, stop) == states
+    assert reader(inputs, source, timing, tools, cache, fresh, build="new")(VIEW, start, stop) == states
     assert fresh.cache["edge_windows_miss"] == 1
 
 
@@ -161,7 +171,7 @@ def test_local_view_matches_fractional_pts_and_protects_both_aspects(tools, tmp_
     "short", "timeout", "cancel", "decoder", "expired", "job",
     "cancel-short", "cancel-timeout", "cancel-error",
 ])
-def test_failed_local_check_never_publishes_partial_states(tmp_path, monkeypatch, failure):
+def test_failed_local_check_never_publishes_partial_states(inputs, tmp_path, monkeypatch, failure):
     from vibecut.core import proc
 
     event = threading.Event()
@@ -186,13 +196,15 @@ def test_failed_local_check_never_publishes_partial_states(tmp_path, monkeypatch
     monkeypatch.setattr(proc, "run_bounded", run)
     tools = SimpleNamespace(ffmpeg_argv=lambda *args: args)
     deadline = time.monotonic() - 1 if failure == "expired" else None
-    read = reader("test.mp4", timing, tools, cache, MeteringReport(), event=event, deadline=deadline)
+    raw = tmp_path / "test.mp4"
+    raw.write_bytes(b"test media")
+    read = reader(inputs, raw, timing, tools, cache, MeteringReport(), event=event, deadline=deadline)
     with pytest.raises(ModelCancelledError if failure.startswith("cancel") else ExtractionError):
         read(VIEW, 0, 2)
     assert all(f.closed for f in files) and not list(cache.root.glob("*.json"))
 
 
-def test_dim_grey_and_tinted_edges_are_not_empty(tmp_path, monkeypatch):
+def test_dim_grey_and_tinted_edges_are_not_empty(inputs, tmp_path, monkeypatch):
     from vibecut.core import proc
 
     # Keep extremely dim greys with no black point, even when the shot
@@ -211,7 +223,9 @@ def test_dim_grey_and_tinted_edges_are_not_empty(tmp_path, monkeypatch):
     monkeypatch.setattr(proc, "run_bounded", run)
     timing = AssetTiming(0, F(1, 120), F(0), F(12))
     tools = SimpleNamespace(ffmpeg_argv=lambda *args: args)
-    read = reader("test.mp4", timing, tools, Cache(tmp_path), MeteringReport())
+    raw = tmp_path / "test.mp4"
+    raw.write_bytes(b"test media")
+    read = reader(inputs, raw, timing, tools, Cache(tmp_path), MeteringReport())
     assert read(VIEW, 0, len(frames)) == "B???"
 
 
@@ -236,7 +250,7 @@ def test_rounding_to_verified_frame_grid_can_exceed_four_seconds():
 
 
 @requires_ffmpeg
-def test_portrait_only_lights_in_a_high_latitude_view_are_not_a_gap(tools, tmp_path):
+def test_portrait_only_lights_in_a_high_latitude_view_are_not_a_gap(inputs, tools, tmp_path):
     from vibecut.media.probe import probe_source
     from vibecut.media.proxy import ensure_proxy
 
@@ -253,7 +267,7 @@ def test_portrait_only_lights_in_a_high_latitude_view_are_not_a_gap(tools, tmp_p
     cache = Cache(tmp_path / "features")
     proxy = ensure_proxy(source, tools, cache)
     timing = probe_asset_timing(tools, proxy.path, expected_fps=F(4), expected_frames=96)
-    read = reader(proxy.path, timing, tools, cache, MeteringReport())
+    read = reader(inputs, proxy.path, timing, tools, cache, MeteringReport())
     light = replace(IMAGE, img_id="s01.p+180", view_id="p+180")
     original = replace(SHOT, view_id=light.view_id)
     result, = refine_edges((original,), [light], PLAN, F(4), F(1), read)
@@ -312,7 +326,7 @@ def test_invalid_project_rate_is_diagnosed_before_media_or_model_work(tmp_path, 
 
 
 @requires_ffmpeg
-def test_proxy_cannot_erase_portrait_lights_from_a_larger_source(tools, tmp_path):
+def test_proxy_cannot_erase_portrait_lights_from_a_larger_source(inputs, tools, tmp_path):
     from vibecut.media.probe import probe_source
     from vibecut.media.proxy import ensure_proxy
 
@@ -341,9 +355,9 @@ def test_proxy_cannot_erase_portrait_lights_from_a_larger_source(tools, tmp_path
         pending = {}
         cancel = threading.Event()
         read = signal_reader(source, proxy, timing, tools, cache, lambda: "build", meter, cancel,
-                             time.monotonic() + 60, pending=pending)
+                             time.monotonic() + 60, pending=pending, inputs=inputs)
         adjusted = refine_edges((shot,), [observed], plan, rate, F(1), read)
-        publish_source_checks(pending, source, cache, cancel)
+        publish_source_checks(pending, inputs, cache, cancel)
         return adjusted
 
     meter = MeteringReport()
@@ -388,7 +402,7 @@ def test_original_checks_share_the_total_frame_budget():
 
 
 @pytest.mark.parametrize("failure", ["truncated", "wrong-time", "cancelled", "bad-stat"])
-def test_never_cache_unverified_original_black(tmp_path, monkeypatch, failure):
+def test_never_cache_unverified_original_black(inputs, tmp_path, monkeypatch, failure):
     from test_contracts import make_source
     from vibecut.core import proc
 
@@ -417,14 +431,14 @@ def test_never_cache_unverified_original_black(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(proc, "run_bounded", run)
     tools = SimpleNamespace(ffmpeg_argv=lambda *args: args)
     read = signal_reader(source, SimpleNamespace(asset_id="proxy"), timing, tools, cache, lambda: "build",
-                         MeteringReport(), stop, time.monotonic() + 30, pending={})
+                         MeteringReport(), stop, time.monotonic() + 30, pending={}, inputs=inputs)
     with pytest.raises(ModelCancelledError if failure == "cancelled" else ExtractionError):
         read(VIEW, 0, 1, proof="black")
     assert not list(cache.root.glob("*.json"))
 
 
 @requires_ffmpeg
-def test_horizontal_motion_cannot_extend_a_black_portrait_tail(tools, tmp_path):
+def test_horizontal_motion_cannot_extend_a_black_portrait_tail(inputs, tools, tmp_path):
     from vibecut.media.probe import probe_source
     from vibecut.media.proxy import ensure_proxy
 
@@ -448,7 +462,7 @@ def test_horizontal_motion_cannot_extend_a_black_portrait_tail(tools, tmp_path):
     shot = replace(SHOT, source_id=source.source_id, view_id="eq-30")
     observed = replace(IMAGE, img_id="s01.eq-30", view_id=shot.view_id)
     read = signal_reader(source, proxy, timing, tools, cache, lambda: "build", MeteringReport(),
-                         threading.Event(), time.monotonic() + 60, pending={})
+                         threading.Event(), time.monotonic() + 60, pending={}, inputs=inputs)
     result, = refine_edges((shot,), [observed], plan, F(2), F(1), read)
     assert (result.start_rel, result.end_rel) == (11, 14)
 
@@ -466,7 +480,7 @@ def test_extra_display_time_cannot_hide_a_picture_after_the_anchor():
 
 
 @requires_ffmpeg
-def test_original_proof_reads_the_open_picture_even_if_the_path_is_replaced(tools, tmp_path, monkeypatch):
+def test_original_proof_reads_the_open_picture_even_if_the_path_is_replaced(inputs, tools, tmp_path, monkeypatch):
     from vibecut.core import proc
     from vibecut.media.probe import probe_source
 
@@ -499,7 +513,7 @@ def test_original_proof_reads_the_open_picture_even_if_the_path_is_replaced(tool
 
     monkeypatch.setattr(proc, "run_bounded", during_read)
     read = signal_reader(source, SimpleNamespace(asset_id="proxy"), None, tools, Cache(tmp_path / "features"),
-                         lambda: "build", MeteringReport(), threading.Event(), time.monotonic() + 30, pending={})
+                         lambda: "build", MeteringReport(), threading.Event(), time.monotonic() + 30, pending={}, inputs=inputs)
     assert read(VIEW, 2, 6, proof="black") == "????"
     assert read(VIEW, 2, 6, proof="detail") == "DDDD"
     assert len(calls) == 2

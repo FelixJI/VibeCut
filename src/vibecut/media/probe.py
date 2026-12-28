@@ -25,7 +25,7 @@ import threading
 import time
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Callable, Optional, Union
+from typing import Any, BinaryIO, Callable, Optional, Union
 
 from vibecut.core.contracts import (
     CONTRACT_VERSION,
@@ -85,16 +85,24 @@ def content_fingerprint(
     callers can observe cancellation and their overall deadline (``check`` is
     invoked before every chunk and may raise).
     """
-    digest = hashlib.sha256()
     with open(path, "rb") as fh:
-        while True:
-            _check_probe_cancel(cancel_event)
-            if check is not None:
-                check()
-            block = fh.read(chunk)
-            if not block:
-                break
-            digest.update(block)
+        return stream_fingerprint(fh, chunk=chunk, cancel_event=cancel_event, check=check)
+
+
+def stream_fingerprint(
+    fh: BinaryIO, *, chunk: int = 1 << 20, cancel_event: Optional[threading.Event] = None,
+    check: Optional[Callable[[], Any]] = None,
+) -> str:
+    """Same #2 producer for an already open, rewound input. The caller owns it."""
+    digest = hashlib.sha256()
+    while True:
+        _check_probe_cancel(cancel_event)
+        if check is not None:
+            check()
+        block = fh.read(chunk)
+        if not block:
+            break
+        digest.update(block)
     return digest.hexdigest()
 
 

@@ -162,6 +162,7 @@ def analyze(
     candidates: tuple[CandidateWindow, ...] = ()
     asset_id = ""
     pending_source_checks = {}
+    edge_inputs = None
     partial_reason: Optional[str] = None
 
     try:
@@ -197,6 +198,13 @@ def analyze(
             asset_id = asset.asset_id
             duration = _source_duration_s(source)
             from vibecut.analysis.extract import probe_asset_timing
+            if sampling_plan is None and focus.priority != "person":
+                from vibecut.analysis.edge_inputs import EdgeInputs
+
+                # Keep the media used at the timing check available to
+                # local views. Only acquire the original on a proof miss.
+                edge_inputs = EdgeInputs()
+                edge_inputs.rewind(asset.path)
             asset_timing = probe_asset_timing(tools, asset.path, expected_fps=source.video.fps,
                                               expected_frames=source.video.nb_frames, cancel_event=cancel_event,
                                               timeout_s=min(30.0, config.ffmpeg_timeout_s))
@@ -274,7 +282,7 @@ def analyze(
                     read = signal_reader(
                         source, asset, asset_timing, tools, cache, lambda: _tool_identity(tools, config, cancel_event),
                         metering, cancel_event, time.monotonic() + config.ffmpeg_timeout_s,
-                        pending=pending_source_checks,
+                        pending=pending_source_checks, inputs=edge_inputs,
                     )
                     candidates = candidates[:base_count] + refine_edges(
                         candidates[base_count:], observations, sampling, asset_timing.fps, selection_params.min_take_s,
@@ -288,14 +296,26 @@ def analyze(
             )
         if cancel_event.is_set():
             raise ModelCancelledError("cancelled before result validation")
-        if content_fingerprint(Path(source.path)) != source.content_fingerprint:
+        if pending_source_checks:
+            from vibecut.media.probe import stream_fingerprint
+
+            def check_cancel():
+                if cancel_event.is_set():
+                    raise ModelCancelledError("cancelled during result validation")
+
+            # Use the same final content check, on the file actually
+            # decoded. No extra full-source pass or new cache identity.
+            current = stream_fingerprint(edge_inputs.rewind(source.path), check=check_cancel)
+        else:
+            current = content_fingerprint(Path(source.path))
+        if current != source.content_fingerprint:
             plan = None
             raise SourceUnavailableError("source content changed during analysis", code="source-changed")
         if cancel_event.is_set():
             raise ModelCancelledError("cancelled during result validation")
         if pending_source_checks:
             from vibecut.analysis.edges import publish_source_checks
-            publish_source_checks(pending_source_checks, source, cache, cancel_event)
+            publish_source_checks(pending_source_checks, edge_inputs, cache, cancel_event)
             if cancel_event.is_set():
                 raise ModelCancelledError("cancelled while publishing local source checks", stage="shot-edges")
         diagnostics.extend(select_diagnostics)
@@ -326,6 +346,9 @@ def analyze(
         plan_status = None
         status = "failed"
         diagnostics.append({"stage": "io", "code": "os-error", "message": str(exc)[:200]})
+    finally:
+        if edge_inputs is not None:
+            edge_inputs.close()
 
     return AnalysisResult(
         status=status, plan_status=plan_status, source_id=source.source_id, asset_id=asset_id,

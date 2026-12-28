@@ -11,7 +11,7 @@ import sys
 import threading
 from fractions import Fraction
 from pathlib import Path
-from shutil import copyfile
+from shutil import copy2, copyfile
 
 import pytest
 from conftest import make_luma_step_video, requires_ffmpeg
@@ -660,7 +660,10 @@ def test_cancel_during_proxy_preparation_is_not_reported_as_failure(tmp_path, mo
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("interrupt", ["changed", "restored", "cancel", "publish"])
+@pytest.mark.parametrize("interrupt", [
+    "changed", "restored", "cancel", "publish", "publish-error",
+    "in-place", "proxy-replaced", "proxy-overwritten",
+])
 def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monkeypatch, interrupt):
     from conftest import _encode_gray_video
     from vibecut.analysis import service
@@ -671,7 +674,8 @@ def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monke
     frames = [bytes(len(stripes))] * 44 + [stripes] * 20
     raw = _encode_gray_video(tools, tmp_path / "original.mp4", frames, 320, 160, Fraction(4))
     other = _encode_gray_video(tools, tmp_path / "other.mp4", [stripes] * 64, 320, 160, Fraction(4))
-    original = raw.read_bytes()
+    backup = tmp_path / "backup.mp4"
+    copy2(raw, backup)
     source = probe_source(raw, tools, declared_projection="equirect")
     cache = Cache(tmp_path / "cache")
     asset = ensure_proxy(source, tools, cache)
@@ -684,11 +688,57 @@ def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monke
     lm.chat_script.extend([{"content": {"selections": []}}] * 2)
     cancel = threading.Event()
     observe, select = service._observe, service._select
+    from vibecut.core import proc
+
+    run = proc.run_bounded
+    proxy = Path(asset.path)
+    replacement = ensure_proxy(probe_source(other, tools, declared_projection="equirect"), tools, cache)
+    swap = Path(replacement.path)
+    parked = tmp_path / "parked.mp4"
+    attempts = []
+    proxy_copy = tmp_path / "backup-proxy.mp4"
+    copy2(proxy, proxy_copy)
+
+    def during_decode(argv, **kwargs):
+        vf = argv[argv.index("-vf") + 1] if "-vf" in argv else ""
+        # Change only the input seen by this child and restore it before
+        # any caller can check the name, file size or modification time.
+        if interrupt == "in-place" and "w=1920:h=1920" in vf:
+            attempts.append("source")
+            try:
+                copy2(other, raw)
+            except PermissionError:
+                return run(argv, **kwargs)
+            try:
+                return run(argv, **kwargs)
+            finally:
+                copy2(backup, raw)
+        if interrupt == "proxy-replaced" and "dilation=threshold0" in vf:
+            attempts.append("proxy")
+            try:
+                proxy.rename(parked)
+            except PermissionError:
+                return run(argv, **kwargs)
+            try:
+                swap.rename(proxy)
+                try:
+                    return run(argv, **kwargs)
+                finally:
+                    proxy.rename(swap)
+            finally:
+                parked.rename(proxy)
+        return run(argv, **kwargs)
 
     def substitute(*args, **kwargs):
         result = observe(*args, **kwargs)
         if interrupt in ("changed", "restored"):
             copyfile(other, raw)
+        if interrupt == "proxy-overwritten":
+            attempts.append("proxy")
+            try:
+                copy2(swap, proxy)
+            except PermissionError:
+                pass
         return result
 
     def after_selection(*args, **kwargs):
@@ -696,34 +746,47 @@ def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monke
         if interrupt == "cancel":
             cancel.set()
         elif interrupt == "restored":
-            raw.write_bytes(original)
+            try:
+                copy2(backup, raw)
+            except PermissionError:
+                pass
         return result
 
     publish = cache.put_atomic
 
     def during_publish(key, meta, *args, **kwargs):
-        if interrupt == "publish" and meta["kind"].startswith("source-view-detail-"):
+        if interrupt.startswith("publish") and meta["kind"].startswith("source-view-detail-"):
             cancel.set()
+            if interrupt == "publish-error":
+                raise OSError("interrupted write")
         return publish(key, meta, *args, **kwargs)
 
     with monkeypatch.context() as patch:
+        patch.setattr(proc, "run_bounded", during_decode)
         patch.setattr(cache, "put_atomic", during_publish)
         patch.setattr(service, "_observe", substitute)
         patch.setattr(service, "_select", after_selection)
         rejected = analyze(*args, transport=transport, cancel_event=cancel)
-    if interrupt == "changed":
-        raw.write_bytes(original)
-    stopping = interrupt in ("cancel", "publish")
+    # Both files must be writable again on every exit, including errors.
+    copy2(backup, raw)
+    copy2(proxy_copy, proxy)
+    stopping = interrupt in ("cancel", "publish", "publish-error")
     assert cancel.is_set() == stopping
-    assert rejected.status == ("cancelled" if stopping else "failed")
-    assert rejected.plan is None
-    if not stopping:
-        assert rejected.diagnostics[0]["code"] == "source-changed"
+    if interrupt in ("in-place", "proxy-replaced", "proxy-overwritten"):
+        assert attempts
+    if attempts and rejected.status == "succeeded":
+        # A write or rename denied by an active reader leaves A intact.
+        assert (rejected.candidates[-1].start_rel, rejected.candidates[-1].end_rel) == (11, 15)
+    else:
+        assert rejected.status == ("cancelled" if stopping else "failed")
+        assert rejected.plan is None
+        if not stopping:
+            assert rejected.diagnostics[0]["code"] == "source-changed"
 
     retry = analyze(*args, transport=transport)
     assert retry.status == "succeeded" and retry.metering.cache["observation_batches_hit"] == 4
     # A complete, already verified entry committed during cancellation can be reused.
-    if interrupt != "publish":
+    if not interrupt.startswith("publish") and rejected.status != "succeeded":
         assert retry.metering.cache["edge_source_hit"] == 0
     assert (retry.candidates[-1].start_rel, retry.candidates[-1].end_rel) == (11, 15)
     hot = analyze(*args, transport=transport)
