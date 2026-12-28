@@ -135,6 +135,7 @@ def analyze(
     transport=None,
     selection_params: SelectionParams | None = None,
     sampling_plan: SamplingPlan | None = None,
+    project_fps: Fraction | None = None,
 ) -> AnalysisResult:
     """Run the full bounded analysis; returns a result object, never raises.
 
@@ -146,6 +147,9 @@ def analyze(
     the effective request/view/size budgets, and runs through exactly the
     same asset, probe and source-content checks. ``None`` keeps the default
     uniform sampling flow. Changed candidates invalidate only the selection.
+
+    When provided, project_fps is the exact display rate for checking
+    adjusted shot boundaries. It does not change how images are sampled.
     """
     cancel_event = cancel_event or threading.Event()
     metering = MeteringReport(budget=config.budget_json())
@@ -161,6 +165,9 @@ def analyze(
 
     try:
         validate_endpoint(config.endpoint)
+        if project_fps is not None and (not isinstance(project_fps, Fraction) or project_fps <= 0):
+            raise AnalysisError("project_fps must be a positive Fraction", stage="validation",
+                                code="invalid-project-fps")
 
         with _StageTimer(metering, "asset"):
             if asset is None:
@@ -268,7 +275,8 @@ def analyze(
                         metering, cancel_event, time.monotonic() + config.ffmpeg_timeout_s,
                     )
                     candidates = candidates[:base_count] + refine_edges(
-                        candidates[base_count:], observations, sampling, asset_timing.fps, selection_params.min_take_s, read,
+                        candidates[base_count:], observations, sampling, asset_timing.fps, selection_params.min_take_s,
+                        read, project_fps=project_fps,
                     )
 
         with _StageTimer(metering, "select"):

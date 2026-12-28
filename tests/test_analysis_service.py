@@ -369,7 +369,7 @@ def test_clear_shot_edges_reuse_observations_but_refresh_selection(lm, tools, tm
     # Simulate the previous release, including its cached empty selection.
     lm.chat_script.append({"content": {"selections": []}})
     with monkeypatch.context() as patch:
-        patch.setattr(edges, "refine_edges", lambda added, *args: added)
+        patch.setattr(edges, "refine_edges", lambda added, *args, **kwargs: added)
         old = analyze(*args, transport=transport)
     assert old.plan_status == "empty"
     before = old.candidates[-1]

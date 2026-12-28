@@ -211,3 +211,72 @@ def test_rounding_to_verified_frame_grid_can_exceed_four_seconds():
 
     result, = refine_edges((shot,), [image], plan, rate, F(1), read)
     assert (result.start_rel, result.end_rel) == (264 / rate, 361 / rate)
+
+
+@requires_ffmpeg
+def test_portrait_only_lights_in_a_high_latitude_view_are_not_a_gap(tools, tmp_path):
+    from vibecut.media.probe import probe_source
+    from vibecut.media.proxy import ensure_proxy
+
+    # These two lights near the pole are visible above the landscape frame.
+    # At 4 fps the first second of the proposed shot is entirely these lights.
+    width, height = 960, 480
+    point = bytearray(width * height)
+    for x in (459, 500):
+        point[34 * width + x] = 235
+    stripes = (bytes(16) + bytes([235]) * 16) * (width * height // 32)
+    raw = _encode_gray_video(tools, tmp_path / "lights.mp4", [bytes(point)] * 44 + [stripes] * 52,
+                             width, height, F(4), crf=0)
+    source = probe_source(raw, tools, declared_projection="equirect")
+    cache = Cache(tmp_path / "features")
+    proxy = ensure_proxy(source, tools, cache)
+    timing = probe_asset_timing(tools, proxy.path, expected_fps=F(4), expected_frames=96)
+    read = reader(proxy.path, timing, tools, cache, MeteringReport())
+    light = replace(IMAGE, img_id="s01.p+180", view_id="p+180")
+    original = replace(SHOT, view_id=light.view_id)
+    result, = refine_edges((original,), [light], PLAN, F(4), F(1), read)
+    assert result == original
+
+
+@pytest.mark.parametrize("output_fps", [F(30000, 1001), F(25), F(30), F(60)])
+def test_trailing_black_cannot_leave_the_only_evidence_unplayable(output_fps):
+    from test_contracts import make_source
+    from vibecut.analysis.draft import _whole_frames
+
+    def read(view, first, stop):
+        assert (first, stop) == (240, 480)
+        # Picture 360 is the only observation, immediately before black.
+        return "D" * 121 + "B" * 119
+
+    rate = F(30)
+    source = make_source(fps=rate)
+    result, = refine_edges((SHOT,), [IMAGE], PLAN, rate, F(1), read, project_fps=output_fps)
+    left, right = _whole_frames(result.start_rel, result.end_rel, output_fps, [IMAGE.time_rel], source)
+    assert left <= IMAGE.time_rel < right and right - left >= 3
+    # All output ticks must precede the first black picture.
+    assert IMAGE.time_rel <= right - 1 / output_fps < F(361, 30)
+
+
+def test_correction_does_not_pad_a_sustained_black_tail_for_a_slow_project():
+    def read(*args):
+        return "D" * 121 + "B" * 119
+
+    result, = refine_edges((SHOT,), [IMAGE], PLAN, F(30), F(1), read, project_fps=F(2))
+    assert result == SHOT
+
+
+@pytest.mark.parametrize("fps", [F(0), F(-1), 29.97])
+def test_invalid_project_rate_is_diagnosed_before_media_or_model_work(tmp_path, monkeypatch, fps):
+    from test_contracts import make_source
+    from vibecut.analysis import AnalysisConfig, parse_focus
+    from vibecut.analysis.service import analyze
+    from vibecut.media import proxy
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid project rate reached media preparation")
+
+    monkeypatch.setattr(proxy, "ensure_proxy", unexpected)
+    result = analyze(make_source(), None, None, Cache(tmp_path), AnalysisConfig(), parse_focus("风景"),
+                     project_fps=fps)
+    assert result.status == "failed" and result.diagnostics[0]["code"] == "invalid-project-fps"
+    assert not result.observations and result.metering.request_count == 0

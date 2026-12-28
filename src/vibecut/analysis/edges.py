@@ -17,6 +17,7 @@ from subprocess import TimeoutExpired
 from vibecut.analysis.cachekeys import cheap_features_key
 from vibecut.analysis.errors import ExtractionError, ModelCancelledError
 from vibecut.analysis.extract import _require_ffmpeg_ok
+from vibecut.analysis.frames import fit_frame_window
 from vibecut.core.cache import CacheError
 from vibecut.core.contracts import CameraView
 from vibecut.core.geometry import v360_filter
@@ -25,7 +26,7 @@ _MAX_WINDOWS = 10
 _MAX_FRAMES = 4800
 _MAX_WINDOW_FRAMES = 960
 _SIZE = 160
-_KIND = "local-view-edges-v1"
+_KIND = "local-view-edges-v2"
 
 
 def _bounds(signal, left, right, anchor, sustained, minimum):
@@ -55,9 +56,29 @@ def _bounds(signal, left, right, anchor, sustained, minimum):
     return low, high
 
 
-def refine_edges(added, observations, sampling, fps, min_take_s, read):
+def _playable_edges(shot, begin, end, anchor, rate, project_fps, sustained):
+    """Retain the observed picture even if it is the last before black."""
+    if fit_frame_window(begin, end, project_fps, [anchor], rate) is not None:
+        return begin, end
+
+    # A slower project may need a fraction of a tick after the last
+    # source frame. Give that tick room inside the original nomination,
+    # keeping its length bounded and its last displayed picture nonblack.
+    stop = anchor + math.ceil(rate / project_fps) / rate
+    if not end < stop <= shot.end_rel or (stop - end) * rate >= sustained:
+        return None
+    start = max(begin, stop - (shot.end_rel - shot.start_rel))
+    window = fit_frame_window(start, stop, project_fps, [anchor], rate)
+    if window is not None and window[1] - 1 / project_fps < end:
+        return start, stop
+    return None
+
+
+def refine_edges(added, observations, sampling, fps, min_take_s, read, *, project_fps=None):
     """Use the same limited set of windows on both cold and hot runs."""
     fps = Fraction(fps)
+    if project_fps is None:
+        project_fps = Fraction(30000, 1001)  # default for a new project
     times = sampling.times
     sustained = max(2, math.ceil(fps / 3))
     minimum = math.ceil(fps * max(1, min_take_s))
@@ -98,8 +119,12 @@ def refine_edges(added, observations, sampling, fps, min_take_s, read):
         signal = read(view, first, stop)
         left, right = int(a * fps) - first, int(b * fps) - first
         lo, hi = _bounds(signal, left, right, int(t * fps) - first, sustained, minimum)
-        if (lo, hi) != (left, right):
-            adjusted[i] = replace(shot, start_rel=(first + lo) / fps, end_rel=(first + hi) / fps)
+        if (lo, hi) == (left, right):
+            continue
+        begin, end = (first + lo) / fps, (first + hi) / fps
+        cut = _playable_edges(shot, begin, end, t, fps, project_fps, sustained)
+        if cut is not None:
+            adjusted[i] = replace(shot, start_rel=cut[0], end_rel=cut[1])
     return tuple(adjusted)
 
 
@@ -137,8 +162,13 @@ def _decode(tools, path, timing, view, first, stop, remaining, cancel_event):
     # to a tiny raster can entirely miss distant lights. The square covers
     # both the landscape and portrait preview, including the poles.
     camera = CameraView(view.yaw_deg, view.pitch_deg, view.roll_deg, view.h_fov_deg)
+    # A one-pixel light can be lost when averaging a 4x4 block. Spread
+    # its peak over adjacent luma samples before reduction, by at most
+    # 12 levels (half the detail threshold). Do not dilate chroma.
     vf = (f"settb=expr={tb},trim=start_pts={int(begin)}:end_pts={int(end)},"
-          + v360_filter(camera, 640, 640) + f",format=yuv420p,scale={_SIZE}:{_SIZE}")
+          + v360_filter(camera, 640, 640)
+          + ",format=yuv420p,dilation=threshold0=12:threshold1=0:threshold2=0,"
+          + f"scale={_SIZE}:{_SIZE}:flags=area")
     seek = max(0, math.floor(begin * tb - timing.timeline_origin) - 1)
     argv = tools.ffmpeg_argv(
         "-xerror", "-err_detect", "explode", "-copyts", *(("-ss", str(seek)) if seek else ()), "-noautorotate",
