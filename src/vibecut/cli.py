@@ -78,9 +78,19 @@ def _analysis_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="vibecut", description="VibeCut panorama-to-flat video editor")
+    example = 'vibecut autocut trip pano.mp4 draft.mp4 --projection equirect --focus "剪出12秒"'
+    parser = argparse.ArgumentParser(
+        prog="vibecut", usage="%(prog)s 命令 [选项]",
+        description="VibeCut 从长全景视频剪出平面短片\n\n"
+                    "先启动本地视觉模型。以等距柱状全景为例，生成预览并查看版本\n"
+                    f"  {example}\n"
+                    "  vibecut shots trip\n\n"
+                    "竖版预览加 --aspect 9:16。用 vibecut autocut --help 查看模型设置，"
+                    "用 vibecut recut --help 查看离线重剪方法。",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--version", action="version", version=f"vibecut {__import__('vibecut').__version__}")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(prog=parser.prog, dest="command", required=True)
 
     p_init = sub.add_parser("init", help="create a project")
     p_init.add_argument("directory", type=Path)
@@ -161,7 +171,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_auto = sub.add_parser(
         "autocut", help="从全景原片和中文重点直接生成可重剪的平面预览",
         usage="%(prog)s 工程 全景原片 预览.mp4 --focus 重点 [选项]",
-        description='vibecut autocut trip pano.mp4 draft.mp4 --projection equirect --focus "剪出12秒"\n\n'
+        description=f'{example}\n\n'
                     '先启动本地视觉模型。竖版加 --aspect 9:16。只生成预览，确认机位后再导出成片。',
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
