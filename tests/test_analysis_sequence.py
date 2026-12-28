@@ -274,6 +274,8 @@ def test_one_missing_frame_cannot_publish_an_automatic_preview(tools, tmp_path, 
     (60, 15360, 0, F(1), F(2), 1, F(30000, 1001)),        # evidence is the first frame
     (30, 30, 0, F(1, 100), F(199, 100), 1, F(30000, 1001)),  # one tick per frame
     (30, 15360, 0, F(1, 50000), F(99999, 50000), 1, F(30000, 1001)),  # sub-tick in-point
+    (24, 24, 0, F(1, 1000), F(2), 1, F(60)),            # rounding to next input PTS loses 2.44 ticks
+    (30, 30, 0, F(1, 1000), F(2), 1, F(25)),            # aligning by whole source frames overshoots
     (24, 24, 0, F(1009, 1000), F(149, 50), 2, F(30000, 1001)),  # coarse upsampling
     (25, 25, 37.68, F(4, 25), F(84, 25), 2, F(25)),       # offset PTS with roundoff
 ])
@@ -309,7 +311,7 @@ def test_evidence_survives_actual_resampling(tools, tmp_path, draft, rate, times
     sources = {source.source_id: source}
     plan = sequence_from_analysis(data, sources, fps)
     clip, = plan.clips
-    assert start <= clip.cut_in_rel < start + F(1, rate) + 1 / fps
+    assert start <= clip.cut_in_rel <= start + 1 / fps
     assert end - 1 / fps < clip.cut_out_rel <= end
     out = tmp_path / "flash-cut.mp4"
     config = StaticRenderConfig(out_width=160, out_height=90, backend="cpu", preview=True)

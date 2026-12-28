@@ -108,17 +108,17 @@ def _whole_frames(start: Fraction, end: Fraction, fps: Fraction, times: list[Fra
     if (end - start) * fps < 1:
         raise ValueError("镜头不足一帧，无法以工程帧率导出")
 
-    # At tick n the derived renderer shows source frame floor(n*rate/fps)
-    # relative to the first picture. Downsampling can skip an observed
-    # frame. Try the smallest forward shift that brings it onto that tick.
-    starts = {first}
-    if rate > fps:
-        for t in times:
-            tick = int((t - first) * fps)
-            starts.add(t - int(tick * rate / fps) / rate)
+    # Only move the cut inward. Either the original phase works, or we
+    # can put an evidence picture exactly on its preceding output tick.
+    starts = {start} | {t - int((t - start) * fps) / fps for t in times}
+    if first - start <= 1 / fps:
+        starts.add(first)
 
     best = None
     for left in sorted(starts):
+        # The renderer needs a common signed 32-bit FFmpeg time base.
+        if math.lcm(rate.numerator, left.denominator) >= 2**31:
+            continue
         frames = int((end - left) * fps)
         if frames < 1:
             break
