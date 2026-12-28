@@ -15,7 +15,7 @@ from __future__ import annotations
 from fractions import Fraction
 
 from vibecut.analysis.features import SECTOR_COUNT, SampleFeatures, sector_yaw_center
-from vibecut.analysis.plan import CandidateWindow
+from vibecut.analysis.plan import CandidateWindow, Observation
 from vibecut.analysis.sampling import SamplingPlan
 from vibecut.analysis.views import ViewSpec, equatorial_views, wrap_yaw_deg
 
@@ -114,3 +114,93 @@ def discover_candidates(
                         start_rel=start, end_rel=end, view_id=view.view_id, origin=origin, score=round(score, 4))
         for i, (start, end, view, origin, score) in enumerate(windows)
     )
+
+
+def candidate_observations(
+    candidate: CandidateWindow, observations: dict[tuple[str, Fraction], Observation],
+) -> list[Observation]:
+    """Use the first and last available same-view samples inside the half-open window."""
+    start, end = candidate.start_rel, candidate.end_rel
+    samples = sorted(
+        (o for (view, t), o in observations.items() if view == candidate.view_id and start <= t < end),
+        key=lambda o: o.time_rel,
+    )
+    if len(samples) > 2:
+        samples = [samples[0], samples[-1]]
+    # Preserve the selector's existing nearest-boundary-first presentation order.
+    return sorted(samples, key=lambda o: min(o.time_rel - start, end - o.time_rel))
+
+
+def observed_candidates(
+    candidates: tuple[CandidateWindow, ...], observations: list[Observation] | tuple[Observation, ...],
+    plan: SamplingPlan, *, max_candidates: int, min_take_s: Fraction = Fraction(1),
+) -> tuple[CandidateWindow, ...]:
+    """Use spare coverage slots for clear directions missed at a sampled instant."""
+    slots = max_candidates - len(candidates)
+    if slots <= 0 or not candidates:
+        return candidates
+    quality = {"good": 2, "acceptable": 1, "poor": 0}
+    lookup = {(o.view_id, o.time_rel): o for o in observations}
+    by_time = {}
+    for o in observations:
+        by_time.setdefault(o.time_rel, {})[o.view_id] = quality[o.quality]
+
+    # A long candidate can span a good picture without ever presenting
+    # it. Only count images that the selection request actually includes.
+    offered = {(o.view_id, o.time_rel) for c in candidates for o in candidate_observations(c, lookup)}
+    options = []
+    for i, t in enumerate(plan.times):
+        frame = by_time.get(t)
+        if not frame or len(set(frame.values())) < 2:
+            continue
+        best = max(frame.values())
+        views = {view for view, value in frame.items() if value == best}
+        if any((view, t) in offered for view in views):
+            continue
+
+        # Bound the shot by the neighbouring samples and the same four
+        # seconds used for motion. The proposed picture must reach the
+        # selector even when only the two endpoint samples are sent.
+        lo = (plan.times[i - 1] + t) / 2 if i else Fraction(0)
+        hi = (t + plan.times[i + 1]) / 2 if i + 1 < len(plan.times) else plan.duration_s
+        start, end = max(lo, t - 2), min(hi, t + 2)
+        minimum = min(min_take_s, plan.duration_s)
+        if end - start < minimum:
+            # Densely spaced samples need a usable take. Keep this one as
+            # the first or last observation, not an invisible interior one.
+            if t + minimum <= plan.duration_s:
+                start, end = t, t + minimum
+            elif hi >= minimum:
+                start, end = hi - minimum, hi
+            else:
+                continue
+        options.append((t, best, views, start, end))
+
+    result = list(candidates)
+    ids = {c.candidate_id for c in candidates}
+    next_id = len(candidates) + 1
+    chosen = []
+
+    # Prefer the largest uncovered time gap. With just one free slot
+    # prefer a high-quality moment near the middle over a prefix bias.
+    def priority(item):
+        t, value = item[:2]
+        if not chosen:
+            return value, -abs(t - plan.duration_s / 2) if slots == 1 else -t
+        return min(abs(t - previous) for previous in chosen), value
+
+    while options and len(chosen) < slots:
+        item = max(options, key=priority)
+        options.remove(item)
+        t, _, views, start, end = item
+        if any((view, t) in offered for view in views):
+            continue
+        chosen.append(t)
+        while f"c{next_id:04d}" in ids:
+            next_id += 1
+        added = CandidateWindow(f"c{next_id:04d}", candidates[0].source_id,
+                                start, end, min(views), "coverage", 0.3)
+        result.append(added)
+        offered.update((o.view_id, o.time_rel) for o in candidate_observations(added, lookup))
+        next_id += 1
+    return tuple(result)

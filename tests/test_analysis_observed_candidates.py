@@ -1,0 +1,96 @@
+"""Budgeted coverage from already observed views, independent of scene text."""
+
+from dataclasses import replace
+from fractions import Fraction as F
+
+import pytest
+
+from vibecut.analysis.candidates import candidate_observations, observed_candidates
+from vibecut.analysis.plan import CandidateWindow, Observation
+from vibecut.analysis.sampling import plan_sampling
+
+
+def window(view="eq-90", start=F(0), end=F(1)):
+    return CandidateWindow("c0002", "asset", start, end, view, "motion", 0.6)
+
+
+def sample(t, view, quality):
+    return Observation(f"{view}@{t}", t, view, (), "scene", quality, "static")
+
+
+def test_sparse_slots_cover_distant_moments_and_preserve_existing_ids():
+    fps = F(30000, 1001)
+    plan = plan_sampling(F(9000) / fps, samples=12, verified_fps=fps)
+    base = (window(),)
+    obs = [sample(t, view, quality) for t in plan.times
+           for view, quality in (("eq-90", "poor"), ("eq+90", "good"), ("eq+30", "acceptable"))]
+    result = observed_candidates(base, obs, plan, max_candidates=3)
+    assert result == observed_candidates(base, list(reversed(obs)), plan, max_candidates=3)
+    assert result[:1] == base and len({c.candidate_id for c in result}) == len(result) == 3
+    for c, t in zip(result[1:], (plan.times[0], plan.times[-1]), strict=True):
+        assert c.view_id == "eq+90" and c.source_id == "asset"
+        assert 0 <= c.start_rel <= t < c.end_rel <= plan.duration_s
+    single = observed_candidates(base, obs, plan, max_candidates=2)[-1]
+    assert plan.duration_s / 3 < single.start_rel < 2 * plan.duration_s / 3
+
+
+@pytest.mark.parametrize("qualities", [(), ("good",), ("poor", "poor"), ("good", "good"),
+                                         ("acceptable", "acceptable")])
+def test_no_relative_visual_evidence_does_not_expand_the_prompt(qualities):
+    plan = plan_sampling(F(40), samples=2, verified_fps=F(30))
+    obs = [sample(plan.times[0], v.view_id, q) for v, q in zip(plan.views, qualities)]
+    base = (window(),)
+    assert observed_candidates(base, obs, plan, max_candidates=24) == base
+
+
+def test_already_covered_tied_best_and_full_budget_do_not_add_redundant_candidates():
+    plan = plan_sampling(F(40), samples=2, verified_fps=F(30))
+    t = plan.times[0]
+    obs = [sample(t, "eq-90", "good"), sample(t, "eq+30", "good"), sample(t, "eq+90", "poor")]
+    # Coverage is half-open. A shot that ends exactly at t cannot show it.
+    covered = (window(end=t + F(1, 30)),)
+    assert observed_candidates(covered, obs, plan, max_candidates=2) == covered
+    expired = (replace(covered[0], end_rel=t),)
+    assert observed_candidates(expired, obs, plan, max_candidates=1) == expired
+    added = observed_candidates(expired, obs, plan, max_candidates=24)
+    assert len(added) == 2 and added[1].start_rel <= t < added[1].end_rel
+    assert observed_candidates(added, obs, plan, max_candidates=24) == added
+
+
+@pytest.mark.parametrize("index", [0, 6, -1])
+def test_dense_windows_include_the_nominated_picture_in_the_actual_selector_summary(index):
+    plan = plan_sampling(F(5), samples=20, verified_fps=F(30))
+    anchor = plan.times[index]
+    obs = [sample(t, "eq+90", "good" if t == anchor else "poor") for t in plan.times]
+    obs.append(sample(anchor, "eq-90", "poor"))
+    base, added = observed_candidates((window(),), obs, plan, max_candidates=2)
+    assert base == window() and 0 <= added.start_rel < added.end_rel <= plan.duration_s
+    assert added.end_rel - added.start_rel >= 1
+    seen = candidate_observations(added, {(o.view_id, o.time_rel): o for o in obs})
+    assert sample(anchor, "eq+90", "good") in seen
+
+
+def test_covered_time_is_rescued_when_the_selector_cannot_see_an_interior_sample():
+    plan = plan_sampling(F(12), samples=5, verified_fps=F(25))
+    middle = plan.times[2]
+    obs = [sample(t, "eq+90", "good" if t == middle else "poor") for t in plan.times]
+    obs += [sample(middle, "eq-90", "poor")]
+    original = window("eq+90", end=F(12))
+    lookup = {(o.view_id, o.time_rel): o for o in obs}
+    assert all(o.time_rel != middle for o in candidate_observations(original, lookup))
+    base, new = observed_candidates((original,), obs, plan, max_candidates=2)
+    assert base == original and sample(middle, "eq+90", "good") in candidate_observations(new, lookup)
+
+
+def test_dense_overlap_reuses_an_endpoint_already_shown_to_the_selector():
+    plan = plan_sampling(F(4), samples=8, verified_fps=F(30))
+    obs = [sample(t, view, quality) for t in plan.times
+           for view, quality in (("eq+90", "good"), ("eq-90", "poor"))]
+    by_sample = {(o.view_id, o.time_rel): o for o in obs}
+    base, *extras = observed_candidates((window(),), obs, plan, max_candidates=24)
+    offered = set()
+    for c in extras:
+        new = {o.img_id for o in candidate_observations(c, by_sample)}
+        assert new - offered
+        offered.update(new)
+    assert len(offered) == len(plan.times)

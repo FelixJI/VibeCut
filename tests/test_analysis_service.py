@@ -160,6 +160,56 @@ def test_hot_run_and_focus_change_cache_semantics(luma_source, lm, tools, tmp_pa
 
 
 @requires_ffmpeg
+def test_missed_view_reuses_observations_but_not_empty_selection(luma_source, lm, tools, tmp_path):
+    from vibecut.analysis.sampling import plan_sampling
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(luma_source, tools, cache)
+    transport = LoopbackTransport(lm.base_url)
+    config = _config(max_model_requests=8)
+    focus = parse_focus("风景优先，剪出2秒")
+    # This polar camera has only early coverage. Its last sample is the
+    # only clear view, and no motion candidate can point at the pole.
+    view = _views()[6]
+    image = f"s02.{view.view_id}"
+    fill_observe_script(lm, 3)
+    for request in lm.chat_script:
+        for o in request["content"]["observations"]:
+            o["quality"] = "acceptable" if o["img_id"] == image else "poor"
+    lm.chat_script.append({"content": {"selections": []}})
+    control = plan_sampling(Fraction(3), samples=3, verified_fps=Fraction(30))
+    args = (luma_source, asset, tools, cache, config)
+    old = analyze(*args, focus, transport=transport, sampling_plan=control)
+    assert old.plan_status == "empty" and len(lm.chat_calls) == 7
+    assert not any(c.view_id == view.view_id and c.end_rel > control.times[-1] for c in old.candidates)
+    assert len(old.candidates) < config.max_candidates
+
+    cid = f"c{len(old.candidates) + 1:04d}"
+    lm.chat_script.append({"content": select_payload([
+        dict(candidate_id=cid, img_ids=[image], relevance=0.9, confidence=0.9, reason="clear view"),
+    ])})
+    new = analyze(*args, focus, transport=transport)
+    assert new.status == "succeeded" and new.observations == old.observations
+    assert new.metering.cache["observation_batches_hit"] == 6
+    assert new.metering.cache["selection"] == "miss" and new.metering.request_count == 1
+    assert new.candidates[:-1] == old.candidates
+    shot, = new.plan.segments
+    evidence, = shot.evidence
+    assert shot.cut_in_rel <= evidence.time_rel == control.times[-1] < shot.cut_out_rel
+    assert (evidence.candidate_id, evidence.img_id, evidence.view_id) == (cid, image, view.view_id)
+    assert evidence.direction == (view.yaw_deg, view.pitch_deg)
+
+    hot = analyze(*args, focus, transport=transport)
+    assert hot.plan == new.plan and hot.metering.cache["selection"] == "hit"
+    assert hot.metering.request_count == 0 and len(lm.chat_calls) == 8
+    # A legacy person batch without framing does not gain scenery candidates.
+    lm.chat_script.append({"content": {"selections": []}})
+    people = analyze(*args, parse_focus("人物优先"), transport=transport)
+    assert people.candidates == old.candidates and people.plan_status == "empty"
+
+
+@requires_ffmpeg
 def test_zero_request_budget_reuses_complete_and_sparse_cache(luma_source, lm, tools, tmp_path, monkeypatch):
     from vibecut.analysis import extract
     from vibecut.media.proxy import ensure_proxy
