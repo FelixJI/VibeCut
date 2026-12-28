@@ -140,7 +140,12 @@ def build_sequence_argv(sources, plan: SequencePlan, config, tmp_out: Path, dire
             else:
                 graph.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={_dec(clip.duration_rel)},asetpts=PTS-STARTPTS[a{i}]")
     inputs = "".join(f"[v{i}]" + (f"[a{i}]" if plan.audio else "") for i in range(len(plan.clips)))
-    graph.append(f"{inputs}concat=n={len(plan.clips)}:v=1:a={int(plan.audio)}[v]" + ("[a]" if plan.audio else ""))
+    join = f"{inputs}concat=n={len(plan.clips)}:v=1:a={int(plan.audio)}"
+    if plan.has_video_only_single_frame_join:
+        # With no audio or second timestamp, concat can start the next
+        # segment on the same tick. Number the already sampled pictures.
+        join += f",settb=1/{plan.project_fps.numerator},setpts=N*{plan.project_fps.denominator}"
+    graph.append(join + ("[v][a]" if plan.audio else "[v]"))
     args += ["-filter_complex", ";".join(graph), "-map", "[v]"]
     if plan.audio:
         args += ["-map", "[a]", "-c:a", "aac", "-b:a", config.audio_bitrate, "-ar", "48000", "-ac", "2"]

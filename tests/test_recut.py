@@ -151,3 +151,52 @@ def test_recut_keeps_a_time_lapse_picture_already_on_screen(tools, tmp_path):
     result = render_sequence(edited, {sid: source}, tools, out, cfg)
     assert result.status == "succeeded", result.error
     assert list(center_pixels(tools, out)) == pytest.approx([215, 35, 95, 95], abs=12)
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("fps,origin,lengths", [
+    (F(30), "user", [1, 1, 1, 1]),
+    (F(30000, 1001), "derived", [1, 1, 1, 1, 6, 1, 1, 9]),
+])
+def test_join_retained_single_frames_without_audio(tools, tmp_path, fps, origin, lengths, monkeypatch):
+    from vibecut.core.cache import Cache
+    from vibecut.render import static
+
+    # Single-frame segments have no second timestamp to tell concat
+    # how far it should advance. Distinct levels expose a lost picture.
+    levels = [15, 95, 180, 40, 110, 170, 65, 140][:len(lengths)]
+    frames = [bytes([v]) * (160 * 80) for v in levels for _ in range(30)]
+    src = _encode_gray_video(tools, tmp_path / "short.mp4", frames, 160, 80, fps)
+    source = probe_source(src, tools, declared_projection="equirect")
+    sid = source.source_id
+    keys = ((F(0), CameraView()), (len(frames) / fps, CameraView()))
+    camera = BoundCameraPath(sid, "16:9", CameraPath(CONTRACT_VERSION, keys, origin),
+                             schema_version=2 if origin == "derived" else 1)
+    clips = tuple(SequenceClip(sid, i * 30 / fps, (i + 1) * 30 / fps, camera) for i in range(len(levels)))
+    original = SequencePlan(clips, fps, audio=False)
+    expected = [v for v, n in zip(levels, lengths, strict=True) for _ in range(n)]
+    edited = recut_sequence(original, trims=[(i + 1, 0, 30 - n) for i, n in enumerate(lengths)])
+    cfg = StaticRenderConfig(out_width=160, out_height=90, backend="cpu", preview=True)
+    cache = Cache(tmp_path / "cache")
+
+    def render(plan, name):
+        out = tmp_path / f"{name}.mp4"
+        result = render_sequence(plan, {sid: source}, tools, out, cfg, cache=cache)
+        assert result.status == "succeeded", result.error
+        assert list(center_pixels(tools, out)) == pytest.approx(expected, abs=10)
+        return result
+
+    render(SequencePlan.from_json(edited.to_json()), "edited")
+    if origin == "user":
+        # Legacy manual versions could accept and cache a preview one
+        # frame short. Keep that entry but never replay it after the fix.
+        legacy = SequencePlan(tuple(SequenceClip(sid, c.cut_in_rel, c.cut_out_rel, camera)
+                                    for c in edited.clips), fps, audio=False)
+        with monkeypatch.context() as old:
+            old.setattr(static, "render_config_identity", lambda config, version: {
+                **config.identity(), "pipeline": "sequence-v1", "sequence": version.to_json(),
+            })
+            prior = render(legacy, "old-key")
+        assert not any(name == "cache-hit" for name, _ in render(legacy, "fresh").events)
+        assert cache.has(prior.cache_key)
+        assert any(name == "cache-hit" for name, _ in render(legacy, "cached").events)

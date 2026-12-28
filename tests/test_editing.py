@@ -139,3 +139,31 @@ def test_shots_lists_original_numbers_without_model_render_or_source_files(origi
     edited = capsys.readouterr().out
     assert "输出帧 [0, 48)" in edited and "yaw 15" in edited
     assert project.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("change", ["missing", "renamed", "extra", "plan-extra"])
+def test_reopen_refuses_unrecognised_edits_in_one_of_several_shots(original, tmp_path, change):
+    import json
+    from vibecut.core.project import Project, ProjectFormatError
+
+    project = Project.create(tmp_path / "multi")
+    edited = recut_sequence(original, trims=[(1, 1, 1), (3, 1, 1)])
+    project.sequences["a" * 32] = edited
+    project.save()
+    assert Project.load(project.path).sequences == project.sequences
+    saved = json.loads(project.path.read_text(encoding="utf-8"))
+    plan = saved["sequences"]["a" * 32]
+    first = plan["clips"][0]
+    if change == "missing":
+        del first["sampling_window"]
+    elif change == "renamed":
+        first["sampling_window_v3"] = first.pop("sampling_window")
+    elif change == "extra":
+        first["sampling_window_v3"] = first["sampling_window"]
+    else:
+        plan["sampling_windows_v3"] = []
+    project.path.write_text(json.dumps(saved), encoding="utf-8")
+    before = project.path.read_bytes()
+    with pytest.raises(ProjectFormatError):
+        Project.load(project.path)
+    assert project.path.read_bytes() == before

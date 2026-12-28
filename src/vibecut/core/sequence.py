@@ -108,7 +108,7 @@ class SequenceClip:
     @classmethod
     def from_json(cls, d):
         window = None
-        if "sampling_window" in d:
+        if d.get("sampling_window") is not None:
             raw = d["sampling_window"]
             _check(isinstance(raw, list) and len(raw) == 2 and all(isinstance(t, str) for t in raw),
                    "sampling window needs two rational times")
@@ -147,6 +147,11 @@ class SequencePlan:
     def duration_rel(self):
         return sum((c.duration_rel for c in self.clips), Fraction(0))
 
+    @property
+    def has_video_only_single_frame_join(self) -> bool:
+        """A one-frame segment before another shot has no timestamp interval of its own."""
+        return not self.audio and any(c.duration_rel * self.project_fps == 1 for c in self.clips[:-1])
+
     def validate_sources(self, sources: dict[str, MediaSource]):
         for clip in self.clips:
             _check(clip.source_id in sources, "sequence source missing")
@@ -157,10 +162,23 @@ class SequencePlan:
             _check(clip.path.camera.keys[-1][0] <= duration, "camera key exceeds source range")
 
     def to_json(self):
-        return {"schema_version": self.schema_version, "clips": [c.to_json() for c in self.clips], "project_fps": frac_str(self.project_fps),
+        clips = [c.to_json() for c in self.clips]
+        if self.schema_version == 2:
+            # Missing information must not look like a deliberately untrimmed shot.
+            for row in clips:
+                row.setdefault("sampling_window", None)
+        return {"schema_version": self.schema_version, "clips": clips, "project_fps": frac_str(self.project_fps),
                 "aspect": self.aspect, "audio": self.audio}
 
     @classmethod
     def from_json(cls, d):
+        if d["schema_version"] == 2:
+            _check(set(d) == {"schema_version", "clips", "project_fps", "aspect", "audio"}
+                   and isinstance(d["clips"], list), "unsupported or incomplete edited sequence")
+            fields = {"source_id", "cut_in_rel", "cut_out_rel", "path", "sampling_window"}
+            _check(all(isinstance(c, dict) and set(c) == fields for c in d["clips"]),
+                   "unsupported or incomplete shot edit")
+        else:
+            _check(all("sampling_window" not in c for c in d["clips"]), "frame edits require sequence v2")
         return cls(tuple(SequenceClip.from_json(c) for c in d["clips"]), parse_frac(d["project_fps"]),
                    d["aspect"], d.get("audio", True), d["schema_version"])

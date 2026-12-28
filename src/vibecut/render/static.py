@@ -234,6 +234,9 @@ def render_config_identity(config: StaticRenderConfig, plan: EditPlan | Sequence
         if plan.audio:
             # Old previews can play audio early across short packet gaps.
             identity["audio_timing"] = 2
+        if plan.has_video_only_single_frame_join:
+            # A legacy manual preview could cache a missing picture.
+            identity["single_frame_timing"] = 2
         return identity
     return {
         **config.identity(),
@@ -373,7 +376,7 @@ def render_static(
                 cancel_event=cancel_event,
             )
 
-            if automatic or (dynamic and plan.schema_version == 2):
+            if automatic or (dynamic and (plan.schema_version == 2 or plan.has_video_only_single_frame_join)):
                 # Neither a selected picture nor a frame kept by the user
                 # can disappear within the usual one-frame tolerance.
                 video = next(s for s in probe["streams"] if s.get("codec_type") == "video")
