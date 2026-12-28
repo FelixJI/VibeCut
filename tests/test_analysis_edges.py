@@ -537,3 +537,63 @@ def test_a_moving_light_just_above_black_is_not_a_gap(inputs, tools, tmp_path):
     shot = replace(SHOT, source_id=source.source_id, view_id="p+090L")
     observed = replace(IMAGE, img_id="s01.p+090L", view_id=shot.view_id)
     assert refine_edges((shot,), [observed], plan, rate, F(1), read) == (shot,)
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("full,lit", [(False, "DD"), (True, "??")])
+def test_cache_record_from_another_source_cannot_erase_detail(inputs, tools, tmp_path, full, lit):
+    from vibecut.media.probe import probe_source
+
+    bars = (bytes(16) + bytes([235]) * 16) * 10 * 160
+    event = threading.Event()
+
+    def check(name, frame, expected):
+        path = _encode_gray_video(tools, tmp_path / f"{name}.mp4", [frame] * 4, 320, 160, F(2))
+        source = probe_source(path, tools, declared_projection="equirect")
+        cache = Cache(tmp_path / name)
+        meter = MeteringReport()
+
+        def read():
+            pending = {}
+            extract = signal_reader(source, tools, cache, lambda: "build", meter, event,
+                                    time.monotonic() + 30, pending=pending, inputs=inputs)
+            result = extract(VIEW, 1, 3, full=full)
+            publish_source_checks(pending, inputs, cache, event)
+            assert result == expected
+            return meter.cache["edge_frames_decoded"]
+
+        assert read() == 2
+        record, = cache.root.glob("*.json")
+        return record, read
+
+    dark, _ = check("empty", bytes(len(bars)), "BB")
+    detail, retry = check("striped", bars, lit)
+    # Both records are complete, for the same clock, camera and tool.
+    detail.write_bytes(dark.read_bytes())
+    assert retry() == 2
+    assert retry() == 0
+
+
+@requires_ffmpeg
+def test_source_views_match_the_display_rotation_used_for_observations(inputs, tools, tmp_path):
+    from conftest import run_ffmpeg
+    from vibecut.media.probe import probe_source
+
+    width, height = 320, 160
+    frame = bytearray(width * height)
+    for y in range(116, 140):
+        frame[y * width + 228:y * width + 252] = (bytes(3) + bytes([235]) * 3) * 4
+    # The patch is at the antipodal side of the stored raster. A display
+    # half-turn puts it into the observed high-latitude field of view.
+    raw = _encode_gray_video(tools, tmp_path / "stored.mp4", [bytes(frame)] * 4, width, height, F(2), crf=0)
+    turned = tmp_path / "display.mp4"
+    result = run_ffmpeg(tools, ["-display_rotation:v:0", "180", "-i", str(raw), "-c", "copy", str(turned)])
+    assert result.returncode == 0, result.stderr
+    view = next(v for v in default_view_set() if v.view_id == "p+090L")
+    cache = Cache(tmp_path / "features")
+    for path, center, full in [(raw, "BB", "BB"), (turned, "DD", "??")]:
+        source = probe_source(path, tools, declared_projection="equirect")
+        read = signal_reader(source, tools, cache, lambda: "build", MeteringReport(),
+                             threading.Event(), time.monotonic() + 30, pending={}, inputs=inputs)
+        assert read(view, 1, 3) == center
+        assert read(view, 1, 3, full=True) == full

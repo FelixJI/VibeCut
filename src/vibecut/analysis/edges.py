@@ -25,8 +25,8 @@ from vibecut.core.geometry import v360_filter
 _MAX_WINDOWS = 10
 _MAX_FRAMES = 4800
 _MAX_WINDOW_FRAMES = 960
-_CENTER = "source-view-center-v1"
-_BLACK = "source-view-black-v5"
+_CENTER = "source-view-center-v2"
+_BLACK = "source-view-black-v6"
 
 
 def _bounds(signal, left, right, anchor, sustained, minimum):
@@ -200,8 +200,10 @@ def _decode(tools, media, timing, view, first, stop, remaining, cancel_event, so
                + ",format=yuv420p,crop=352:352,scale=88:88:flags=area")
     vf += ",metadata=mode=delete,signalstats,metadata=mode=print:file=-"
     seek = max(0, math.floor(begin * tb - timing.timeline_origin) - 1)
+    # Follow FFmpeg's default display transform, as in proxy creation.
+    # The same yaw and pitch on the stored raster can point elsewhere.
     argv = tools.ffmpeg_argv(
-        "-xerror", "-err_detect", "explode", "-copyts", *(("-ss", str(seek)) if seek else ()), "-noautorotate",
+        "-xerror", "-err_detect", "explode", "-copyts", *(("-ss", str(seek)) if seek else ()),
         "-i", "fd:", "-map", f"0:{source_index}", "-an",
         "-vf", vf, "-frames:v", str(stop - first),
         "-fps_mode", "passthrough", "-f", "null", "-",
@@ -269,7 +271,8 @@ def signal_reader(source, tools, cache, probe_tools, metering, cancel_event, dea
         grid = AssetTiming(video.start_pts, video.time_base, source.timeline_origin, video.fps)
         sample = {"kind": kind, "view": view.to_json(), "first": first, "stop": stop,
                   "fps": str(grid.fps), "first_pts": grid.first_pts, "time_base": str(grid.time_base),
-                  "timeline_origin": str(grid.timeline_origin), "stream": video.index}
+                  "timeline_origin": str(grid.timeline_origin), "stream": video.index,
+                  "color": source.color.to_json()}
         key = cheap_features_key(source_fingerprint=source.content_fingerprint, asset_id=source.source_id,
                                  tool_identity=build, sampling_identity=sample)
         try:
@@ -279,7 +282,10 @@ def signal_reader(source, tools, cache, probe_tools, metering, cancel_event, dea
         if entry is not None:
             meta, payload = entry
             states = meta.get("states")
-            if (payload is None and meta.get("kind") == kind and meta.get("sample") == sample
+            # A complete record restored to the wrong filename may have
+            # the same samples but describe a different source or build.
+            if (payload is None and meta.get("key") == key
+                    and meta.get("kind") == kind and meta.get("sample") == sample
                     and isinstance(states, str) and len(states) == stop - first
                     and not states.strip(alphabet)):
                 remaining()
@@ -294,7 +300,7 @@ def signal_reader(source, tools, cache, probe_tools, metering, cancel_event, dea
         counters["edge_frames_decoded"] += len(states)
         if full:
             counters["edge_black_frames"] += len(states)
-        pending[key] = {"kind": kind, "sample": sample, "states": states}
+        pending[key] = {"key": key, "kind": kind, "sample": sample, "states": states}
         return states
 
     return read
