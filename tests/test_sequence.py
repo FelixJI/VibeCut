@@ -209,6 +209,64 @@ def test_sequence_nonzero_pts_fractional_fps_mixed_audio(tools, tmp_path):
     assert a["sample_rate"] == "48000" and a["channels"] == 2
 
 
+@requires_ffmpeg
+@pytest.mark.parametrize("windows,active,offset", [
+    ([(40, 52), (0, 6)], [2, 3, 4, 5, 6], 0),
+    ([(0, 6), (40, 52)], [8, 9, 10, 11, 12], 0),
+    ([(0, 6), (55, 65)], [], 0),
+    ([(0, 6), (40, 52), (55, 65)], [8, 9, 10, 11, 12], 3.5),
+    ([(43, 48), (15, 25), (41, 46)], [0, 1, 2, 3, 16, 17, 18, 19], 3.5),
+])
+def test_audio_gaps_keep_their_place_in_a_sequence(tools, tmp_path, windows, active, offset):
+    import struct
+
+    # The source has an audio track, but only a 500 ms tone starting at 4.2 s.
+    src = tmp_path / "gap.mp4"
+    encoded = run_ffmpeg(tools, [
+        "-f", "lavfi", "-i", "color=black:size=64x32:rate=10:duration=6.6",
+        "-itsoffset", "4.2", "-f", "lavfi", "-i", "sine=frequency=800:sample_rate=16000:duration=0.5",
+        "-c:v", "libx264", "-g", "9", "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+        "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709",
+        "-colorspace", "bt709", "-color_range", "tv", "-c:a", "aac", "-b:a", "16k",
+        "-output_ts_offset", str(offset), "-movflags", "+frag_keyframe+delay_moov", str(src),
+    ])
+    assert encoded.returncode == 0, encoded.stderr
+    source = probe_source(src, tools, declared_projection="equirect")
+    assert source.audio and source.first_video_frame_seconds == F(offset)
+    fps = F(30000, 1001) if offset else F(10)
+    tick = (3 if offset else 1) / fps
+    cam = path(source.source_id, F(66, 10))
+    clips = tuple(SequenceClip(source.source_id, a * tick, b * tick, cam) for a, b in windows)
+    plan = SequencePlan(clips, fps)
+    preview = bool(offset)
+    cfg = StaticRenderConfig(out_width=160, out_height=90, preview=preview, backend="cpu")
+    cache = Cache(tmp_path / "cache")
+    sources = {source.source_id: source}
+    dst = tmp_path / "joined.mp4"
+    result = render_sequence(plan, sources, tools, dst, cfg, cache=cache)
+    assert result.status == "succeeded", result.error
+    if preview:
+        dst = tmp_path / "repeat.mp4"
+        hit = render_sequence(plan, sources, tools, dst, cfg, cache=cache)
+        assert hit.status == "succeeded" and any(name == "cache-hit" for name, _ in hit.events)
+
+    video, audio = run_ffprobe_json(tools, dst)["streams"]
+    assert int(video["nb_frames"]) == plan.duration_rel * fps
+    assert audio["sample_rate"] == "48000" and audio["channels"] == 2
+    assert abs(F(audio["duration"]) - plan.duration_rel) < F(1, 40)
+    pcm = run_ffmpeg(tools, ["-i", str(dst), "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-"])
+    assert pcm.returncode == 0, pcm.stderr
+    assert abs(len(pcm.stdout) // 2 - plan.duration_rel * 48000) <= 1024
+    # Inspect the interior of every ~100 ms bin, away from AAC transients.
+    peaks = []
+    for n in range(sum(b - a for a, b in windows)):
+        mid = round((n + F(1, 2)) * tick * 48000)
+        block = pcm.stdout[2 * (mid - 960):2 * (mid + 960)]
+        peaks.append(max(abs(v) for v, in struct.iter_unpack("<h", block)))
+    assert [n for n, value in enumerate(peaks) if value > 500] == active
+    assert all(value < 180 for n, value in enumerate(peaks) if n not in active)
+
+
 def _world_ray(view, x, y, w, h):
     """Independent Ry Rx Rz reference, image axes x-right/y-down/z-forward."""
     focal = w / (2 * math.tan(math.radians(view.h_fov_deg) / 2))

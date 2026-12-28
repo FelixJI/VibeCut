@@ -114,9 +114,12 @@ def build_sequence_argv(sources, plan: SequencePlan, config, tmp_out: Path, dire
                      f"sendcmd=f={_filter_path(commands)},{projection},format=yuv420p,setsar=1[v{i}]")
         if plan.audio:
             if src.audio:
+                # A window outside the recording gives apad no initial PTS.
+                # Count samples after resampling has placed any leading silence.
                 graph.append(f"[{i}:{src.audio.index}]atrim=start={_dec(start)}:end={_dec(end)},"
                              f"asetpts=PTS-({_dec(start)})/TB,aresample=48000:async=1:first_pts=0,"
-                             f"aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration={_dec(clip.duration_rel)}[a{i}]")
+                             f"aformat=sample_fmts=fltp:channel_layouts=stereo,apad,asetpts=N/SR/TB,"
+                             f"atrim=duration={_dec(clip.duration_rel)}[a{i}]")
             else:
                 graph.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={_dec(clip.duration_rel)},asetpts=PTS-STARTPTS[a{i}]")
     inputs = "".join(f"[v{i}]" + (f"[a{i}]" if plan.audio else "") for i in range(len(plan.clips)))
