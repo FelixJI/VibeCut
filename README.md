@@ -19,6 +19,24 @@ uv run vibecut export ./proj 输入.mp4 成片.mp4 --projection equirect --yaw 9
 
 出口码：`0` 成功；`2` 用法/不支持的源；`3` ffmpeg/ffprobe 缺失；`4` 渲染/验证失败；`5` 冲突（输出已存在/源被改动/工程锁）。
 
+## 从中文重点到横竖短片
+
+先启动一个本地视觉模型服务。下例使用默认回环地址和模型，其他兼容服务请给 `analyze` 传入 `--endpoint` 与 `--model`。先登记同一份标准全景原片。已有工程和素材时可跳过前两步。
+
+```bash
+uv run vibecut init ./rough
+uv run vibecut add-source ./rough pano.mp4 --projection equirect
+uv run vibecut analyze ./rough pano.mp4 --projection equirect --focus "风景优先，剪出20秒" --out draft.json
+uv run vibecut render-sequence ./rough draft.json wide.mp4 --from-analysis --preview
+uv run vibecut render-sequence ./rough draft.json tall.mp4 --from-analysis --aspect 9:16 --preview
+# 看过竖版预览并确认自动镜头后，再输出 1080×1920 成片
+uv run vibecut render-sequence ./rough draft.json final.mp4 --from-analysis --aspect 9:16 --accept-derived
+```
+
+只分析一次。保存好原片、工程和分析文件，关闭模型后也能换画幅和重渲染。默认横版 16:9，预览 640×360，成片 1920×1080。竖版 9:16 交换宽高，保留视角中心，左右会更窄，建议分别预览。每段固定在分析图像的视图中心，段间直接切镜，移动主体可能离开画面。存在源音轨时按相同时间窗口保留声音。
+
+分析文件需来自标准 `analyze --out`（v2）。工程必须登记对应原片，分析命令本身不会登记素材。每段只取原区间内的源画面，按工程帧率生成完整帧。为保留选片依据画面，必要时会向内调整切点，两端各最多移动一个输出帧。若无法保留证据，或第一张可用画面距离所选入点超过一个输出帧，命令会在保存前拒绝。可在同一条命令后加 `--source-fps`，按已登记原片的帧率重试。无需重新分析，不改变工程的默认帧率。预览和成片请使用相同的帧率选项。命令会显示实际时长和目标差额。`short` 表示选中的素材不够长，`partial` 表示分析不完整。有有效镜头和对应证据时可以先预览，不循环补时。空计划、异常结果、定制采样及证据不匹配的文件不能渲染。新序列独立保存，保留已有手动编辑。普通序列 JSON 仍使用自身的画幅和帧率，不带 `--from-analysis`、`--aspect` 或 `--source-fps`。
+
 ## 时间与几何合同（v1，已冻结）
 
 - 所有源时间/输出时间用 `Fraction` 精确有理数；序列化为 `"num/den"`。
@@ -29,7 +47,7 @@ uv run vibecut export ./proj 输入.mp4 成片.mp4 --projection equirect --yaw 9
 
 ## 版本化合同对象（`vibecut.core.contracts`，schema **v2**，随本 PR 冻结）
 
-`MediaSource`（稳定 `source_id` = 内容指纹前缀、路径、投影、稳定化 provenance（"none" 或 "insta360-flowstate"）、色彩 primaries/transfer/matrix/range/bit depth（显式 bt709/tv/8bit 或 10bit SDR）、start PTS/time_base/fps 有理数、音频流、VFR 标记）、`NormalizedAsset`（规范资产/代理 + `TimeMap` 时间映射 + 稳定化 provenance）、`EditPlan`（source-relative 入出点 + manual cut 锁定标志、工程帧率、`CameraPath`）、`CameraPath`（provenance="user"/"derived"：手工锁定值优先；渲染仅接受 "user"）、`JobEvent`（job_id + project_revision）。
+`MediaSource`（稳定 `source_id` = 内容指纹前缀、路径、投影、稳定化 provenance（"none" 或 "insta360-flowstate"）、色彩 primaries/transfer/matrix/range/bit depth（显式 bt709/tv/8bit 或 10bit SDR）、start PTS/time_base/fps 有理数、音频流、VFR 标记）、`NormalizedAsset`（规范资产/代理 + `TimeMap` 时间映射 + 稳定化 provenance）、`EditPlan`（source-relative 入出点 + manual cut 锁定标志、工程帧率、`CameraPath`）、`CameraPath`（provenance="user"/"derived"：手工锁定值优先，静态导出仅接受 "user"，自动序列成片需显式确认）、`JobEvent`（job_id + project_revision）。
 
 帧时序验证（v2 纠偏）：CFR 由视频流真实包 PTS 的均匀间隔验证；`r_frame_rate==avg_frame_rate` 不再作为充分条件（存在同均值真 VFR 夹具回归），PTS 非均匀或与 avg 帧率矛盾均拒绝；首个显示帧 PTS 取自实际包，不盲信 `stream.start_pts`。投影检测（v2 纠偏）仅信任结构化标记（流 side_data `projection` / `ProjectionType` 标签）或显式声明；自由文本/文件名永不参与，立体布局与矛盾标记直接拒绝。
 
@@ -138,7 +156,7 @@ uv run vibecut render-sequence ./proj sequence.json final.mp4
 
 ## 本机 AI 候选分析（任务 #5）
 
-可选 `analyze` 入口只连接显式配置的回环 HTTP 服务，不需要 SDK；模型不可用时保留人工可审阅候选并报告具体阶段，不把规则结果标为 AI 成功。先自行在 LM Studio 启动已安装的视觉模型和本地服务；不会下载模型、修改全局配置或回退云端。
+可选 `analyze` 入口只连接显式配置的回环 HTTP 服务，不需要 SDK；模型不可用时保留人工可审阅候选并报告具体阶段，不把规则结果标为 AI 成功。先在 LM Studio 或其他兼容的本地服务中启动已安装的视觉模型；不会下载模型、修改全局配置或回退云端。
 
 ```powershell
 .venv/Scripts/python.exe -m vibecut.cli init ./project
@@ -149,7 +167,7 @@ uv run vibecut render-sequence ./proj sequence.json final.mp4
 
 默认全片 12 个均匀区间中各选一个实际显示帧，每个时刻 14 张重叠视图（6 个赤道方向及上下各 4 个极区方向），768×432 JPEG；通常为 24 次观察 + 1 次选片。默认推理硬预算 32 次（含每批至多一次修复），每次至多 8 图、6,000,000 输入字节；观察最多 2,048 输出 token，文字选片（含其至多一次修复）独立最多 4,096 输出 token，单请求总截止时间 300 s；全部模型请求累计预算 900 s，含至多两次只读模型探测。请求数、探测数、修复数、finish_reason、token 预算、输入大小、耗时和有效采样数写入计量。`--samples`、`--max-requests`、`--timeout` 可调整 CLI 预算；预算较小时把可负担采样重新均布全片，为选择保留请求余量，而不是只看前段。达到限制输出有诊断的 partial 结果，不无限重试。
 
-显存吃紧时可用 `--images-per-request 4 --max-requests 50`。每个采样点的 14 张图分 4 批，12 个采样点需 48 次观察，另留 2 次请求给选片和修复。仅调小每批图数而保持 32 次请求时，有效采样点会减少。`--images-per-request` 接受 1 到 8，默认 8。`--model-budget` 设置探测和推理的累计时限（正数秒，默认 900），不含本地视频解码时间。灰度预处理在解码完成后从临时文件逐帧读取。
+显存吃紧时可用 `--images-per-request 4 --max-requests 50`。每个采样点的 14 张图分 4 批，12 个采样点需 48 次观察。观察无需重试时，剩下 2 次请求可用于选片和修复。观察重试也会消耗这份总预算，耗尽时可能只有观察记录，没有可渲染的选片。仅调小每批图数而保持 32 次请求时，有效采样点会减少。`--images-per-request` 接受 1 到 8，默认 8。`--model-budget` 设置探测和推理的累计时限（正数秒，默认 900），不含本地视频解码时间。灰度预处理在解码完成后从临时文件逐帧读取。
 
 风景或综合重点会在观察后检查同一时刻的不同方向。若当前候选的首尾摘要漏掉了较清晰的视图，会在剩余名额内补入对应镜头，优先兼顾相隔较远的时刻。默认上限仍为 24 个候选，保留原有窗口和编号。所有视图质量相同或没有余量时不增补。新增候选会重新做文字选片，保留原图观察。实际入选仍由模型决定，部分时刻看清目标不能证明整段都能看见。人物优先和显式采样实验保留各自的策略。
 
