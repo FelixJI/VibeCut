@@ -347,14 +347,26 @@ def _align_candidates_to_frames(candidates, fps: Fraction, duration: Fraction):
     return tuple(out)
 
 
-def _tool_identity(tools) -> str:
-    return tools.identity()
+def _tool_identity(tools, config, cancel_event) -> str:
+    from vibecut.media.ffmpeg import FFmpegMissingError
+
+    if cancel_event.is_set():
+        raise ModelCancelledError("cancelled before checking media tools", stage="extraction")
+    try:
+        build = tools.identity(timeout_s=min(15.0, config.ffmpeg_timeout_s), cancel_event=cancel_event)
+    except FFmpegMissingError as exc:
+        if cancel_event.is_set():
+            raise ModelCancelledError("cancelled while checking media tools", stage="extraction") from exc
+        raise ExtractionError(f"media tool check failed: {exc}") from exc
+    if cancel_event.is_set():
+        raise ModelCancelledError("cancelled while checking media tools", stage="extraction")
+    return build
 
 
 def _cheap_features(source, asset, tools, cache, sampling, config, cancel_event, metering):
     key = cachekeys.cheap_features_key(
         source_fingerprint=source.content_fingerprint, asset_id=asset.asset_id,
-        tool_identity=_tool_identity(tools),
+        tool_identity=_tool_identity(tools, config, cancel_event),
         sampling_identity=sampling.identity(),
     )
     hit = cache.get(key)
@@ -389,6 +401,8 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
     partial_reason: Optional[str] = None
     out_dir = Path(tempfile.mkdtemp(prefix="vibecut-analysis-views-"))
     try:
+        # All batches in this stage use the same tools. Re-probe on the next job.
+        build = _tool_identity(tools, config, cancel_event)
         for sample_idx, t in enumerate(sampling.times):
             views = sampling.views
             for chunk_start in range(0, len(views), config.max_images_per_request):
@@ -400,7 +414,7 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                          for iid, _tt, v in img_metas]
                 key = cachekeys.observation_key(
                     source_fingerprint=source.content_fingerprint, asset_id=asset.asset_id,
-                    tool_identity=_tool_identity(tools), sampling_identity=image_sampling,
+                    tool_identity=build, sampling_identity=image_sampling,
                     model_id=client.model_id or "", batch=batch,
                     inference_parameters={"temperature": config.temperature, "max_tokens": client.max_tokens},
                 )

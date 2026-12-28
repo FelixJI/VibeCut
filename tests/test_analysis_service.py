@@ -124,19 +124,27 @@ def test_invalid_cached_proxy_returns_analysis_failure(luma_source, tools, tmp_p
 
 
 @requires_ffmpeg
-def test_hot_run_and_focus_change_cache_semantics(luma_source, lm, tools, tmp_path):
+def test_hot_run_and_focus_change_cache_semantics(luma_source, lm, tools, tmp_path, monkeypatch):
     cache = Cache(tmp_path / "cache")
     from vibecut.media.proxy import ensure_proxy
 
     asset = ensure_proxy(luma_source, tools, cache)
+
+    probes = []
+    build = tools.identity()
+
+    def probe(self, **opts):
+        probes.append(opts.get("timeout_s"))
+        return build
+
+    monkeypatch.setattr(type(tools), "identity", probe)
 
     def fill_scripts():
         fill_observe_script(lm, 3)
         lm.chat_script.append({"content": {"selections": []}})
 
     tr = LoopbackTransport(lm.base_url, request_timeout_s=10.0)
-    fill_observe_script(lm, 3)
-    lm.chat_script.append({"content": {"selections": []}})
+    fill_scripts()
     r1 = analyze(luma_source, asset, tools, cache, _config(), parse_focus("人物优先"), transport=tr)
     cold_requests = len(lm.chat_calls)
     assert cold_requests == 7  # 6 observe (2 chunks x 3 samples) + 1 select
@@ -157,6 +165,83 @@ def test_hot_run_and_focus_change_cache_semantics(luma_source, lm, tools, tmp_pa
     assert len(lm.chat_calls) == cold_requests + 1
     assert r3.metering.cache.get("observation_batches_hit", 0) == 6
     assert r3.metering.cache["selection"] == "miss"
+    assert r1.observations == r2.observations == r3.observations
+    assert probes == [15.0, 15.0] * 3  # one build query per stage, even with six batches
+
+
+@requires_ffmpeg
+def test_tool_probe_failure_cancel_and_retry(luma_source, lm, tools, tmp_path, monkeypatch):
+    from vibecut.media.ffmpeg import FFmpegMissingError
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(luma_source, tools, cache)
+    config = _config(samples=1, ffmpeg_timeout_s=9.0)
+    args = (luma_source, asset, tools, cache, config, parse_focus("风景优先"))
+    transport = LoopbackTransport(lm.base_url)
+    fill_observe_script(lm, 1)
+    lm.chat_script.append({"content": {"selections": []}})
+    warm = analyze(*args, transport=transport)
+    assert warm.status == "succeeded" and len(warm.observations) == 14
+    build = tools.identity()
+    calls = []
+
+    def probe(self, **opts):
+        calls.append(opts)
+        if len(calls) == fail_at:
+            if action != "failure":
+                stop.set()
+            if action != "late-success":
+                raise FFmpegMissingError("synthetic tool error")
+        return build
+
+    def no_write(*args, **kwargs):
+        pytest.fail("failed or hot job must not replace cached entries")
+
+    monkeypatch.setattr(type(tools), "identity", probe)
+    monkeypatch.setattr(cache, "put_atomic", no_write)
+    for fail_at in (1, 2):
+        for action in ("failure", "cancel", "late-success"):
+            calls.clear()
+            stop = threading.Event()
+            result = analyze(*args, transport=transport, cancel_event=stop)
+            assert result.status == ("failed" if action == "failure" else "cancelled")
+            assert result.plan is None and not result.observations
+            assert result.metering.request_count == 0
+            assert calls == [{"cancel_event": stop, "timeout_s": 9.0}] * fail_at
+            if action == "failure":
+                assert result.diagnostics[0]["stage"] == "extraction"
+                assert "synthetic tool error" in result.diagnostics[0]["message"]
+            else:
+                assert result.diagnostics[0]["code"] == "cancelled"
+            if fail_at == 1:
+                assert "cheap_features" not in result.metering.cache
+            else:
+                assert result.metering.cache["observation_batches_hit"] == 0
+                assert result.metering.cache["observation_batches_miss"] == 0
+
+    calls.clear()
+    fail_at = None
+    retry = analyze(*args, transport=transport)
+    assert retry.status == "succeeded" and retry.observations == warm.observations
+    assert retry.plan == warm.plan and retry.metering.request_count == 0
+    assert retry.metering.cache["observation_batches_hit"] == 2
+
+
+def test_cancelled_observe_never_starts_tool_probe():
+    from vibecut.analysis.errors import ModelCancelledError
+    from vibecut.analysis.plan import MeteringReport
+    from vibecut.analysis.sampling import plan_sampling
+    from vibecut.analysis.service import _observe
+
+    config = _config()
+    sampling = plan_sampling(Fraction(3), samples=3, verified_fps=Fraction(30))
+    stop = threading.Event()
+    stop.set()
+    metering = MeteringReport(budget=config.budget_json())
+    with pytest.raises(ModelCancelledError):
+        _observe(None, None, None, None, None, config, sampling, metering, stop, [], None)
+    assert metering.cache["observation_batches_hit"] == metering.cache["observation_batches_miss"] == 0
 
 
 @requires_ffmpeg
@@ -234,6 +319,17 @@ def test_zero_request_budget_reuses_complete_and_sparse_cache(luma_source, lm, t
     assert hot.status == "succeeded" and hot.plan == cold.plan
     assert hot.observations == cold.observations
     assert hot.metering.request_count == 0 and hot.metering.cache["selection"] == "hit"
+
+    # A new ffprobe build must invalidate both batches without consuming any budget.
+    changed_build = tools.identity() + "\nffprobe build changed"
+    with monkeypatch.context() as patch:
+        patch.setattr(type(tools), "identity", lambda self, **opts: changed_build)
+        changed = analyze(luma_source, asset, tools, cache, config, focus, transport=transport)
+    assert changed.status == "partial" and not changed.observations
+    assert changed.metering.cache["cheap_features"] == "miss"
+    assert changed.metering.cache["observation_batches_miss"] == 2
+    assert changed.metering.cache["observation_batches_hit"] == 0
+    assert changed.metering.request_count == 0
 
     # Remove one early batch. Later cached batches still carry reviewable evidence.
     first_image = cold.observations[0].img_id
