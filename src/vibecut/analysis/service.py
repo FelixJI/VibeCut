@@ -255,9 +255,21 @@ def analyze(
         if focus.priority == "person":
             candidates = person_candidates(candidates, observations, max_candidates=config.max_candidates)
         elif sampling_plan is None:
+            base_count = len(candidates)
             candidates = observed_candidates(candidates, observations, sampling,
                                              verified_fps=asset_timing.fps, max_candidates=config.max_candidates,
                                              min_take_s=selection_params.min_take_s)
+            if len(candidates) > base_count:
+                from vibecut.analysis.edges import refine_edges, signal_reader
+
+                with _StageTimer(metering, "shot-edges"):
+                    read = signal_reader(
+                        source, asset, asset_timing, tools, cache, lambda: _tool_identity(tools, config, cancel_event),
+                        metering, cancel_event, time.monotonic() + config.ffmpeg_timeout_s,
+                    )
+                    candidates = candidates[:base_count] + refine_edges(
+                        candidates[base_count:], observations, sampling, asset_timing.fps, selection_params.min_take_s, read,
+                    )
 
         with _StageTimer(metering, "select"):
             plan, select_diagnostics = _select(

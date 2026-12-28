@@ -312,6 +312,7 @@ def test_missed_view_reuses_observations_but_not_empty_selection(luma_source, lm
     control = plan_sampling(Fraction(3), samples=3, verified_fps=Fraction(30))
     args = (luma_source, asset, tools, cache, config)
     old = analyze(*args, focus, transport=transport, sampling_plan=control)
+    assert "edge_windows_miss" not in old.metering.cache
     assert old.plan_status == "empty" and len(lm.chat_calls) == 7
     assert not any(c.view_id == view.view_id and c.end_rel > control.times[-1] for c in old.candidates)
     assert len(old.candidates) < config.max_candidates
@@ -337,7 +338,60 @@ def test_missed_view_reuses_observations_but_not_empty_selection(luma_source, lm
     # A legacy person batch without framing does not gain scenery candidates.
     lm.chat_script.append({"content": {"selections": []}})
     people = analyze(*args, parse_focus("人物优先"), transport=transport)
+    assert "edge_windows_miss" not in people.metering.cache
     assert people.candidates == old.candidates and people.plan_status == "empty"
+
+
+@requires_ffmpeg
+def test_clear_shot_edges_reuse_observations_but_refresh_selection(lm, tools, tmp_path, monkeypatch):
+    from conftest import _encode_gray_video
+    from vibecut.analysis import edges
+    from vibecut.media.probe import probe_source
+    from vibecut.media.proxy import ensure_proxy
+
+    # Last sample at 12 s, but a four-second shot centred on it
+    # would open with a second of black. Detail persists until EOF.
+    stripes = (bytes(16) + bytes([235]) * 16) * 10 * 160
+    frames = [bytes(len(stripes))] * 44 + [stripes] * 20
+    raw = _encode_gray_video(tools, tmp_path / "late.mp4", frames, 320, 160, Fraction(4))
+    source = probe_source(raw, tools, declared_projection="equirect")
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(source, tools, cache)
+    config = _config(samples=2, max_model_requests=6)
+    args = (source, asset, tools, cache, config, parse_focus("风景优先，剪出4秒"))
+    transport = LoopbackTransport(lm.base_url)
+    image = f"s01.{_views()[6].view_id}"
+    fill_observe_script(lm, 2)
+    for request in lm.chat_script:
+        for item in request["content"]["observations"]:
+            item["quality"] = "good" if item["img_id"] == image else "poor"
+
+    # Simulate the previous release, including its cached empty selection.
+    lm.chat_script.append({"content": {"selections": []}})
+    with monkeypatch.context() as patch:
+        patch.setattr(edges, "refine_edges", lambda added, *args: added)
+        old = analyze(*args, transport=transport)
+    assert old.plan_status == "empty"
+    before = old.candidates[-1]
+    assert (before.start_rel, before.end_rel) == (10, 14)
+
+    lm.chat_script.append({"content": select_payload([
+        dict(candidate_id=before.candidate_id, img_ids=[image], relevance=0.95, confidence=0.9, reason="clear"),
+    ])})
+    new = analyze(*args, transport=transport)
+    assert new.status == "succeeded" and new.observations == old.observations
+    assert new.candidates[:-1] == old.candidates[:-1]
+    assert (new.candidates[-1].start_rel, new.candidates[-1].end_rel) == (11, 15)
+    assert new.metering.cache["observation_batches_hit"] == 4
+    assert new.metering.cache["edge_frames_decoded"] == 32
+    assert new.metering.request_count == 1 and new.metering.cache["selection"] == "miss"
+    shot, = new.plan.segments
+    assert (shot.cut_in_rel, shot.cut_out_rel, shot.evidence[0].img_id) == (11, 15, image)
+
+    hot = analyze(*args, transport=transport)
+    assert hot.plan == new.plan and hot.metering.request_count == 0
+    assert hot.metering.cache["edge_windows_hit"] == 1 and hot.metering.cache["edge_frames_decoded"] == 0
+    assert hot.metering.cache["selection"] == "hit" and len(lm.chat_calls) == 6
 
 
 @requires_ffmpeg
