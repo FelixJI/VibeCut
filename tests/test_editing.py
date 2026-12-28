@@ -188,8 +188,8 @@ def test_invalid_legacy_shots_fail_before_registration(tmp_path, monkeypatch, ca
     assert project.path.read_bytes() == before
 
 
-@pytest.mark.parametrize("on_sequence", [True, False])
-def test_legacy_project_cannot_silently_discard_misplaced_frame_edits(original, tmp_path, on_sequence):
+@pytest.mark.parametrize("location", ["plan", "shot", "path", "camera", "key", "tracking", "observation"])
+def test_legacy_project_cannot_silently_discard_misplaced_frame_edits(original, tmp_path, location):
     import json
     from vibecut.core.project import Project, ProjectFormatError
 
@@ -201,10 +201,15 @@ def test_legacy_project_cannot_silently_discard_misplaced_frame_edits(original, 
     plan["schema_version"] = 1
     shot = plan["clips"][0]
     bounds = shot.pop("sampling_window")
-    if on_sequence:
-        plan["sampling_window"] = bounds
+    camera = shot["path"]["camera"]
+    if location == "tracking":
+        plan["tracking"] = bounds
+    elif location == "observation":
+        plan["tracking"] = {"observations": [{"sampling_window": bounds}]}
     else:
-        shot["sampling_window_v3"] = bounds
+        target = {"plan": plan, "shot": shot, "path": shot["path"], "camera": camera,
+                  "key": camera["keys"][0][1]}[location]
+        target["sampling_window_v3" if location == "shot" else "sampling_window"] = bounds
     project.path.write_text(json.dumps(saved), encoding="utf-8")
     before = project.path.read_bytes()
     with pytest.raises(ProjectFormatError):
@@ -216,8 +221,33 @@ def test_legacy_default_audio_and_tracking_report_remain_readable(original):
     legacy = original.to_json()
     legacy.pop("audio")
     legacy["tracking"] = {"observations": [], "visible_samples": 0}
+    legacy["clips"][0]["path"]["camera"].pop("provenance")
     restored = SequencePlan.from_json(legacy)
     assert restored.audio and restored.clips == original.clips
+
+
+@pytest.mark.parametrize("binding", [["a"], {"id": "a"}, 1, "  "])
+def test_matching_invalid_ids_do_not_reach_shots_or_recut(original, tmp_path, monkeypatch, binding):
+    import json
+    from vibecut import cli
+    from vibecut.core.project import Project
+
+    project = Project.create(tmp_path / "invalid")
+    project.sequences["a" * 32] = original
+    project.save()
+    saved = json.loads(project.path.read_bytes())
+    first = saved["sequences"]["a" * 32]["clips"][0]
+    first["source_id"] = first["path"]["asset_id"] = binding
+    project.path.write_text(json.dumps(saved), encoding="utf-8")
+    before = project.path.read_bytes()
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    output = tmp_path / "recut.mp4"
+    for command, extra in [("shots", []), ("recut", [str(output), "--preview"])]:
+        with pytest.raises(SystemExit) as error:
+            cli.main([command, str(project.path), "aaaaaaaa", *extra])
+        assert error.value.code == 2
+    assert not output.exists() and project.path.read_bytes() == before
+
 
 @pytest.mark.parametrize("edited", [False, True])
 def test_invalid_hard_cut_list_cannot_change_a_held_direction(original, edited):
@@ -226,6 +256,10 @@ def test_invalid_hard_cut_list_cannot_change_a_held_direction(original, edited):
     when = F(2) + 5 / plan.project_fps
     assert SequencePlan.from_json(saved).clips[0].path.evaluate(when).yaw_deg == -45
     camera = saved["clips"][0]["path"]
+    camera["cuts_v2"] = camera.pop("cuts")
+    with pytest.raises(ValueError):
+        SequencePlan.from_json(saved)
+    del camera["cuts_v2"]
     camera["cuts"] = {}
     with pytest.raises(ValueError):
         SequencePlan.from_json(saved)

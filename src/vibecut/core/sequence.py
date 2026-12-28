@@ -16,6 +16,47 @@ def _check(condition: bool, message: str) -> None:
         raise ContractError(message)
 
 
+_VIEW_FIELDS = {"yaw_deg", "pitch_deg", "roll_deg", "h_fov_deg"}
+
+
+def _check_tracking(report):
+    # A v1 track-subject report is diagnostic only. It must not act as a
+    # second home for edit data which would vanish when the plan is saved.
+    fields = {"algorithm", "asset_id", "mode", "needs_review", "short_shot", "safe_samples",
+              "visible_samples", "unknown_samples", "max_angular_speed_deg_s",
+              "max_angular_acceleration_deg_s2", "max_fov_speed_deg_s"}
+
+    def flat(row, allowed):
+        return (isinstance(row, dict) and row.keys() <= allowed
+                and all(not isinstance(value, (dict, list)) for value in row.values()))
+
+    _check(isinstance(report, dict), "tracking report must be an object")
+    extra = {"seed_view", "seed_bbox", "observations"}
+    _check(flat({k: v for k, v in report.items() if k not in extra}, fields), "invalid tracking diagnostics")
+    if "seed_view" in report:
+        _check(flat(report["seed_view"], _VIEW_FIELDS | {"view_id", "width", "height"}), "invalid tracking view")
+    if "seed_bbox" in report:
+        box = report["seed_bbox"]
+        _check(isinstance(box, (list, tuple)) and len(box) == 4
+               and all(type(x) in (int, float) for x in box), "invalid tracking box")
+    rows = report.get("observations", [])
+    _check(isinstance(rows, list) and all(flat(row, {"time", "yaw", "pitch", "confidence", "status"})
+                                          for row in rows), "invalid tracking observations")
+
+
+def _read_camera(data) -> CameraPath:
+    required = {"schema_version", "keys"}
+    _check(isinstance(data, dict) and required <= data.keys() <= required | {"provenance"}
+           and type(data["schema_version"]) is int and isinstance(data["keys"], list),
+           "unsupported or incomplete camera path")
+    for key in data["keys"]:
+        _check(isinstance(key, list) and len(key) == 2, "camera key needs a time and a view")
+        view = key[1]
+        _check(isinstance(view, dict) and view.keys() == _VIEW_FIELDS
+               and all(type(v) in (int, float, str) for v in view.values()), "invalid camera view")
+    return CameraPath.from_json(data)
+
+
 @dataclass(frozen=True)
 class BoundCameraPath:
     asset_id: str
@@ -26,10 +67,11 @@ class BoundCameraPath:
     schema_version: int = 1
 
     def __post_init__(self):
-        _check(self.schema_version in (1, 2), "unsupported bound camera schema")
-        _check(self.geometry_revision == GEOMETRY_REVISION, "stale geometry revision")
+        _check(type(self.schema_version) is int and self.schema_version in (1, 2), "unsupported bound camera schema")
+        _check(type(self.geometry_revision) is int and self.geometry_revision == GEOMETRY_REVISION,
+               "stale geometry revision")
         _check(self.aspect in ("16:9", "9:16"), "aspect must be 16:9 or 9:16")
-        _check(bool(self.asset_id), "camera asset binding missing")
+        _check(isinstance(self.asset_id, str) and self.asset_id.strip(), "camera asset ID must be a nonblank string")
         _check(self.camera.provenance == ("user" if self.schema_version == 1 else "derived"), "camera provenance disagrees with bound path version")
         times = [t for t, _ in self.camera.keys]
         _check(all(isinstance(t, Fraction) and t >= 0 for t in times), "camera times must be nonnegative Fractions")
@@ -65,9 +107,12 @@ class BoundCameraPath:
 
     @classmethod
     def from_json(cls, d):
-        cuts = d.get("cuts", []) if isinstance(d, dict) else None
+        required = {"schema_version", "geometry_revision", "asset_id", "aspect", "camera"}
+        _check(isinstance(d, dict) and required <= d.keys() <= required | {"cuts"},
+               "unsupported or incomplete camera binding")
+        cuts = d.get("cuts", [])
         _check(isinstance(cuts, list), "camera cuts must be a list of times")
-        return cls(d["asset_id"], d["aspect"], CameraPath.from_json(d["camera"]),
+        return cls(d["asset_id"], d["aspect"], _read_camera(d["camera"]),
                    tuple(parse_frac(t) for t in cuts), d["geometry_revision"], d["schema_version"])
 
 
@@ -88,7 +133,8 @@ class SequenceClip:
     def __post_init__(self):
         _check(isinstance(self.cut_in_rel, Fraction) and isinstance(self.cut_out_rel, Fraction), "clip times must be Fractions")
         _check(0 <= self.cut_in_rel < self.cut_out_rel, "invalid clip window")
-        _check(self.path.asset_id == self.source_id, "camera asset binding mismatch")
+        _check(isinstance(self.source_id, str) and self.source_id.strip() and self.path.asset_id == self.source_id,
+               "camera asset binding mismatch")
         _check(self.path.camera.keys[0][0] <= self.cut_in_rel and self.path.camera.keys[-1][0] >= self.cut_out_rel,
                "camera must cover entire clip window")
         if self.sampling_window is not None:
@@ -185,7 +231,12 @@ class SequencePlan:
             # to True. A misplaced or renamed frame edit must not disappear.
             _check(required <= set(d) <= required | {"audio", "tracking"},
                    "unsupported or incomplete legacy sequence")
+            if "tracking" in d:
+                _check_tracking(d["tracking"])
         _check(all(isinstance(c, dict) and set(c) == fields for c in d["clips"]),
                "unsupported or incomplete sequence shot")
-        return cls(tuple(SequenceClip.from_json(c) for c in d["clips"]), parse_frac(d["project_fps"]),
-                   d["aspect"], d.get("audio", True), d["schema_version"])
+        try:
+            return cls(tuple(SequenceClip.from_json(c) for c in d["clips"]), parse_frac(d["project_fps"]),
+                       d["aspect"], d.get("audio", True), d["schema_version"])
+        except OverflowError as exc:
+            raise ContractError("sequence time or camera value out of range") from exc
