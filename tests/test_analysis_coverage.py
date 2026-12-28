@@ -1,0 +1,86 @@
+"""Explicit temporal requests and the evidence retained by the final clips."""
+
+from fractions import Fraction as F
+
+import pytest
+
+from vibecut.analysis.coverage import coverage_report, resolve_coverage
+from vibecut.analysis.plan import EvidenceRef, SegmentDraft, SelectionPlan
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("开头、中段和结尾各选一段。排除全黑画面，剪出12秒。", "thirds"),
+    ("不要黑场，前、中、后各来一段", "thirds"),
+    ("用三个镜头覆盖首中尾", "thirds"),
+    ("把全景剪成一分钟，均匀覆盖全程", "thirds"),
+    ("开头一段，中间一段，结尾一段", "thirds"),
+    ("片头、片中、片尾各挑一个镜头", "thirds"),
+    ("开头，中间，结尾都要有", "thirds"),
+    ("四个时刻各选一次，剪出16秒", "4"),
+    ("四个时间点每个取一段", "4"),
+    ("把这 4 个时间点分别保留一段", "4"),
+    ("两个采样时刻各取一段", "2"),
+    ("风景优先，剪四段", None),
+    ("前四秒里只要最后一个时刻", None),
+    ("首中尾各选一段太死板了，不要这样剪", None),
+    ("不要开头、中间和结尾各选一段", None),
+    ("别把四个时刻各选一次", None),
+    ("四个时刻各取一次不要了", None),
+    ("首中尾各一段不是我想要的", None),
+    ("前中后各一段不合适", None),
+    ("请特别注意覆盖首中尾", "thirds"),
+    ("只保留开头中间结尾各一段", "thirds"),
+    ("没必要覆盖全程", None),
+    ("四个时刻各一段？不，只有最后好看", None),
+    ("只要日落，不必覆盖首中尾", None),
+    ("从14个时刻各选一次", None),
+    ("第4个时刻各选一次", None),
+    ("剪四个时刻中最精彩的一段", None),
+    ("首中尾各选一段，四个时刻各选一次", None),
+    ("只关注中间跑步的人，其他风景不重要", None),
+])
+def test_only_unambiguous_distribution_requests_activate_coverage(text, expected):
+    assert resolve_coverage(text, "auto") == expected
+
+
+def test_explicit_coverage_controls():
+    assert resolve_coverage("给我一段风景", "thirds") == "thirds"
+    assert resolve_coverage("覆盖首中尾", "focus") is None
+    assert resolve_coverage("首中尾各一段", "5") == "5"
+    for invalid in ("1", "9", "end", "3.0", "02"):
+        with pytest.raises(ValueError):
+            resolve_coverage("海边", invalid)
+
+
+def shot(name, left, right, *times):
+    refs = tuple(EvidenceRef("c" + name, F(t), "view", name + str(i), "pano") for i, t in enumerate(times))
+    return SegmentDraft(name, "pano", F(left), F(right), "view", "visible", refs, 0.8, 0.9)
+
+
+def test_duration_can_be_met_without_reaching_the_middle():
+    plan = SelectionPlan("complete", (shot("a", 11, 15, 13), shot("b", 37, 41, 39),
+                                      shot("c", 297, 301, 299)), F(12), F(12))
+    detail = coverage_report("thirds", F(312), plan)
+    assert detail["status"] == "partial" and detail["covered"] == 2
+    assert detail["missing"] == ["中段"] and "中段" in detail["message"]
+
+
+def test_only_one_moment_per_shot_and_half_open_source_thirds():
+    # First shot straddles a boundary. It can only count once, and the
+    # second cut starts at a non-integral time before its middle evidence.
+    a = shot("a", 0, F(7, 2), F(10, 3), 2, 2)
+    b = shot("b", F(7, 2), 6, 4)
+    c = shot("c", 6, 10, F(20, 3))
+    plan = SelectionPlan("complete", (a, b, c), F(10), F(10))
+    detail = coverage_report("thirds", F(10), plan)
+    assert detail["status"] == "complete" and detail["covered"] == 3
+    assert [row["time_rel"] for row in detail["matches"]] == ["2/1", "4/1", "20/3"]
+    moments = coverage_report("4", F(10), plan)
+    assert moments["covered"] == 3 and moments["status"] == "partial"
+    assert "3/4" in moments["message"]
+
+
+def test_two_references_in_one_segment_do_not_make_two_shots():
+    plan = SelectionPlan("short", (shot("a", 0, 4, 1, 3),), F(8), F(4))
+    assert coverage_report("2", F(5), plan)["covered"] == 1
+    assert coverage_report("thirds", F(5), plan)["covered"] == 1
