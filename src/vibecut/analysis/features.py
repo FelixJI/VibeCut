@@ -9,12 +9,14 @@ standard-library pure Python and bounded by construction.
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections.abc import Iterable
 from dataclasses import dataclass
 from fractions import Fraction
 
 from vibecut.analysis.sampling import FEATURE_BINNING_NEAREST, SamplingPlan
 
 SECTOR_COUNT = 6
+_LUMA_SQUARED = tuple(value * value for value in range(256))
 SECTOR_YAW_CENTERS = tuple(-180.0 + (s + 0.5) * (360.0 / SECTOR_COUNT) for s in range(SECTOR_COUNT))
 
 
@@ -71,19 +73,19 @@ def features_from_json(data: dict) -> tuple[SampleFeatures, ...]:
     return tuple(out)
 
 
-def compute_features(raw: bytes, width: int, height: int, plan: SamplingPlan, stream_fps: Fraction) -> tuple[SampleFeatures, ...]:
+def compute_features(
+    raw: bytes | Iterable[bytes], width: int, height: int, plan: SamplingPlan, stream_fps: Fraction,
+) -> tuple[SampleFeatures, ...]:
     """Bin decoded gray frames onto the sampling plan and derive features."""
     frame_size = width * height
-    n_frames = len(raw) // frame_size
-    if n_frames == 0:
-        return tuple(
-            SampleFeatures(index=i, time=t,
-                           sectors=tuple(SectorStats(0.0, 0.0, 0) for _ in range(SECTOR_COUNT)),
-                           motion=(0.0,) * SECTOR_COUNT)
-            for i, t in enumerate(plan.times)
-        )
+    if isinstance(raw, bytes):
+        offsets = range(0, len(raw), frame_size)
+        gray_frames = (raw[i:i + frame_size] for i in offsets)
+    else:
+        gray_frames = raw
     sector_w = width // SECTOR_COUNT
-    bins: list[list[tuple[float, float, int]]] = [[] for _ in range(len(plan.times))]
+    # Keep only sector summaries, preserving the original order of float reductions.
+    bins: list[list[list[tuple[float, float]]]] = [[] for _ in plan.times]
     duration = plan.duration_s
     step = Fraction(1) / Fraction(stream_fps)
     if plan.feature_binning == FEATURE_BINNING_NEAREST:
@@ -101,27 +103,21 @@ def compute_features(raw: bytes, width: int, height: int, plan: SamplingPlan, st
             # nearest-sample bin over the whole timeline (historical uniform rule)
             return min(len(plan.times) - 1, int(Fraction(len(plan.times)) * t / duration))
 
-    for idx in range(n_frames):
+    for idx, frame in enumerate(gray_frames):
+        if len(frame) != frame_size:
+            raise ValueError("incomplete gray frame")
         t = Fraction(idx) * step
         bin_idx = bin_of(t)
-        acc: list[tuple[float, float, int]] = [None] * SECTOR_COUNT  # type: ignore[list-item]
-        base = idx * frame_size
-        frame = raw[base:base + frame_size]
+        acc = []
         for s in range(SECTOR_COUNT):
             x0, x1 = s * sector_w, (s + 1) * sector_w
-            total = 0
-            total_sq = 0
-            count = 0
-            for y in range(height):
-                row = y * width
-                for x in range(x0, x1):
-                    v = frame[row + x]
-                    total += v
-                    total_sq += v * v
-                    count += 1
+            pixels = b"".join(frame[row + x0:row + x1] for row in range(0, frame_size, width))
+            count = len(pixels)
+            total = sum(pixels)
+            total_sq = sum(map(_LUMA_SQUARED.__getitem__, pixels))
             mean = total / count
             var = max(0.0, total_sq / count - mean * mean)
-            acc[s] = (mean, var ** 0.5, 1)
+            acc.append((mean, var ** 0.5))
         bins[bin_idx].append(acc)
     out: list[SampleFeatures] = []
     prev_means: tuple[float, ...] | None = None
