@@ -67,3 +67,69 @@ def test_json_roundtrip_bounded():
     assert data["priority"] == "person"
     assert data["target_duration_s"] == "30/1"
     assert len(data["exclude_terms"]) <= 4
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("每段2秒，优先风景，剪出4秒", 4),
+    ("30分钟的全景原片，选出风景，剪出4秒", 4),
+    ("日落12秒，人物8秒，目标总时长20秒", 20),
+    ("总长30秒，每段4秒", 30),
+    ("不要开头10秒，成片15秒", 15),
+    ("第45秒看海，剪成 30 s", 30),
+    ("原片10分钟，精简到20秒", 20),
+    ("剪出1分30秒", 90),
+    ("剪出 1 分钟 20.5 秒", Fraction(161, 2)),
+    ("重点拍日落，1.5分钟", 90),
+    ("1分05秒的短片", 65),
+    ("每个镜头最多3秒，剪成1分半的短片", 90),
+    ("每段最多3秒，成片半分钟", 30),
+    ("去掉开头5秒和结尾3秒，做一个15秒的视频", 15),
+    ("目标1分钟，成片60秒", 60),
+    ("第10秒有人，目标12秒", 12),
+    ("只保留最前面10秒", 10),
+    ("10 分钟", 600),
+    ("每段2秒", 37),
+    ("每30秒抽一次", 37),
+    ("第45秒有一辆车", 37),
+    ("第1分30秒至1分45秒拍到了人", 37),
+    ("选第10秒-20秒之间的片段", 37),
+    ("每段2到3秒", 37),
+    ("不要30到40秒", 37),
+    ("开头5秒和结尾3秒去掉", 37),
+    ("5分制里选4分以上的动作", 37),
+    ("总长25秒，每段2-4秒", 25),
+    ("输出16:9，剪出12秒", 12),
+    ("每个镜头控制在3秒", 37),
+    ("不要前10秒和最后5秒", 37),
+    ("剪出9:16的短片", 37),
+    ("不要开头10秒", 37),
+    ("18分钟原片", 37),
+    ("30分钟的全景原片，重点是日落", 37),
+    ("5分钟的360全景素材，优先人物", 37),
+    ("每个镜头至少4秒", 37),
+    ("去掉开头和结尾各10秒", 37),
+    ("两段各2秒", 37),
+    ("每个镜头大概2秒", 37),
+    ("人像优先，原片长 20 分钟", 37),
+])
+def test_output_duration_distinguishes_total_from_source_and_shot_times(text, expected):
+    spec = parse_focus(text, default_duration_s=Fraction(37))
+    assert spec.target_duration_s == expected
+    assert spec.text == text
+
+
+@pytest.mark.parametrize("text", [
+    "成片1分钟，片长90秒", "剪出15秒，成片20秒", "风景，10秒或20秒", "剪出-2秒",
+    "剪出10秒-20秒", "目标10秒–20秒", "剪成10秒或是12秒", "目标 10 / 20 秒",
+    "压缩为15–30s", "剪出10秒，或者20秒", "请剪出 00:12 的成片，开头5秒要美",
+    "目标1:20，包含花絮", "剪成 00:01:30",
+    "剪出10分01秒", "原片长5分钟，成片0秒",
+    "目标 10 到 20 秒", "剪出 00:30 的短片", "剪出.5秒", "目标−5秒",
+])
+def test_ambiguous_or_invalid_target_can_be_overridden(text):
+    with pytest.raises(FocusError, match="--target-duration"):
+        parse_focus(text)
+    spec = parse_focus(text, target_duration_s=Fraction(19, 2), priority="scenery")
+    assert spec.target_duration_s == Fraction(19, 2)
+    assert spec.priority == "scenery"
+    assert spec.text == text
