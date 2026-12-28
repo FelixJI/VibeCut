@@ -228,9 +228,13 @@ def render_config_identity(config: StaticRenderConfig, plan: EditPlan | Sequence
     """
     if isinstance(plan, SequencePlan):
         # Older automatic previews used nearest-tick sampling and can omit
-        # the very picture selected by the model. Keep manual caches valid.
+        # the very picture selected by the model.
         pipeline = "sequence-v2" if _has_automatic_shots(plan) else "sequence-v1"
-        return {**config.identity(), "pipeline": pipeline, "sequence": plan.to_json()}
+        identity = {**config.identity(), "pipeline": pipeline, "sequence": plan.to_json()}
+        if plan.audio:
+            # Old previews can play audio early across short packet gaps.
+            identity["audio_timing"] = 2
+        return identity
     return {
         **config.identity(),
         "cut_in_rel": str(plan.cut_in_rel),

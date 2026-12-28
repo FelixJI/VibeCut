@@ -267,6 +267,49 @@ def test_audio_gaps_keep_their_place_in_a_sequence(tools, tmp_path, windows, act
     assert all(value < 180 for n, value in enumerate(peaks) if n not in active)
 
 
+@requires_ffmpeg
+def test_short_gap_inside_recording_keeps_the_later_cue_and_skips_old_preview(tools, tmp_path, monkeypatch):
+    from vibecut.render import static
+
+    # At 48 kHz these three absent AAC blocks leave a 64 ms hole.
+    # The first non-muted 1024-sample block begins at 118 * 1024 / 48000 s.
+    src = tmp_path / "drop.mp4"
+    encoded = run_ffmpeg(tools, [
+        "-f", "lavfi", "-i", "color=black:size=160x80:rate=30:duration=5",
+        "-f", "lavfi", "-i", "sine=frequency=800:sample_rate=48000:duration=4:samples_per_frame=1024,"
+        "volume=0:enable='lt(t,2.5)',aselect='not(between(t,1.1,1.16))'",
+        "-c:v", "libx264", "-g", "15", "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+        "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709",
+        "-colorspace", "bt709", "-color_range", "tv", "-c:a", "aac", "-b:a", "128k",
+        "-movflags", "+frag_keyframe+delay_moov", str(src),
+    ])
+    assert encoded.returncode == 0, encoded.stderr
+    source = probe_source(src, tools, declared_projection="equirect")
+    plan = sequence(source, end=F(4))
+    cache = Cache(tmp_path / "cache")
+    cfg = StaticRenderConfig(out_width=160, out_height=90, preview=True, backend="cpu")
+
+    def render(name):
+        dst = tmp_path / name
+        result = render_sequence(plan, {source.source_id: source}, tools, dst, cfg, cache=cache)
+        assert result.status == "succeeded", result.error
+        return result, dst
+
+    # Earlier releases could cache a successfully encoded, early cue.
+    with monkeypatch.context() as old:
+        old.setattr(static, "render_config_identity", lambda config, version: {
+            **config.identity(), "pipeline": "sequence-v1", "sequence": version.to_json(),
+        })
+        legacy, _ = render("legacy-key.mp4")
+    cold, output = render("corrected.mp4")
+    assert audio_onset_seconds(tools, output, threshold=0.2) == pytest.approx(118 * 1024 / 48000, abs=0.01)
+    assert all(name != "cache-hit" for name, _ in cold.events)
+    assert cache.has(legacy.cache_key)
+    hot, cached = render("cached.mp4")
+    assert any(name == "cache-hit" for name, _ in hot.events)
+    assert audio_onset_seconds(tools, cached, threshold=0.2) == pytest.approx(118 * 1024 / 48000, abs=0.01)
+
+
 def _world_ray(view, x, y, w, h):
     """Independent Ry Rx Rz reference, image axes x-right/y-down/z-forward."""
     focal = w / (2 * math.tan(math.radians(view.h_fov_deg) / 2))

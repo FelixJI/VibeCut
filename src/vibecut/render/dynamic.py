@@ -115,9 +115,11 @@ def build_sequence_argv(sources, plan: SequencePlan, config, tmp_out: Path, dire
         if plan.audio:
             if src.audio:
                 # A window outside the recording gives apad no initial PTS.
-                # Count samples after resampling has placed any leading silence.
+                # Place leading silence and short internal packet gaps before
+                # counting samples. Allow 1 ms for timestamp rounding.
                 graph.append(f"[{i}:{src.audio.index}]atrim=start={_dec(start)}:end={_dec(end)},"
-                             f"asetpts=PTS-({_dec(start)})/TB,aresample=48000:async=1:first_pts=0,"
+                             f"asetpts=PTS-({_dec(start)})/TB,"
+                             "aresample=48000:async=1:first_pts=0:min_hard_comp=0.001,"
                              f"aformat=sample_fmts=fltp:channel_layouts=stereo,apad,asetpts=N/SR/TB,"
                              f"atrim=duration={_dec(clip.duration_rel)}[a{i}]")
             else:
