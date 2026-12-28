@@ -7,8 +7,8 @@ Two extractors:
     ``v360`` mapping from ``core.geometry`` (canonical semantics).
 
 All ffmpeg runs go through the repo's bounded process runner (argv direct,
-timeout + cancellation, no shell). Intermediates live in a unique
-``tempfile.mkdtemp`` directory owned by the caller and are always removed.
+timeout + cancellation, no shell). The decoder's temporary gray file is
+owned by the context that consumes its frames.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from __future__ import annotations
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
@@ -48,8 +49,8 @@ def extract_gray_stream(
     fps: Fraction,
     cancel_event: Optional[threading.Event],
     timeout_s: float = 300.0,
-):
-    """Expose a seekable gray stream after the decoder has exited."""
+) -> Iterator[tuple[Iterator[bytes], int, int]]:
+    """Yield complete frames only after the decoder has exited successfully."""
     fps = Fraction(fps)
     if fps <= 0:
         raise ExtractionError("cheap fps must be positive")
@@ -68,7 +69,17 @@ def extract_gray_stream(
         if size % frame_size:
             raise ExtractionError(f"gray stream size {size} not a frame multiple")
         fh.seek(0)
-        yield iter(lambda: fh.read(frame_size), b""), _THUMB_WIDTH, _THUMB_HEIGHT
+
+        def frames() -> Iterator[bytes]:
+            for _ in range(size // frame_size):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ModelCancelledError("gray stream processing cancelled", stage="cheap-features")
+                frame = fh.read(frame_size)
+                if len(frame) != frame_size:
+                    raise ExtractionError("short read from gray stream")
+                yield frame
+
+        yield frames(), _THUMB_WIDTH, _THUMB_HEIGHT
 
 
 @dataclass(frozen=True)

@@ -1,6 +1,6 @@
 """Exact independent-review reproductions, using no model or media processes."""
-from fractions import Fraction as F
 from contextlib import nullcontext
+from fractions import Fraction as F
 from types import SimpleNamespace as NS
 import threading
 

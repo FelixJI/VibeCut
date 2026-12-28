@@ -1,6 +1,7 @@
 """Model client against the offline loopback fixture: probe, observe, select,
 one-bounded-repair, structured failures, OOM/vision error mapping (AC5)."""
 
+import json
 import sys
 import threading
 from pathlib import Path
@@ -19,7 +20,7 @@ from vibecut.analysis.errors import (
     NoVisionError,
     StructuredOutputError,
 )
-from vibecut.analysis.model import ModelClient
+from vibecut.analysis.model import ModelClient, OBSERVE_RESPONSE_SCHEMA
 from vibecut.analysis.plan import MeteringReport
 from vibecut.analysis.transport import LoopbackTransport
 
@@ -88,6 +89,15 @@ def _observe_meta():
     return {"s00.eq+030": (Fraction("1/2"), "eq+030"), "s00.eq-030": (Fraction("1/2"), "eq-030")}
 
 
+def test_observe_schema_advertises_the_validators_text_limits():
+    fields = OBSERVE_RESPONSE_SCHEMA["properties"]["observations"]["items"]["properties"]
+    subjects = fields["subjects"]
+    assert subjects["maxItems"] == validate.MAX_SUBJECTS
+    assert subjects["items"]["minLength"] == fields["scene"]["minLength"] == 1
+    assert subjects["items"]["maxLength"] == validate.MAX_SUBJECT_LEN
+    assert fields["scene"]["maxLength"] == validate.MAX_SCENE_LEN
+
+
 def test_observe_happy_path_meters_images():
     lm = OfflineLM().start()
     try:
@@ -144,6 +154,27 @@ def test_malformed_content_json_fails_after_one_retry():
         assert metering.retry_count == 1
     finally:
         lm.stop()
+
+
+@pytest.mark.parametrize("priority", ["scenery", "person", "balanced"])
+def test_selection_focus_ranking_reaches_the_model(monkeypatch, priority):
+    client = ModelClient(LoopbackTransport("http://127.0.0.1:1234"), MODEL, metering=MeteringReport())
+    focus = {"priority": priority}
+    candidates = [{"candidate_id": "c0001", "observed": [{"img_id": "image", "time_rel": "1"}]}]
+
+    def inspect_request(messages, schema, name, *, validator, **kwargs):
+        prompt = messages[1]["content"][0]["text"]
+        instructions, inputs = prompt.split("\n重点：")
+        focus_json, candidates_json = inputs.split("\n候选：")
+        assert json.loads(focus_json) == focus
+        assert json.loads(candidates_json) == candidates
+        for term in ("relevance", "confidence", "乘积"):
+            assert (term in instructions) == (priority in {"scenery", "person"})
+        assert ("面孔" in instructions) == (priority == "person")
+        return validator({"selections": []}), []
+
+    monkeypatch.setattr(client, "_chat_with_repair", inspect_request)
+    client.select(focus, candidates, {"c0001": (0, 2)})
 
 
 def test_select_validates_and_maps_oom():

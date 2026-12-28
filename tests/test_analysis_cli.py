@@ -66,8 +66,21 @@ def test_analyze_ai_unavailable_exit(tools, tmp_path, monkeypatch):
         lm.stop()
 
 
+@pytest.mark.parametrize(("option", "value"), [
+    ("--images-per-request", "0"), ("--images-per-request", "9"),
+    ("--model-budget", "0"), ("--model-budget", "nan"), ("--model-budget", "inf"),
+])
+def test_invalid_analysis_budget_precedes_tool_discovery(monkeypatch, tmp_path, option, value):
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tmp_path / "missing-ffmpeg"))
+    assert run_cli(monkeypatch, tmp_path, "analyze", "project", "input.mp4", "--focus", "人物", option, value) == 2
+
+
 @requires_ffmpeg
-def test_analyze_offline_end_to_end_and_noclobber(tools, tmp_path, monkeypatch):
+@pytest.mark.parametrize(("options", "batch", "seconds", "requests"), [
+    ((), 8, 900, 5),
+    (("--images-per-request", "5", "--model-budget", "180"), 5, 180, 7),
+])
+def test_analyze_offline_end_to_end_and_noclobber(tools, tmp_path, monkeypatch, options, batch, seconds, requests):
     monkeypatch.setenv("VIBECUT_FFMPEG", str(tools.ffmpeg))
     monkeypatch.setenv("VIBECUT_FFPROBE", str(tools.ffprobe))
     src = make_luma_step_video(tools, tmp_path / "pano.mp4", width=640, height=320,
@@ -78,7 +91,7 @@ def test_analyze_offline_end_to_end_and_noclobber(tools, tmp_path, monkeypatch):
         from analysis_offline_server import observe_payload
 
         views = _views()
-        chunks = [views[j:j + 5] for j in range(0, len(views), 5)]
+        chunks = [views[j:j + batch] for j in range(0, len(views), batch)]
         for i in range(2):
             for ch in chunks:
                 lm.chat_script.append({"content": observe_payload([f"s{i:02d}." + v.view_id for v in ch])})
@@ -86,14 +99,14 @@ def test_analyze_offline_end_to_end_and_noclobber(tools, tmp_path, monkeypatch):
         out = tmp_path / "analysis.json"
         rc = run_cli(monkeypatch, tmp_path, "analyze", tmp_path / "proj", src,
                      "--focus", "人物优先，剪出2秒", "--projection", "equirect",
-                     "--endpoint", lm.base_url, "--samples", "2", "--images-per-request", "5",
-                     "--model-budget", "180", "--out", out)
+                     "--endpoint", lm.base_url, "--samples", "2", *options, "--out", out)
         assert rc == 0
         payload = json.loads(out.read_text(encoding="utf-8"))
         assert payload["status"] in ("succeeded", "partial")
         assert payload["plan"]["status"] == "empty"
-        assert payload["metering"]["budget"]["total_model_budget_s"] == 180
-        assert payload["metering"]["request_count"] == 7  # 6 observe chunks + 1 select
+        assert payload["metering"]["budget"]["total_model_budget_s"] == seconds
+        assert payload["metering"]["budget"]["max_images_per_request"] == batch
+        assert payload["metering"]["request_count"] == requests
         assert payload["candidates"]
         # never overwrite an existing result file
         rc2 = run_cli(monkeypatch, tmp_path, "analyze", tmp_path / "proj", src,

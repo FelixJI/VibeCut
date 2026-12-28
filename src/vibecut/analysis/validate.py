@@ -31,6 +31,7 @@ MAX_SUBJECTS = 8
 MAX_SUBJECT_LEN = 40
 MAX_SCENE_LEN = 60
 QUALITY_VALUES = ("good", "acceptable", "poor")
+PERSON_FRAMING_VALUES = ("primary", "partial", "secondary", "absent", "unknown")
 MOTION_VALUES = ("static", "slight", "strong")
 _SHELL_CHARS = "`|;&<>$"
 _URL_MARKERS = ("http://", "https://", "ftp://", "www.")
@@ -115,7 +116,11 @@ def validate_observations(raw: Any, provided_img_ids: frozenset[str]) -> list[di
         if item.get("motion_hint") not in MOTION_VALUES:
             issues.append(f"item {i}: motion_hint must be one of {MOTION_VALUES}")
             continue
-        out.append({"img_id": img_id, "subjects": subjects, "scene": scene,
+        framing = item.get("person_framing")
+        if "person_framing" in item and framing not in PERSON_FRAMING_VALUES:
+            issues.append(f"item {i}: invalid person_framing")
+            continue
+        out.append({"img_id": img_id, "subjects": subjects, "scene": scene, "person_framing": framing,
                     "quality": item["quality"], "motion_hint": item["motion_hint"]})
     if issues:
         raise ValidationFailureError("; ".join(issues[:5]) + (f" (+{len(issues) - 5} more)" if len(issues) > 5 else ""))
@@ -135,6 +140,7 @@ def observations_for_batch(raw: Any, frames: dict[str, tuple[Fraction, str]]) ->
             img_id=img_id, time_rel=time_rel, view_id=view_id,
             subjects=tuple(item["subjects"]), scene=item["scene"],
             quality=item["quality"], motion_hint=item["motion_hint"],
+            person_framing=item["person_framing"],
         ))
     return observations
 
