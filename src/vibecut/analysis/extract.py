@@ -7,8 +7,8 @@ Two extractors:
     ``v360`` mapping from ``core.geometry`` (canonical semantics).
 
 All ffmpeg runs go through the repo's bounded process runner (argv direct,
-timeout + cancellation, no shell). Intermediates live in a unique
-``tempfile.mkdtemp`` directory owned by the caller and are always removed.
+timeout + cancellation, no shell). The decoder's temporary gray file is
+owned by the context that consumes its frames.
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ from __future__ import annotations
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -39,6 +41,7 @@ def _require_ffmpeg_ok(res, what: str) -> None:
         raise ExtractionError(f"{what} failed rc={res.returncode}: {tail}")
 
 
+@contextmanager
 def extract_gray_stream(
     tools,
     media_path: str,
@@ -46,35 +49,37 @@ def extract_gray_stream(
     fps: Fraction,
     cancel_event: Optional[threading.Event],
     timeout_s: float = 300.0,
-) -> tuple[bytes, int, int]:
-    """Decode the whole media as a small gray raw stream (bounded size)."""
-    import os
-
+) -> Iterator[tuple[Iterator[bytes], int, int]]:
+    """Yield complete frames only after the decoder has exited successfully."""
     fps = Fraction(fps)
     if fps <= 0:
         raise ExtractionError("cheap fps must be positive")
-    out_dir = tempfile.mkdtemp(prefix="vibecut-analysis-gray-")
-    raw_path = Path(out_dir) / "gray.raw"
     argv = tools.ffmpeg_argv(
         "-i", str(media_path), "-map", "0:v:0", "-an",
         "-vf", f"fps={fps.numerator}/{fps.denominator},scale={_THUMB_WIDTH}:{_THUMB_HEIGHT},format=gray",
         "-f", "rawvideo", "-pix_fmt", "gray", "-",
     )
-    try:
-        with open(raw_path, "wb") as fh:
-            from vibecut.core.proc import run_bounded
+    from vibecut.core.proc import run_bounded
 
-            res = run_bounded(argv, timeout_s=timeout_s, cancel_event=cancel_event, stdout_file=fh)
+    with tempfile.TemporaryFile() as fh:
+        res = run_bounded(argv, timeout_s=timeout_s, cancel_event=cancel_event, stdout_file=fh)
         _require_ffmpeg_ok(res, "gray stream extraction")
-        data = raw_path.read_bytes()
-        frame = _THUMB_WIDTH * _THUMB_HEIGHT
-        if len(data) % frame != 0:
-            raise ExtractionError(f"gray stream size {len(data)} not a frame multiple")
-        return data, _THUMB_WIDTH, _THUMB_HEIGHT
-    finally:
-        import shutil
+        size = fh.seek(0, 2)
+        frame_size = _THUMB_WIDTH * _THUMB_HEIGHT
+        if size % frame_size:
+            raise ExtractionError(f"gray stream size {size} not a frame multiple")
+        fh.seek(0)
 
-        shutil.rmtree(out_dir, ignore_errors=True)
+        def frames() -> Iterator[bytes]:
+            for _ in range(size // frame_size):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ModelCancelledError("gray stream processing cancelled", stage="cheap-features")
+                frame = fh.read(frame_size)
+                if len(frame) != frame_size:
+                    raise ExtractionError("short read from gray stream")
+                yield frame
+
+        yield frames(), _THUMB_WIDTH, _THUMB_HEIGHT
 
 
 @dataclass(frozen=True)

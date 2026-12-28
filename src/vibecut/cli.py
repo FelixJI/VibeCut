@@ -120,6 +120,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--samples", type=int, default=12, help="全片均匀采样点数（1..64）")
     p_an.add_argument("--projection", choices=["equirect"], default=None)
     p_an.add_argument("--max-requests", type=int, default=32, help="模型请求预算（含重试）")
+    p_an.add_argument("--images-per-request", type=int, default=8, help="每次视觉请求的图片上限（1..8）")
+    p_an.add_argument("--model-budget", type=float, default=900.0, help="模型探测及推理的累计时限（秒）")
     p_an.add_argument("--timeout", type=float, default=300.0, help="单次模型请求超时秒")
     p_an.add_argument("--json", action="store_true", help="stdout 输出完整 JSON 结果")
     p_an.add_argument("--allow-jit-load", action="store_true",
@@ -585,6 +587,13 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     except FocusError as exc:
         print(f"error: --focus: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    config = AnalysisConfig(
+        endpoint=args.endpoint, model_id=args.model if args.model else DEFAULT_MODEL,
+        samples=args.samples, max_model_requests=args.max_requests, model_timeout_s=args.timeout,
+        max_images_per_request=args.images_per_request, total_model_budget_s=args.model_budget,
+        allow_jit_load=args.allow_jit_load,
+    )
+
     tools = _resolve_tools()
     if tools is None:
         return EXIT_TOOLS
@@ -592,12 +601,6 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         # fail fast: never spend GPU time just to discover the target exists
         print(f"error: output already exists (never overwritten): {args.out}", file=sys.stderr)
         return EXIT_CONFLICT
-
-    config = AnalysisConfig(
-        endpoint=args.endpoint, model_id=args.model if args.model else DEFAULT_MODEL,
-        samples=args.samples, max_model_requests=args.max_requests, model_timeout_s=args.timeout,
-        allow_jit_load=args.allow_jit_load,
-    )
 
     project = _load_project(args.project)
     # Hold the project job lock from probe through revision-checked publication.
