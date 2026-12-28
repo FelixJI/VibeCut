@@ -186,6 +186,14 @@ def analyze(
                     raise ExtractionError(f"proxy unavailable: {exc}") from exc
             if cancel_event.is_set():
                 raise ModelCancelledError("cancelled while preparing asset")
+            if sampling_plan is None and focus.priority != "person":
+                from vibecut.analysis.edge_inputs import EdgeInputs
+
+                # Protect the asset as soon as we get it, before the
+                # potentially long source check. Local edges use only
+                # the original, acquired on the first uncached interval.
+                edge_inputs = EdgeInputs()
+                edge_inputs.rewind(asset.path)
             from vibecut.media.probe import content_fingerprint
             if content_fingerprint(Path(source.path)) != source.content_fingerprint:
                 raise SourceUnavailableError("source content changed since ingest", code="source-changed")
@@ -198,13 +206,6 @@ def analyze(
             asset_id = asset.asset_id
             duration = _source_duration_s(source)
             from vibecut.analysis.extract import probe_asset_timing
-            if sampling_plan is None and focus.priority != "person":
-                from vibecut.analysis.edge_inputs import EdgeInputs
-
-                # Keep the media used at the timing check available to
-                # local views. Only acquire the original on a proof miss.
-                edge_inputs = EdgeInputs()
-                edge_inputs.rewind(asset.path)
             asset_timing = probe_asset_timing(tools, asset.path, expected_fps=source.video.fps,
                                               expected_frames=source.video.nb_frames, cancel_event=cancel_event,
                                               timeout_s=min(30.0, config.ffmpeg_timeout_s))
@@ -280,7 +281,7 @@ def analyze(
 
                 with _StageTimer(metering, "shot-edges"):
                     read = signal_reader(
-                        source, asset, asset_timing, tools, cache, lambda: _tool_identity(tools, config, cancel_event),
+                        source, tools, cache, lambda: _tool_identity(tools, config, cancel_event),
                         metering, cancel_event, time.monotonic() + config.ffmpeg_timeout_s,
                         pending=pending_source_checks, inputs=edge_inputs,
                     )

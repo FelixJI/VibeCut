@@ -383,8 +383,8 @@ def test_clear_shot_edges_reuse_observations_but_refresh_selection(lm, tools, tm
     assert new.candidates[:-1] == old.candidates[:-1]
     assert (new.candidates[-1].start_rel, new.candidates[-1].end_rel) == (11, 15)
     assert new.metering.cache["observation_batches_hit"] == 4
-    assert new.metering.cache["edge_frames_decoded"] == 52
-    assert new.metering.cache["edge_source_frames"] == 20
+    assert new.metering.cache["edge_frames_decoded"] == 36
+    assert new.metering.cache["edge_black_frames"] == 4
     assert new.metering.request_count == 1 and new.metering.cache["selection"] == "miss"
     shot, = new.plan.segments
     assert (shot.cut_in_rel, shot.cut_out_rel, shot.evidence[0].img_id) == (11, 15, image)
@@ -392,7 +392,7 @@ def test_clear_shot_edges_reuse_observations_but_refresh_selection(lm, tools, tm
     hot = analyze(*args, transport=transport)
     assert hot.plan == new.plan and hot.metering.request_count == 0
     assert hot.metering.cache["edge_windows_hit"] == 1 and hot.metering.cache["edge_frames_decoded"] == 0
-    assert hot.metering.cache["edge_source_hit"] == 2
+    assert hot.metering.cache["edge_black_hit"] == 1
     assert hot.metering.cache["selection"] == "hit" and len(lm.chat_calls) == 6
 
 
@@ -662,7 +662,7 @@ def test_cancel_during_proxy_preparation_is_not_reported_as_failure(tmp_path, mo
 @requires_ffmpeg
 @pytest.mark.parametrize("interrupt", [
     "changed", "restored", "cancel", "publish", "publish-error",
-    "in-place", "proxy-replaced", "proxy-overwritten",
+    "in-place", "proxy-replaced", "proxy-overwritten", "proxy-handoff",
 ])
 def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monkeypatch, interrupt):
     from conftest import _encode_gray_video
@@ -673,7 +673,8 @@ def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monke
     stripes = (bytes(16) + bytes([235]) * 16) * 10 * 160
     frames = [bytes(len(stripes))] * 44 + [stripes] * 20
     raw = _encode_gray_video(tools, tmp_path / "original.mp4", frames, 320, 160, Fraction(4))
-    other = _encode_gray_video(tools, tmp_path / "other.mp4", [stripes] * 64, 320, 160, Fraction(4))
+    replacement_frames = frames[:56] + [frames[0]] * 8 if interrupt == "proxy-handoff" else [stripes] * 64
+    other = _encode_gray_video(tools, tmp_path / "other.mp4", replacement_frames, 320, 160, Fraction(4))
     backup = tmp_path / "backup.mp4"
     copy2(raw, backup)
     source = probe_source(raw, tools, declared_projection="equirect")
@@ -713,7 +714,7 @@ def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monke
                 return run(argv, **kwargs)
             finally:
                 copy2(backup, raw)
-        if interrupt == "proxy-replaced" and "dilation=threshold0" in vf:
+        if interrupt == "proxy-replaced" and "crop=352:352" in vf:
             attempts.append("proxy")
             try:
                 proxy.rename(parked)
@@ -755,13 +756,30 @@ def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monke
     publish = cache.put_atomic
 
     def during_publish(key, meta, *args, **kwargs):
-        if interrupt.startswith("publish") and meta["kind"].startswith("source-view-detail-"):
+        if interrupt.startswith("publish") and meta["kind"].startswith("source-view-black-"):
             cancel.set()
             if interrupt == "publish-error":
                 raise OSError("interrupted write")
         return publish(key, meta, *args, **kwargs)
 
+    # The source content check can take a long time on a panorama.
+    # Simulate a proxy change after ensure_proxy returned to the service.
+    from vibecut.media import probe
+    fingerprint = probe.content_fingerprint
+
+    def after_handoff(*args, **kwargs):
+        if not attempts:
+            attempts.append("handoff")
+            try:
+                copy2(swap, proxy)
+            except PermissionError:
+                pass
+        return fingerprint(*args, **kwargs)
+
     with monkeypatch.context() as patch:
+        if interrupt == "proxy-handoff":
+            args = (source, None, *args[2:])
+            patch.setattr(probe, "content_fingerprint", after_handoff)
         patch.setattr(proc, "run_bounded", during_decode)
         patch.setattr(cache, "put_atomic", during_publish)
         patch.setattr(service, "_observe", substitute)
@@ -772,7 +790,7 @@ def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monke
     copy2(proxy_copy, proxy)
     stopping = interrupt in ("cancel", "publish", "publish-error")
     assert cancel.is_set() == stopping
-    if interrupt in ("in-place", "proxy-replaced", "proxy-overwritten"):
+    if interrupt in ("in-place", "proxy-replaced", "proxy-overwritten", "proxy-handoff"):
         assert attempts
     if attempts and rejected.status == "succeeded":
         # A write or rename denied by an active reader leaves A intact.
@@ -787,7 +805,7 @@ def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monke
     assert retry.status == "succeeded" and retry.metering.cache["observation_batches_hit"] == 4
     # A complete, already verified entry committed during cancellation can be reused.
     if not interrupt.startswith("publish") and rejected.status != "succeeded":
-        assert retry.metering.cache["edge_source_hit"] == 0
+        assert retry.metering.cache["edge_black_hit"] == 0
     assert (retry.candidates[-1].start_rel, retry.candidates[-1].end_rel) == (11, 15)
     hot = analyze(*args, transport=transport)
     assert hot.candidates == retry.candidates and hot.metering.cache["edge_frames_decoded"] == 0
