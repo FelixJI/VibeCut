@@ -27,6 +27,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from pathlib import Path
+from subprocess import TimeoutExpired
 from typing import Optional
 
 from vibecut.analysis import cachekeys
@@ -43,6 +44,7 @@ from vibecut.analysis.select import SelectionParams, build_selection_plan
 from vibecut.analysis.transport import LoopbackTransport, validate_endpoint
 from vibecut.core.cache import Cache
 from vibecut.core.contracts import MediaSource, NormalizedAsset
+from vibecut.core.proc import ProcessError
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:1234"
 DEFAULT_MODEL = "qwen3.8-27b@q4_k_xl"  # user-selected local model; probe-verified before use
@@ -167,8 +169,9 @@ def analyze(
                 from vibecut.render.static import ExportError
 
                 try:
-                    asset = ensure_proxy(source, tools, cache, cancel_event=cancel_event)
-                except (ExportError, ArtifactValidationError, ProbeError, OSError) as exc:
+                    asset = ensure_proxy(source, tools, cache, cancel_event=cancel_event,
+                                         timeout_s=config.ffmpeg_timeout_s)
+                except (ExportError, ArtifactValidationError, ProbeError, ProcessError, TimeoutExpired, OSError) as exc:
                     if cancel_event.is_set():
                         raise ModelCancelledError("cancelled while preparing proxy") from exc
                     raise ExtractionError(f"proxy unavailable: {exc}") from exc
@@ -354,7 +357,7 @@ def _tool_identity(tools, config, cancel_event) -> str:
         raise ModelCancelledError("cancelled before checking media tools", stage="extraction")
     try:
         build = tools.identity(timeout_s=min(15.0, config.ffmpeg_timeout_s), cancel_event=cancel_event)
-    except FFmpegMissingError as exc:
+    except (FFmpegMissingError, ProcessError, TimeoutExpired, OSError) as exc:
         if cancel_event.is_set():
             raise ModelCancelledError("cancelled while checking media tools", stage="extraction") from exc
         raise ExtractionError(f"media tool check failed: {exc}") from exc

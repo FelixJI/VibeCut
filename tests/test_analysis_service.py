@@ -228,6 +228,52 @@ def test_tool_probe_failure_cancel_and_retry(luma_source, lm, tools, tmp_path, m
     assert retry.metering.cache["observation_batches_hit"] == 2
 
 
+@requires_ffmpeg
+def test_version_process_failure_is_recoverable_even_during_proxy_setup(luma_source, lm, tools, tmp_path, monkeypatch):
+    from subprocess import TimeoutExpired
+
+    from vibecut.core.proc import ProcessError
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(luma_source, tools, cache)
+    config = _config(ffmpeg_timeout_s=9.0)
+    run = type(tools).run
+
+    def fail_version(self, argv, **opts):
+        if argv[-1] != "-version":
+            return run(self, argv, **opts)
+        assert opts["cancel_event"] is stop and 0 < opts["timeout_s"] <= 9
+        probes.append(argv[0])
+        if len(probes) < fail_at:
+            return run(self, argv, **opts)
+        if cancel:
+            stop.set()
+        raise error
+
+    monkeypatch.setattr(type(tools), "run", fail_version)
+    # Fail during proxy preparation, feature extraction, then the second
+    # tool of the observation stage. Keep the real two-tool query intact.
+    for supplied, fail_at in ((None, 1), (asset, 1), (asset, 4)):
+        for error in (ProcessError("job failure"), TimeoutExpired("ffmpeg", 9), FileNotFoundError("gone")):
+            for cancel in (False, True):
+                stop = threading.Event()
+                probes = []
+                result = analyze(luma_source, supplied, tools, cache, config, parse_focus("风景"),
+                                 cancel_event=stop, transport=LoopbackTransport(lm.base_url))
+                assert result.status == ("cancelled" if cancel else "failed")
+                assert result.plan is None and not result.observations
+                # An observation-stage fault follows model discovery, but must never run inference.
+                assert result.metering.request_count == 0 and not lm.chat_calls
+                assert result.diagnostics[0]["code"] == ("cancelled" if cancel else "error")
+                assert len(probes) == fail_at
+                if fail_at == 4:
+                    assert result.metering.cache["observation_batches_hit"] == 0
+                    assert result.metering.cache["observation_batches_miss"] == 0
+                else:
+                    assert "cheap_features" not in result.metering.cache
+
+
 def test_cancelled_observe_never_starts_tool_probe():
     from vibecut.analysis.errors import ModelCancelledError
     from vibecut.analysis.plan import MeteringReport
