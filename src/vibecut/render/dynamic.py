@@ -50,11 +50,10 @@ def _video_sampling(src, clip, start: Fraction, end: Fraction, fps: Fraction) ->
     if clip.sampling_window is not None:
         origin, stop = clip.sampling_window
         start, end = src.cut_window_absolute(origin, stop)
-    rate = src.video.fps
     head = clip.cut_in_rel - origin
     # Preserve first-picture padding near the start, but never ask fps
     # to fill the entire skipped prefix after a late seek.
-    pad = ":start_time=0" if head <= 1 / rate else ""
+    pad = "" if head and head * src.video.fps > 1 else ":start_time=0"
     crop = f",trim=start_pts={int(head * fps)}" if head else ""
     if clip.path.camera.provenance != "derived":
         return (f"trim=start={_dec(start)}:end={_dec(end)},"
@@ -63,6 +62,7 @@ def _video_sampling(src, clip, start: Fraction, end: Fraction, fps: Fraction) ->
     # The first picture in the original take might have been skipped by
     # the seek. Compute its PTS on the verified CFR grid in that case.
     tb = src.video.time_base
+    rate = src.video.fps
     delay = math.ceil(origin * rate) / rate - origin
     reset = f"({int((start + delay) / tb)})" if head else "STARTPTS"
     timing = (f"settb=expr={tb},trim=start_pts={math.ceil(start / tb)}:end_pts={math.ceil(end / tb)},"
