@@ -10,7 +10,7 @@ import time
 import pytest
 from conftest import _encode_gray_video, requires_ffmpeg
 
-from vibecut.analysis.edges import refine_edges, signal_reader
+from vibecut.analysis.edges import publish_source_checks, refine_edges, signal_reader
 from vibecut.analysis.errors import ExtractionError, ModelCancelledError
 from vibecut.analysis.extract import AssetTiming, probe_asset_timing
 from vibecut.analysis.plan import CandidateWindow, MeteringReport, Observation
@@ -37,8 +37,10 @@ IMAGE = Observation("s01.seam", F(12), "seam", (), "sail", "good", "static")
     ("B" * 48, (10, 14)),                                     # no signal
 ])
 def test_adjust_only_sustained_edges_of_the_observed_view(inside, want):
-    def read(view, first, stop, *, original=False):
-        if original:
+    def read(view, first, stop, *, proof=None):
+        if proof == "detail":
+            return "D" * (stop - first)
+        if proof == "black":
             assert view == VIEW and 120 <= first < stop <= 168
             return "B" * (stop - first)
         assert view == VIEW and (first, stop) == (96, 192)
@@ -51,8 +53,10 @@ def test_adjust_only_sustained_edges_of_the_observed_view(inside, want):
 
 
 def test_no_extension_over_uncertain_picture_or_neighbour_midpoint():
-    def read(view, first, stop, *, original=False):
-        if original:
+    def read(view, first, stop, *, proof=None):
+        if proof == "detail":
+            return "D" * (stop - first)
+        if proof == "black":
             assert (first, stop) == (120, 132)
             return "B" * (stop - first)
         assert (first, stop) == (96, 174)
@@ -62,9 +66,11 @@ def test_no_extension_over_uncertain_picture_or_neighbour_midpoint():
     result, = refine_edges((SHOT,), [IMAGE], plan, F(12), F(1), read)
     assert (result.start_rel, result.end_rel) == (F(11), F(57, 4))
 
-    def continuous(view, first, stop, *, original=False):
-        if original:
-            return read(view, first, stop, original=True)
+    def continuous(view, first, stop, *, proof=None):
+        if proof == "detail":
+            return "D" * (stop - first)
+        if proof == "black":
+            return read(view, first, stop, proof="black")
         return "D" * 24 + "B" * 12 + "D" * 42
 
     result, = refine_edges((SHOT,), [IMAGE], plan, F(12), F(1), continuous)
@@ -102,7 +108,7 @@ def reader(path, timing, tools, cache, meter, *, event=None, deadline=None, buil
     return signal_reader(
         SimpleNamespace(content_fingerprint="synthetic"), SimpleNamespace(asset_id="proxy", path=path),
         timing, tools, cache, lambda: build, meter, event or threading.Event(),
-        time.monotonic() + 30 if deadline is None else deadline,
+        time.monotonic() + 30 if deadline is None else deadline, pending={},
     )
 
 
@@ -216,8 +222,10 @@ def test_rounding_to_verified_frame_grid_can_exceed_four_seconds():
     shot = replace(SHOT, start_rel=252 / rate, end_rel=349 / rate)
     image = replace(IMAGE, time_rel=times[1])
 
-    def read(view, first, stop, *, original=False):
-        if original:
+    def read(view, first, stop, *, proof=None):
+        if proof == "detail":
+            return "D" * (stop - first)
+        if proof == "black":
             assert (first, stop) == (252, 264)
             return "B" * (stop - first)
         assert (first, stop) == (204, 397)
@@ -257,9 +265,11 @@ def test_trailing_black_cannot_leave_the_only_evidence_unplayable(output_fps):
     from test_contracts import make_source
     from vibecut.analysis.draft import _whole_frames
 
-    def read(view, first, stop, *, original=False):
-        if original:
-            assert first in (361, 362) and stop == 420
+    def read(view, first, stop, *, proof=None):
+        if proof == "detail":
+            return "D" * (stop - first)
+        if proof == "black":
+            assert (first, stop) == (361, 420)
             return "B" * (stop - first)
         assert (first, stop) == (240, 480)
         # Picture 360 is the only observation, immediately before black.
@@ -275,7 +285,9 @@ def test_trailing_black_cannot_leave_the_only_evidence_unplayable(output_fps):
 
 
 def test_correction_does_not_pad_a_sustained_black_tail_for_a_slow_project():
-    def read(*args):
+    def read(view, first, stop, *, proof=None):
+        if proof:
+            return ("D" if proof == "detail" else "B") * (stop - first)
         return "D" * 121 + "B" * 119
 
     result, = refine_edges((SHOT,), [IMAGE], PLAN, F(30), F(1), read, project_fps=F(2))
@@ -326,9 +338,13 @@ def test_proxy_cannot_erase_portrait_lights_from_a_larger_source(tools, tmp_path
     assert source.first_video_frame_seconds != timing.first_pts * timing.time_base
 
     def adjust(meter):
-        read = signal_reader(source, proxy, timing, tools, cache, lambda: "build", meter, threading.Event(),
-                             time.monotonic() + 60)
-        return refine_edges((shot,), [observed], plan, rate, F(1), read)
+        pending = {}
+        cancel = threading.Event()
+        read = signal_reader(source, proxy, timing, tools, cache, lambda: "build", meter, cancel,
+                             time.monotonic() + 60, pending=pending)
+        adjusted = refine_edges((shot,), [observed], plan, rate, F(1), read)
+        publish_source_checks(pending, source, cache, cancel)
+        return adjusted
 
     meter = MeteringReport()
     assert adjust(meter) == (shot,)
@@ -342,8 +358,8 @@ def test_proxy_cannot_erase_portrait_lights_from_a_larger_source(tools, tmp_path
 def test_original_can_veto_either_edge_without_partially_moving_the_window():
     checks = []
 
-    def read(view, first, stop, *, original=False):
-        if not original:
+    def read(view, first, stop, *, proof=None):
+        if not proof:
             return "B" * 36 + "D" * 24 + "B" * 36
         checks.append((first, stop))
         return "B" * (stop - first) if first < 156 else "?" + "B" * (stop - first - 1)
@@ -355,14 +371,16 @@ def test_original_can_veto_either_edge_without_partially_moving_the_window():
 def test_original_checks_share_the_total_frame_budget():
     cost = []
 
-    def read(view, first, stop, *, original=False):
+    def read(view, first, stop, *, proof=None):
         cost.append(stop - first)
-        if original:
+        if proof == "detail":
+            return "D" * (stop - first)
+        if proof == "black":
             return "B" * (stop - first)
-        return "B" * 324 + "D" * 540
+        return "B" * 228 + "D" * 380
 
     shots = tuple(replace(SHOT, candidate_id=f"c{i}") for i in range(10))
-    result = refine_edges(shots, [IMAGE], PLAN, F(108), F(1), read)
+    result = refine_edges(shots, [IMAGE], PLAN, F(76), F(1), read)
     # There is enough room for a fifth proxy window but no room to
     # verify its outgoing pictures. Leave the entire fifth shot alone.
     assert [c.start_rel for c in result] == [11] * 4 + [10] * 6
@@ -374,7 +392,9 @@ def test_never_cache_unverified_original_black(tmp_path, monkeypatch, failure):
     from test_contracts import make_source
     from vibecut.core import proc
 
-    source = make_source(fps=F(30))
+    raw = tmp_path / "mock.mp4"
+    raw.write_bytes(b"test media")
+    source = replace(make_source(fps=F(30)), path=str(raw))
     assert source.video.start_pts is not None
     timing = AssetTiming(0, F(1, 120), F(0), F(30))
     cache = Cache(tmp_path / "features")
@@ -397,7 +417,49 @@ def test_never_cache_unverified_original_black(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(proc, "run_bounded", run)
     tools = SimpleNamespace(ffmpeg_argv=lambda *args: args)
     read = signal_reader(source, SimpleNamespace(asset_id="proxy"), timing, tools, cache, lambda: "build",
-                         MeteringReport(), stop, time.monotonic() + 30)
+                         MeteringReport(), stop, time.monotonic() + 30, pending={})
     with pytest.raises(ModelCancelledError if failure == "cancelled" else ExtractionError):
-        read(VIEW, 0, 1, original=True)
+        read(VIEW, 0, 1, proof="black")
     assert not list(cache.root.glob("*.json"))
+
+
+@requires_ffmpeg
+def test_horizontal_motion_cannot_extend_a_black_portrait_tail(tools, tmp_path):
+    from vibecut.media.probe import probe_source
+    from vibecut.media.proxy import ensure_proxy
+
+    # The object moves just outside the portrait edge. Proxy resampling
+    # and peak spreading can still bleed into the shared centre.
+    w, h = 3840, 1920
+
+    def marker(x):
+        frame = bytearray(w * h)
+        for row in range(896, 1024):
+            frame[row * w + x:row * w + x + 120] = bytes([235]) * 120
+        return bytes(frame)
+
+    frames = [bytes(w * h)] * 22 + [marker(1540)] * 6 + [marker(1914)] * 4
+    raw = _encode_gray_video(tools, tmp_path / "moving.mp4", frames, w, h, F(2), crf=0, ts_offset=2.5)
+    source = probe_source(raw, tools, declared_projection="equirect")
+    cache = Cache(tmp_path / "features")
+    proxy = ensure_proxy(source, tools, cache)
+    timing = probe_asset_timing(tools, proxy.path, expected_fps=F(2), expected_frames=32)
+    plan = SamplingPlan((F(4), F(12)), default_view_set(), F(16))
+    shot = replace(SHOT, source_id=source.source_id, view_id="eq-30")
+    observed = replace(IMAGE, img_id="s01.eq-30", view_id=shot.view_id)
+    read = signal_reader(source, proxy, timing, tools, cache, lambda: "build", MeteringReport(),
+                         threading.Event(), time.monotonic() + 60, pending={})
+    result, = refine_edges((shot,), [observed], plan, F(2), F(1), read)
+    assert (result.start_rel, result.end_rel) == (11, 14)
+
+
+def test_extra_display_time_cannot_hide_a_picture_after_the_anchor():
+    def read(view, first, stop, *, proof=None):
+        if proof == "detail":
+            return "D" * (stop - first)
+        if proof == "black":
+            # The first picture after t=12 has lights only in portrait.
+            return "".join("?" if n == 361 else "B" for n in range(first, stop))
+        return "D" * 121 + "B" * 119
+
+    assert refine_edges((SHOT,), [IMAGE], PLAN, F(30), F(1), read) == (SHOT,)

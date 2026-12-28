@@ -161,6 +161,7 @@ def analyze(
     model_info: Optional[dict] = None
     candidates: tuple[CandidateWindow, ...] = ()
     asset_id = ""
+    pending_source_checks = {}
     partial_reason: Optional[str] = None
 
     try:
@@ -273,6 +274,7 @@ def analyze(
                     read = signal_reader(
                         source, asset, asset_timing, tools, cache, lambda: _tool_identity(tools, config, cancel_event),
                         metering, cancel_event, time.monotonic() + config.ffmpeg_timeout_s,
+                        pending=pending_source_checks,
                     )
                     candidates = candidates[:base_count] + refine_edges(
                         candidates[base_count:], observations, sampling, asset_timing.fps, selection_params.min_take_s,
@@ -289,6 +291,11 @@ def analyze(
         if content_fingerprint(Path(source.path)) != source.content_fingerprint:
             plan = None
             raise SourceUnavailableError("source content changed during analysis", code="source-changed")
+        if cancel_event.is_set():
+            raise ModelCancelledError("cancelled during result validation")
+        if pending_source_checks:
+            from vibecut.analysis.edges import publish_source_checks
+            publish_source_checks(pending_source_checks, source, cache, cancel_event)
         diagnostics.extend(select_diagnostics)
         plan_status = plan.status if plan is not None else None
         status = "partial" if partial_reason or any(d["code"] == "budget-exceeded" for d in select_diagnostics) else "succeeded"

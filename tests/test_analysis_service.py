@@ -383,8 +383,8 @@ def test_clear_shot_edges_reuse_observations_but_refresh_selection(lm, tools, tm
     assert new.candidates[:-1] == old.candidates[:-1]
     assert (new.candidates[-1].start_rel, new.candidates[-1].end_rel) == (11, 15)
     assert new.metering.cache["observation_batches_hit"] == 4
-    assert new.metering.cache["edge_frames_decoded"] == 36
-    assert new.metering.cache["edge_source_frames"] == 4
+    assert new.metering.cache["edge_frames_decoded"] == 52
+    assert new.metering.cache["edge_source_frames"] == 20
     assert new.metering.request_count == 1 and new.metering.cache["selection"] == "miss"
     shot, = new.plan.segments
     assert (shot.cut_in_rel, shot.cut_out_rel, shot.evidence[0].img_id) == (11, 15, image)
@@ -392,7 +392,7 @@ def test_clear_shot_edges_reuse_observations_but_refresh_selection(lm, tools, tm
     hot = analyze(*args, transport=transport)
     assert hot.plan == new.plan and hot.metering.request_count == 0
     assert hot.metering.cache["edge_windows_hit"] == 1 and hot.metering.cache["edge_frames_decoded"] == 0
-    assert hot.metering.cache["edge_source_hit"] == 1
+    assert hot.metering.cache["edge_source_hit"] == 2
     assert hot.metering.cache["selection"] == "hit" and len(lm.chat_calls) == 6
 
 
@@ -657,3 +657,62 @@ def test_cancel_during_proxy_preparation_is_not_reported_as_failure(tmp_path, mo
                      parse_focus("人物"), cancel_event=cancel)
     assert result.status == "cancelled" and result.plan is None
     assert result.diagnostics[0]["code"] == "cancelled"
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("interrupt", ["changed", "restored", "cancel"])
+def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monkeypatch, interrupt):
+    from conftest import _encode_gray_video
+    from vibecut.analysis import service
+    from vibecut.media.probe import probe_source
+    from vibecut.media.proxy import ensure_proxy
+
+    stripes = (bytes(16) + bytes([235]) * 16) * 10 * 160
+    frames = [bytes(len(stripes))] * 44 + [stripes] * 20
+    raw = _encode_gray_video(tools, tmp_path / "original.mp4", frames, 320, 160, Fraction(4))
+    other = _encode_gray_video(tools, tmp_path / "other.mp4", [stripes] * 64, 320, 160, Fraction(4))
+    original = raw.read_bytes()
+    source = probe_source(raw, tools, declared_projection="equirect")
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(source, tools, cache)
+    args = (source, asset, tools, cache, _config(samples=2), parse_focus("风景优先，剪出4秒"))
+    transport = LoopbackTransport(lm.base_url)
+    fill_observe_script(lm, 2)
+    for request in lm.chat_script:
+        for item in request["content"]["observations"]:
+            item["quality"] = "good" if item["img_id"] == f"s01.{_views()[6].view_id}" else "poor"
+    lm.chat_script.extend([{"content": {"selections": []}}] * 2)
+    cancel = threading.Event()
+    observe, select = service._observe, service._select
+
+    def substitute(*args, **kwargs):
+        result = observe(*args, **kwargs)
+        if interrupt != "cancel":
+            copyfile(other, raw)
+        return result
+
+    def after_selection(*args, **kwargs):
+        result = select(*args, **kwargs)
+        if interrupt == "cancel":
+            cancel.set()
+        elif interrupt == "restored":
+            raw.write_bytes(original)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_observe", substitute)
+        patch.setattr(service, "_select", after_selection)
+        rejected = analyze(*args, transport=transport, cancel_event=cancel)
+    if interrupt == "changed":
+        raw.write_bytes(original)
+    assert rejected.status == ("cancelled" if interrupt == "cancel" else "failed")
+    assert rejected.plan is None
+    if interrupt != "cancel":
+        assert rejected.diagnostics[0]["code"] == "source-changed"
+
+    retry = analyze(*args, transport=transport)
+    assert retry.status == "succeeded" and retry.metering.cache["observation_batches_hit"] == 4
+    assert retry.metering.cache["edge_source_hit"] == 0
+    assert (retry.candidates[-1].start_rel, retry.candidates[-1].end_rel) == (11, 15)
+    hot = analyze(*args, transport=transport)
+    assert hot.candidates == retry.candidates and hot.metering.cache["edge_frames_decoded"] == 0
