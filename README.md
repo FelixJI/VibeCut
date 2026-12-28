@@ -19,6 +19,24 @@ uv run vibecut export ./proj 输入.mp4 成片.mp4 --projection equirect --yaw 9
 
 出口码：`0` 成功；`2` 用法/不支持的源；`3` ffmpeg/ffprobe 缺失；`4` 渲染/验证失败；`5` 冲突（输出已存在/源被改动/工程锁）。
 
+## 从中文重点到横竖短片
+
+先启动一个本地视觉模型服务。下例使用默认回环地址和模型，其他兼容服务请给 `analyze` 传入 `--endpoint` 与 `--model`。先登记同一份标准全景原片。已有工程和素材时可跳过前两步。
+
+```bash
+uv run vibecut init ./rough
+uv run vibecut add-source ./rough pano.mp4 --projection equirect
+uv run vibecut analyze ./rough pano.mp4 --projection equirect --focus "风景优先，剪出20秒" --out draft.json
+uv run vibecut render-sequence ./rough draft.json wide.mp4 --from-analysis --preview
+uv run vibecut render-sequence ./rough draft.json tall.mp4 --from-analysis --aspect 9:16 --preview
+# 看过竖版预览并确认自动镜头后，再输出 1080×1920 成片
+uv run vibecut render-sequence ./rough draft.json final.mp4 --from-analysis --aspect 9:16 --accept-derived
+```
+
+只分析一次。保存好原片、工程和分析文件，关闭模型后也能换画幅和重渲染。默认横版 16:9，预览 640×360，成片 1920×1080。竖版 9:16 交换宽高，保留视角中心，左右会更窄，建议分别预览。每段固定在分析图像的视图中心，段间直接切镜，移动主体可能离开画面。存在源音轨时按相同时间窗口保留声音。
+
+分析文件需来自标准 `analyze --out`（v2）。工程必须登记对应原片，分析命令本身不会登记素材。每段向内取整到完整工程帧，命令会显示实际时长和目标差额。`short` 表示选中的素材不够长，`partial` 表示分析不完整。有有效镜头和对应证据时可以先预览，不循环补时。空计划、异常结果、定制采样及证据不匹配的文件不能渲染。新序列独立保存，保留已有手动编辑。普通序列 JSON 仍使用自身画幅，无需添加这两个新参数。
+
 ## 时间与几何合同（v1，已冻结）
 
 - 所有源时间/输出时间用 `Fraction` 精确有理数；序列化为 `"num/den"`。
@@ -29,7 +47,7 @@ uv run vibecut export ./proj 输入.mp4 成片.mp4 --projection equirect --yaw 9
 
 ## 版本化合同对象（`vibecut.core.contracts`，schema **v2**，随本 PR 冻结）
 
-`MediaSource`（稳定 `source_id` = 内容指纹前缀、路径、投影、稳定化 provenance（"none" 或 "insta360-flowstate"）、色彩 primaries/transfer/matrix/range/bit depth（显式 bt709/tv/8bit 或 10bit SDR）、start PTS/time_base/fps 有理数、音频流、VFR 标记）、`NormalizedAsset`（规范资产/代理 + `TimeMap` 时间映射 + 稳定化 provenance）、`EditPlan`（source-relative 入出点 + manual cut 锁定标志、工程帧率、`CameraPath`）、`CameraPath`（provenance="user"/"derived"：手工锁定值优先；渲染仅接受 "user"）、`JobEvent`（job_id + project_revision）。
+`MediaSource`（稳定 `source_id` = 内容指纹前缀、路径、投影、稳定化 provenance（"none" 或 "insta360-flowstate"）、色彩 primaries/transfer/matrix/range/bit depth（显式 bt709/tv/8bit 或 10bit SDR）、start PTS/time_base/fps 有理数、音频流、VFR 标记）、`NormalizedAsset`（规范资产/代理 + `TimeMap` 时间映射 + 稳定化 provenance）、`EditPlan`（source-relative 入出点 + manual cut 锁定标志、工程帧率、`CameraPath`）、`CameraPath`（provenance="user"/"derived"：手工锁定值优先，静态导出仅接受 "user"，自动序列成片需显式确认）、`JobEvent`（job_id + project_revision）。
 
 帧时序验证（v2 纠偏）：CFR 由视频流真实包 PTS 的均匀间隔验证；`r_frame_rate==avg_frame_rate` 不再作为充分条件（存在同均值真 VFR 夹具回归），PTS 非均匀或与 avg 帧率矛盾均拒绝；首个显示帧 PTS 取自实际包，不盲信 `stream.start_pts`。投影检测（v2 纠偏）仅信任结构化标记（流 side_data `projection` / `ProjectionType` 标签）或显式声明；自由文本/文件名永不参与，立体布局与矛盾标记直接拒绝。
 
@@ -138,7 +156,7 @@ uv run vibecut render-sequence ./proj sequence.json final.mp4
 
 ## 本机 AI 候选分析（任务 #5）
 
-可选 `analyze` 入口只连接显式配置的回环 HTTP 服务，不需要 SDK；模型不可用时保留人工可审阅候选并报告具体阶段，不把规则结果标为 AI 成功。先自行在 LM Studio 启动已安装的视觉模型和本地服务；不会下载模型、修改全局配置或回退云端。
+可选 `analyze` 入口只连接显式配置的回环 HTTP 服务，不需要 SDK；模型不可用时保留人工可审阅候选并报告具体阶段，不把规则结果标为 AI 成功。先在 LM Studio 或其他兼容的本地服务中启动已安装的视觉模型；不会下载模型、修改全局配置或回退云端。
 
 ```powershell
 .venv/Scripts/python.exe -m vibecut.cli init ./project
@@ -149,7 +167,7 @@ uv run vibecut render-sequence ./proj sequence.json final.mp4
 
 默认全片 12 个均匀区间中各选一个实际显示帧，每个时刻 14 张重叠视图（6 个赤道方向及上下各 4 个极区方向），768×432 JPEG；通常为 24 次观察 + 1 次选片。默认推理硬预算 32 次（含每批至多一次修复），每次至多 8 图、6,000,000 输入字节；观察最多 2,048 输出 token，文字选片（含其至多一次修复）独立最多 4,096 输出 token，单请求总截止时间 300 s；全部模型请求累计预算 900 s，含至多两次只读模型探测。请求数、探测数、修复数、finish_reason、token 预算、输入大小、耗时和有效采样数写入计量。`--samples`、`--max-requests`、`--timeout` 可调整 CLI 预算；预算较小时把可负担采样重新均布全片，为选择保留请求余量，而不是只看前段。达到限制输出有诊断的 partial 结果，不无限重试。
 
-显存吃紧时可用 `--images-per-request 4 --max-requests 50`。每个采样点的 14 张图分 4 批，12 个采样点需 48 次观察，另留 2 次请求给选片和修复。仅调小每批图数而保持 32 次请求时，有效采样点会减少。`--images-per-request` 接受 1 到 8，默认 8。`--model-budget` 设置探测和推理的累计时限（正数秒，默认 900），不含本地视频解码时间。灰度预处理在解码完成后从临时文件逐帧读取。
+显存吃紧时可用 `--images-per-request 4 --max-requests 50`。每个采样点的 14 张图分 4 批，12 个采样点需 48 次观察。观察无需重试时，剩下 2 次请求可用于选片和修复。观察重试也会消耗这份总预算，耗尽时可能只有观察记录，没有可渲染的选片。仅调小每批图数而保持 32 次请求时，有效采样点会减少。`--images-per-request` 接受 1 到 8，默认 8。`--model-budget` 设置探测和推理的累计时限（正数秒，默认 900），不含本地视频解码时间。灰度预处理在解码完成后从临时文件逐帧读取。
 
 观察缓存与重点无关，改重点/目标时长仅重算选片；源内容、规范资产、工具、采样视图、模型、推理参数和 schema/prompt 版本参与相应缓存身份。结果中的候选、观察和证据保留 source/time/view ID；分析结果 schema v2 的选片只能引用该候选窗口内实际观察的 img_ids；时间/source/view 由应用从已验证图像派生，文字阶段禁止生成 bbox、任意时间或主体精确位置。输出方向明确为 view-center 视图方向，不声称主体定位。观察描述合同/prompt 保持 v1；视觉缓存升为 v2，因为旧毫秒取帧不能证明图片与所记时间等价。采样由真实包 PTS 验证的 CFR 映射到显示帧，时间用精确有理数，重复帧去重；规范资产首 PTS 可非零，输入侧 seek 后按保留的真实 PTS 精确取帧，廉价特征另按 asset_id 隔离；选片 prompt、算法版本及独立 token 预算入选片缓存键。finish_reason=length 明确报告 output-truncated，不接受截断或空白内容为成功。AI 草稿不覆盖工程、人工锁定选择或既有结果文件；`to_edit_plan` 生成 derived 相机路径，导出前仍需用户确认。一个工程从探测到结果提交一直持独占作业锁，提交前复核 revision。
 

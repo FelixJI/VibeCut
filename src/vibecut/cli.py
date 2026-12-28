@@ -88,7 +88,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--timeout", type=float, default=600.0, help="render timeout seconds")
     p_sequence = sub.add_parser("render-sequence", help="render a bound dynamic sequence JSON")
     p_sequence.add_argument("project", type=Path)
-    p_sequence.add_argument("sequence", type=Path)
+    p_sequence.add_argument("sequence", type=Path, help="sequence JSON, or analyze --out JSON with --from-analysis")
+    p_sequence.add_argument("--from-analysis", action="store_true", help="直接渲染已登记素材的 AI 选片草稿")
+    p_sequence.add_argument("--aspect", choices=["16:9", "9:16"], help="分析草稿输出画幅，默认 16:9")
     p_sequence.add_argument("output", type=Path)
     p_sequence.add_argument("--preview", action="store_true", help="same evaluator, 640x360 / 360x640")
     p_sequence.add_argument("--cpu", action="store_true", help="disable actual NVDEC/NVENC probes")
@@ -438,10 +440,35 @@ def _export_locked(args, project, tools) -> int:
     return _record_result(project, result, job_id)
 
 
+def _sequence_input(args, project):
+    from vibecut.core.sequence import SequencePlan
+
+    data = json.loads(args.sequence.read_text(encoding="utf-8"))
+    if not args.from_analysis:
+        if args.aspect:
+            raise ValueError("--aspect 仅适用于 --from-analysis，已有序列使用自身画幅")
+        if isinstance(data, dict) and "plan_status" in data and "clips" not in data:
+            raise ValueError("请添加 --from-analysis 以渲染 analyze 的选片结果")
+        try:
+            return SequencePlan.from_json(data)
+        except (KeyError, TypeError, OverflowError) as exc:
+            raise ValueError(f"invalid sequence JSON: {exc}") from exc
+
+    from vibecut.analysis.draft import sequence_from_analysis
+
+    plan = sequence_from_analysis(data, project.sources, project.fps, args.aspect or "16:9")
+    if not Path(project.sources[plan.clips[0].source_id].path).is_file():
+        raise ValueError("分析所用的原片不存在，请恢复已登记的素材")
+    target = Fraction(data["plan"]["target_duration_s"])
+    print(f"分析 {data['status']}，选片 {data['plan_status']}，{len(plan.clips)} 段，{plan.aspect}，"
+          f"实际 {float(plan.duration_rel):.3f}s，目标 {float(target):.3f}s，"
+          f"短缺 {float(target - plan.duration_rel):.3f}s")
+    return plan
+
+
 def _cmd_sequence(args):
     import vibecut.core.jobs as jobs
     from vibecut.core.cache import Cache
-    from vibecut.core.sequence import SequencePlan
     from vibecut.render.dynamic import render_sequence
     from vibecut.render.static import StaticRenderConfig
 
@@ -451,20 +478,24 @@ def _cmd_sequence(args):
     project = _load_project(args.project)
     with project.exclusive_lock(timeout_s=0):
         project.check_revision()
-        try:
-            plan = SequencePlan.from_json(json.loads(args.sequence.read_text(encoding="utf-8")))
-        except (KeyError, TypeError, OverflowError) as exc:
-            raise ValueError(f"invalid sequence JSON: {exc}") from exc
+        plan = _sequence_input(args, project)
         if not (args.preview or args.accept_derived) and any(
             clip.path.camera.provenance == "derived" for clip in plan.clips
         ):
             raise ValueError("director drafts need --preview or explicit --accept-derived")
         plan.validate_sources(project.sources)
         job_id = jobs.new_job_id()
-        project.sequences[job_id] = plan
-        project.save()
-        for status in ("queued", "running"):
-            project.add_job_event(jobs.make_event(job_id, project.revision, status))
+
+        def register():
+            project.sequences[job_id] = plan
+            project.save()
+            for status in ("queued", "running"):
+                project.add_job_event(jobs.make_event(job_id, project.revision, status))
+
+        # A draft is external input. Store it only after the renderer's existing
+        # source check, without another full read of the panorama.
+        if not args.from_analysis:
+            register()
         width, height = (640, 360) if args.preview else (1920, 1080)
         if plan.aspect == "9:16":
             width, height = height, width
@@ -473,9 +504,11 @@ def _cmd_sequence(args):
         result = render_sequence(plan, project.sources, tools, args.output, config,
                                  on_exists="unique" if args.unique_suffix else "fail",
                                  cache=Cache(project.path.parent / ".vibecut-cache"), job_id=job_id,
-                                 accept_derived=args.accept_derived)
+                                 accept_derived=args.accept_derived, on_ready=register if args.from_analysis else None)
         for status, note in result.events:
             print(f"{status}: {note}")
+        if job_id not in project.sequences:
+            return _render_failure(result)
         return _record_result(project, result, job_id)
 
 
@@ -499,6 +532,10 @@ def _record_result(project, result, job_id):
             print(f"succeeded: {result.artifact} (job {job_id[:8]})")
             return EXIT_OK
 
+    return _render_failure(result)
+
+
+def _render_failure(result):
     if result.status == "cancelled":
         print("cancelled", file=sys.stderr)
         return EXIT_RENDER

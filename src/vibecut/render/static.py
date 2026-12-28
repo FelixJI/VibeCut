@@ -26,7 +26,7 @@ import uuid
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from vibecut.core.cache import Cache, normalized_key, render_key
 from vibecut.core.contracts import EditPlan, MediaSource
@@ -275,8 +275,9 @@ def render_static(
     cancel_event: Optional[threading.Event] = None,
     job_id: Optional[str] = None,
     accept_derived: bool = False,
+    on_ready: Callable[[], None] | None = None,
 ) -> RenderResult:
-    """Run the full static export; see module docstring for ordering."""
+    """Export after preflight. An on_ready error aborts before any artifact is created."""
     job_id = job_id or uuid.uuid4().hex
     events: list[tuple[str, str]] = []
     cache_key = None
@@ -331,6 +332,9 @@ def render_static(
             return _fail(OutputExistsError(f"output already exists: {out_path}"))
         if all(candidate.exists() for candidate in _unique_candidates(out_path)):
             return _fail(_no_free_name(out_path))
+
+    if on_ready is not None:
+        on_ready()
 
     # 2. build argv; temp file in the OUTPUT directory (same volume -> atomic).
     # The temp name carries the FULL job_id (uuid) and is exclusively ours:
