@@ -91,6 +91,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sequence.add_argument("sequence", type=Path, help="sequence JSON, or analyze --out JSON with --from-analysis")
     p_sequence.add_argument("--from-analysis", action="store_true", help="直接渲染已登记素材的 AI 选片草稿")
     p_sequence.add_argument("--aspect", choices=["16:9", "9:16"], help="分析草稿输出画幅，默认 16:9")
+    p_sequence.add_argument("--source-fps", action="store_true", help="分析草稿按原片帧率输出，保留工程设置")
     p_sequence.add_argument("output", type=Path)
     p_sequence.add_argument("--preview", action="store_true", help="same evaluator, 640x360 / 360x640")
     p_sequence.add_argument("--cpu", action="store_true", help="disable actual NVDEC/NVENC probes")
@@ -445,8 +446,8 @@ def _sequence_input(args, project):
 
     data = json.loads(args.sequence.read_text(encoding="utf-8"))
     if not args.from_analysis:
-        if args.aspect:
-            raise ValueError("--aspect 仅适用于 --from-analysis，已有序列使用自身画幅")
+        if args.aspect or args.source_fps:
+            raise ValueError("--aspect 和 --source-fps 仅适用于 --from-analysis，已有序列使用自身画幅和帧率")
         if isinstance(data, dict) and "plan_status" in data and "clips" not in data:
             raise ValueError("请添加 --from-analysis 以渲染 analyze 的选片结果")
         try:
@@ -456,11 +457,12 @@ def _sequence_input(args, project):
 
     from vibecut.analysis.draft import sequence_from_analysis
 
-    plan = sequence_from_analysis(data, project.sources, project.fps, args.aspect or "16:9")
+    plan = sequence_from_analysis(data, project.sources, project.fps, args.aspect or "16:9",
+                                  use_source_fps=args.source_fps)
     if not Path(project.sources[plan.clips[0].source_id].path).is_file():
         raise ValueError("分析所用的原片不存在，请恢复已登记的素材")
     target = Fraction(data["plan"]["target_duration_s"])
-    print(f"分析 {data['status']}，选片 {data['plan_status']}，{len(plan.clips)} 段，{plan.aspect}，"
+    print(f"分析 {data['status']}，选片 {data['plan_status']}，{len(plan.clips)} 段，{plan.aspect}，{plan.project_fps} fps，"
           f"实际 {float(plan.duration_rel):.3f}s，目标 {float(target):.3f}s，"
           f"短缺 {float(target - plan.duration_rel):.3f}s")
     return plan

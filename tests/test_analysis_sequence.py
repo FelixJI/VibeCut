@@ -236,8 +236,9 @@ def test_partial_silent_draft_requires_registered_unchanged_source(tools, tmp_pa
     assert video["codec_type"] == "video" and int(video["nb_frames"]) == 30
     plan, = Project.load(project.path).sequences.values()
     analysis.write_text(json.dumps(plan.to_json()), encoding="utf-8")
-    assert cli(*args, "--aspect", "9:16") == 2
-    assert "--from-analysis" in capsys.readouterr().err
+    for options in (("--aspect", "9:16"), ("--source-fps",)):
+        assert cli(*args, *options) == 2
+        assert "--from-analysis" in capsys.readouterr().err
 
 
 @requires_ffmpeg
@@ -269,12 +270,63 @@ def test_one_missing_frame_cannot_publish_an_automatic_preview(tools, tmp_path, 
 
 
 @requires_ffmpeg
+def test_early_first_flash_requires_explicit_source_rate_before_registration(
+        tools, tmp_path, draft, monkeypatch, capsys):
+    from conftest import _encode_gray_video, decode_gray_frames
+
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tools.ffmpeg))
+    monkeypatch.setenv("VIBECUT_FFPROBE", str(tools.ffprobe))
+    levels = [16] * 125
+    levels[6], levels[7], levels[39] = 255, 210, 150
+    src = _encode_gray_video(tools, tmp_path / "flash.mp4", [bytes([v]) * (160 * 80) for v in levels],
+                             160, 80, F(24), extra_out=["-video_track_timescale", "24"])
+    project = Project.create(tmp_path / "project", fps=F(60))
+    project.save()
+    assert cli("add-source", project.path, src, "--projection", "equirect") == 0
+    sid, = Project.load(project.path).sources
+    data, sources = draft
+    data = json.loads(json.dumps(data).replace(next(iter(sources)), sid))
+    data["metering"]["budget"]["effective_samples"] = 8
+    data["observations"][0]["time_rel"] = "7/24"
+    data["observations"].append(dict(data["observations"][0], img_id="s02.eq-90", time_rel="13/8"))
+    data["candidates"][0]["end_rel"] = "47/24"
+    shot, = data["plan"]["segments"]
+    shot.update(cut_in_rel="31/120", cut_out_rel="47/24", duration_rel="17/10")
+    shot["evidence"] = [dict(shot["evidence"][0], **image) for image in reversed(data["observations"])]
+    data["plan"]["total_duration_s"] = "17/10"
+    analysis = tmp_path / "analysis.json"
+    analysis.write_text(json.dumps(data), encoding="utf-8")
+    out = tmp_path / "cut.mp4"
+    args = ["render-sequence", project.path, analysis, out, "--from-analysis", "--cpu"]
+    before = project.path.read_bytes()
+    # First legal picture 7/24 is two 60 fps ticks after the requested cut.
+    # Holding it from output time zero would show the first flash too early.
+    assert cli(*args, "--preview") == 2
+    assert "--source-fps" in capsys.readouterr().err
+    assert cli(*args, "--source-fps") == 2
+    assert "--accept-derived" in capsys.readouterr().err
+    assert not out.exists() and project.path.read_bytes() == before
+
+    assert cli(*args, "--preview", "--source-fps") == 0
+    video, = run_ffprobe_json(tools, out)["streams"]
+    assert F(video["avg_frame_rate"]) == 24 and int(video["nb_frames"]) == 40
+    decoded = decode_gray_frames(tools, out, 640, 360)
+    assert [i for i, f in enumerate(decoded) if f[180 * 640 + 320] > 95] == [0, 32]
+    assert 180 < decoded[0][180 * 640 + 320] < 230  # never the preceding white picture
+    reopened = Project.load(project.path)
+    plan, = reopened.sequences.values()
+    assert reopened.fps == 60 and plan.project_fps == 24
+    assert (plan.clips[0].cut_in_rel, plan.clips[0].cut_out_rel) == (F(7, 24), F(47, 24))
+
+
+@requires_ffmpeg
 @pytest.mark.parametrize("rate,timescale,offset,start,end,sample,fps", [
     (60, 15360, 0, F(0), F(2), 1, F(30000, 1001)),        # sole flash skipped when downsampling
     (60, 15360, 0, F(1), F(2), 1, F(30000, 1001)),        # evidence is the first frame
     (30, 30, 0, F(1, 100), F(199, 100), 1, F(30000, 1001)),  # one tick per frame
     (30, 15360, 0, F(1, 50000), F(99999, 50000), 1, F(30000, 1001)),  # sub-tick in-point
-    (24, 24, 0, F(1, 1000), F(2), 1, F(60)),            # rounding to next input PTS loses 2.44 ticks
+    (24, 24, 0, F(1, 1000), F(2), 1, F(60)),            # unrepresentable: first input 2.44 ticks away
+    (24, 24, 0, F(1, 40), F(2), 1, F(60)),              # first picture exactly one tick away
     (30, 30, 0, F(1, 1000), F(2), 1, F(25)),            # aligning by whole source frames overshoots
     (24, 24, 0, F(1009, 1000), F(149, 50), 2, F(30000, 1001)),  # coarse upsampling
     (25, 25, 37.68, F(4, 25), F(84, 25), 2, F(25)),       # offset PTS with roundoff
@@ -309,8 +361,13 @@ def test_evidence_survives_actual_resampling(tools, tmp_path, draft, rate, times
     data["plan"]["total_duration_s"] = segment["duration_rel"]
     data["candidates"][0]["end_rel"] = "4/1"
     sources = {source.source_id: source}
+    if (math.ceil(start * rate) / F(rate) - start) * fps > 1:
+        with pytest.raises(ValueError, match="--source-fps"):
+            sequence_from_analysis(data, sources, fps)
+        fps = F(rate)
     plan = sequence_from_analysis(data, sources, fps)
     clip, = plan.clips
+    assert math.ceil(clip.cut_in_rel * rate) / F(rate) - start <= 1 / fps
     assert start <= clip.cut_in_rel <= start + 1 / fps
     assert end - 1 / fps < clip.cut_out_rel <= end
     out = tmp_path / "flash-cut.mp4"

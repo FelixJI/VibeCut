@@ -110,12 +110,15 @@ def _whole_frames(start: Fraction, end: Fraction, fps: Fraction, times: list[Fra
 
     # Only move the cut inward. Either the original phase works, or we
     # can put an evidence picture exactly on its preceding output tick.
-    starts = {start} | {t - int((t - start) * fps) / fps for t in times}
-    if first - start <= 1 / fps:
-        starts.add(first)
+    starts = {start, first} | {t - int((t - start) * fps) / fps for t in times}
 
     best = None
     for left in sorted(starts):
+        # The fps filter holds the first in-window picture back to output
+        # time zero. Bound the visible cut as well as the stored start.
+        visible = math.ceil(left * rate) / rate
+        if visible - start > 1 / fps:
+            break
         # The renderer needs a common signed 32-bit FFmpeg time base.
         if math.lcm(rate.numerator, left.denominator) >= 2**31:
             continue
@@ -129,15 +132,17 @@ def _whole_frames(start: Fraction, end: Fraction, fps: Fraction, times: list[Fra
             n = math.ceil((t - left) * fps)
             if left <= t and n < frames and n / fps < t - left + 1 / rate:
                 retained += 1
-        if retained and (best is None or retained > best[0]):
-            best = retained, left, left + frames / fps
+        # Avoid dropping a valid output frame just to snap to an input PTS.
+        score = retained, frames, visible == left
+        if retained and (best is None or score > best[0]):
+            best = score, left, left + frames / fps
     if best is None:
-        raise ValueError("当前工程帧率无法保留镜头的图像证据，请使用原片帧率")
+        raise ValueError("无法在一个输出帧误差内保留镜头的图像证据，请尝试 --source-fps 使用原片帧率")
     return best[1], best[2]
 
 
 def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_fps: Fraction,
-                           aspect: str = "16:9") -> SequencePlan:
+                           aspect: str = "16:9", *, use_source_fps: bool = False) -> SequencePlan:
     """Validate an analyze --out document before creating a derived sequence.
 
     Use only registered source metadata and the standard sampling geometry.
@@ -156,6 +161,8 @@ def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_
         raise ValueError("工程缺少匹配的素材，请先用 add-source 登记分析时的原片")
     if source.vfr or not source.video.nb_frames:
         raise ValueError("需要已核验的恒定帧率素材")
+    if use_source_fps:
+        project_fps = source.video.fps
     duration = Fraction(source.video.nb_frames) / source.video.fps
     views, images = _observations(data, source, duration)
     candidates = _index(data, "candidates", "candidate_id")
