@@ -94,3 +94,53 @@ def test_dense_overlap_reuses_an_endpoint_already_shown_to_the_selector():
         assert new - offered
         offered.update(new)
     assert len(offered) == len(plan.times)
+
+
+@pytest.mark.parametrize("frames,samples,index", [(45, 12, 4), (45, 12, 7), (60, 48, 26)])
+def test_dense_edge_nomination_is_offered_and_survives_a_whole_frame_cut(frames, samples, index):
+    from test_contracts import make_source
+
+    from vibecut.analysis.candidates import discover_candidates
+    from vibecut.analysis.draft import sequence_from_analysis
+    from vibecut.analysis.focus import parse_focus
+    from vibecut.analysis.plan import ModelSelection
+    from vibecut.analysis.select import build_selection_plan
+
+    src = make_source()
+    src = replace(src, video=replace(src.video, nb_frames=frames))
+    rate = src.video.fps
+    duration = frames / rate
+    plan = plan_sampling(duration, samples=samples, verified_fps=rate)
+    view = next(v for v in plan.views if v.view_id == "p+090L")
+    t = plan.times[index]
+    image = f"s{index:02d}.{view.view_id}"
+    obs = [Observation(f"s{i:02d}.{v.view_id}", when, v.view_id, (), "scene",
+                       "good" if (when, v) == (t, view) else "poor", "static")
+           for i, when in enumerate(plan.times) for v in plan.views]
+    base = discover_candidates((), plan, source_id=src.source_id)
+    result = observed_candidates(base, obs, plan, max_candidates=24)
+    new, = result[len(base):]
+    seen = candidate_observations(new, {(o.view_id, o.time_rel): o for o in obs})
+    assert image in {o.img_id for o in seen}
+    assert new.end_rel - new.start_rel == 1
+
+    focus = parse_focus("风景优先", target_duration_s=F(1))
+    choice = ModelSelection(new.candidate_id, True, 1.0, 1.0, "clear", img_ids=(image,), times_rel=(t,))
+    selected = build_selection_plan(result, (choice,), focus, duration,
+                                    direction_of=lambda c, s: (view.yaw_deg, view.pitch_deg))
+    data = dict(schema_version=2, source_id=src.source_id, status="succeeded",
+                plan_status=selected.status, plan=selected.to_json(), focus=focus.to_json(),
+                metering=dict(budget=dict(effective_samples=samples)),
+                candidates=[c.to_json() for c in result], observations=[o.to_json() for o in obs])
+    for aspect in ("16:9", "9:16"):
+        clip, = sequence_from_analysis(data, {src.source_id: src}, rate, aspect).clips
+        assert clip.cut_in_rel <= t and t + 1 / rate <= clip.cut_out_rel
+
+
+def test_no_dense_take_when_the_only_clear_image_would_be_hidden_inside():
+    plan = plan_sampling(F(3, 2), samples=12, verified_fps=F(30))
+    t = plan.times[5]
+    obs = [sample(when, "eq+90", "good" if when == t else "poor") for when in plan.times]
+    obs.append(sample(t, "eq-90", "poor"))
+    base = (window(),)
+    assert observed_candidates(base, obs, plan, max_candidates=24) == base

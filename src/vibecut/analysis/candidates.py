@@ -131,6 +131,23 @@ def candidate_observations(
     return sorted(samples, key=lambda o: min(o.time_rel - start, end - o.time_rel))
 
 
+def _dense_take(t, views, lookup, duration, minimum):
+    """Find a full take with this image first or last in the selector."""
+    start = min(t, duration - minimum)
+    for view in sorted(views):
+        # The latest feasible start can still make t the first sample
+        # when there is less than one minimum-length take after it.
+        if start == t or not any(v == view and start <= when < t for v, when in lookup):
+            return view, start, start + minimum
+        # Otherwise t must be last. The next sample is an exclusive
+        # bound on a displayed frame. Cutting halfway there can leave
+        # less than one whole frame for t and break draft rendering.
+        end = min((when for v, when in lookup if v == view and when > t), default=duration)
+        if end >= minimum:
+            return view, end - minimum, end
+    return None
+
+
 def observed_candidates(
     candidates: tuple[CandidateWindow, ...], observations: list[Observation] | tuple[Observation, ...],
     plan: SamplingPlan, *, max_candidates: int, min_take_s: Fraction = Fraction(1),
@@ -165,16 +182,13 @@ def observed_candidates(
         hi = (t + plan.times[i + 1]) / 2 if i + 1 < len(plan.times) else plan.duration_s
         start, end = max(lo, t - 2), min(hi, t + 2)
         minimum = min(min_take_s, plan.duration_s)
+        view = min(views)
         if end - start < minimum:
-            # Densely spaced samples need a usable take. Keep this one as
-            # the first or last observation, not an invisible interior one.
-            if t + minimum <= plan.duration_s:
-                start, end = t, t + minimum
-            elif hi >= minimum:
-                start, end = hi - minimum, hi
-            else:
+            take = _dense_take(t, views, lookup, plan.duration_s, minimum)
+            if take is None:
                 continue
-        options.append((t, best, views, start, end))
+            view, start, end = take
+        options.append((t, best, views, view, start, end))
 
     result = list(candidates)
     ids = {c.candidate_id for c in candidates}
@@ -192,14 +206,14 @@ def observed_candidates(
     while options and len(chosen) < slots:
         item = max(options, key=priority)
         options.remove(item)
-        t, _, views, start, end = item
+        t, _, views, view, start, end = item
         if any((view, t) in offered for view in views):
             continue
         chosen.append(t)
         while f"c{next_id:04d}" in ids:
             next_id += 1
         added = CandidateWindow(f"c{next_id:04d}", candidates[0].source_id,
-                                start, end, min(views), "coverage", 0.3)
+                                start, end, view, "coverage", 0.3)
         result.append(added)
         offered.update((o.view_id, o.time_rel) for o in candidate_observations(added, lookup))
         next_id += 1
