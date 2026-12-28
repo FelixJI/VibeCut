@@ -78,12 +78,18 @@ def test_command_preparation_is_interruptible_after_it_started(tmp_path,monkeypa
             cancel.set()  # preparation has evaluated a frame; stop synchronously before the next
         return value
     monkeypatch.setattr(BoundCameraPath,"evaluate",observe)
+    if mode == "timeout":
+        from vibecut.render import dynamic
+        # Opening the command file can outlast the 10 ms deadline. Expire
+        # only the graph builder's clock just after the first evaluation.
+        clock = SimpleNamespace(monotonic=lambda: 0.01 if evaluations else 0.0)
+        monkeypatch.setattr(dynamic, "time", clock)
     started=time.monotonic()
     with pytest.raises(ArtifactProcessError,match="cancelled.*preparation" if mode=="cancel" else "preparation timed out"):
         build_sequence_argv({"asset":source},plan,StaticRenderConfig(timeout_s=.01 if mode=="timeout" else 5),
                             tmp_path/"out.mp4",tmp_path,cancel_event=cancel)
     elapsed=time.monotonic()-started
-    assert 0 < evaluations < 3600
+    assert evaluations == 1
     assert elapsed < 1
     assert not (tmp_path/"out.mp4").exists()
     print("PREPARATION_EVIDENCE",mode,"evaluated_frames",evaluations,"elapsed",elapsed)

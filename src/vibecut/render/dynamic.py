@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from fractions import Fraction
+import math
 from pathlib import Path
 import time
 
@@ -38,6 +39,32 @@ def probe_backends(tools, directory, timeout_s, cancel_event):
     encode = attempt("nvenc-probe", ["-i", str(seed), "-c:v", "h264_nvenc", "-f", "null", "-"])
     attempt("cpu-v360-probe", ["-i", str(seed), "-vf", "v360=e:flat:w=128:h=72:rorder=ypr:reset_rot=1", "-f", "null", "-"])
     return decode, encode, runs
+
+
+def _video_sampling(src, clip, start: Fraction, end: Fraction, fps: Fraction) -> str:
+    from vibecut.render.static import _dec
+
+    if clip.path.camera.provenance != "derived":
+        return (f"trim=start={_dec(start)}:end={_dec(end)},"
+                f"setpts=PTS-({_dec(start)})/TB,fps={fps}:start_time=0")
+
+    # Use the first input PTS inside [start, end), even when a decimal
+    # timestamp would round to a picture before the selected interval.
+    tb = src.video.time_base
+    timing = (f"settb=expr={tb},trim=start_pts={math.ceil(start / tb)}:end_pts={math.ceil(end / tb)},"
+              "setpts=PTS-STARTPTS")
+    rate = src.video.fps
+    delay = math.ceil(clip.cut_in_rel * rate) / rate - clip.cut_in_rel
+    if delay:
+        # Keep the first picture's offset from the cut without truncating
+        # a fractional tick. Reset before rescaling to avoid large absolute PTS.
+        scale = math.lcm(rate.numerator, clip.cut_in_rel.denominator)
+        if scale >= 2**31:
+            raise ValueError("automatic shot needs an unrepresentable video time base")
+        timing += f",settb=expr=1/{scale},setpts=PTS+{int(delay * scale)}"
+    # A new picture takes effect at the first output tick at or after
+    # its PTS. This is also the rule used by analysis.draft.
+    return f"{timing},fps={fps}:start_time=0:round=up"
 
 
 def build_sequence_argv(sources, plan: SequencePlan, config, tmp_out: Path, directory: Path, *, nvdec=False, nvenc=False, cancel_event=None):
@@ -81,8 +108,8 @@ def build_sequence_argv(sources, plan: SequencePlan, config, tmp_out: Path, dire
         check_preparation()
         opts = v360_args(clip.path.evaluate(clip.cut_in_rel), config.out_width, config.out_height)
         projection = f"v360@cam{i}=e:flat:rorder=ypr:reset_rot=1:" + ":".join(f"{k}={opts[k]}" for k in ("w", "h", "yaw", "pitch", "roll", "h_fov", "v_fov"))
-        graph.append(f"[{i}:{src.video.index}]trim=start={_dec(start)}:end={_dec(end)},"
-                     f"setpts=PTS-({_dec(start)})/TB,fps={plan.project_fps}:start_time=0,trim=end_frame={frames},"
+        timing = _video_sampling(src, clip, start, end, plan.project_fps)
+        graph.append(f"[{i}:{src.video.index}]{timing},trim=end_frame={frames},"
                      f"settb=1/{plan.project_fps.numerator},setpts=N*{plan.project_fps.denominator},"
                      f"sendcmd=f={_filter_path(commands)},{projection},format=yuv420p,setsar=1[v{i}]")
         if plan.audio:
