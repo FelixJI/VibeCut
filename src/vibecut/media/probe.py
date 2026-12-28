@@ -410,6 +410,9 @@ def probe_source(
         raise UnsupportedSourceError("stream time_base missing")
     avg_rate = parse_frac(vs.get("avg_frame_rate") or "0", name="avg_frame_rate")
 
+    # Verify the display geometry independently of the encoded dimensions.
+    probe_display_transform(path, tools, int(vs["index"]), timeout_s=remaining(), cancel_event=cancel_event)
+
     # frame timing verified from real packet PTS (not rate metadata alone)
     packet_pts = _video_packet_pts(tools, path, int(vs["index"]), timeout_s=remaining(),
                                    cancel_event=cancel_event)
@@ -489,6 +492,67 @@ def probe_source(
     )
 
 
+def _display_axes(stream: dict[str, Any]) -> tuple[int, int] | None:
+    """Accept only axis reflections and half turns of a complete 2:1 sphere.
+
+    ffprobe's integer rotation is also zero for a vertical reflection and
+    for small rotations. Check the actual 16.16 axes and 2.30 perspective
+    terms before relying on FFmpeg's automatic display transform.
+    """
+    if stream.get("tags", {}).get("rotate", "0") not in (0, "0"):
+        raise UnsupportedSourceError("ambiguous display rotation tag")
+    matrices = [side for side in stream.get("side_data_list", [])
+                if side.get("side_data_type") == "Display Matrix"
+                or "displaymatrix" in side or "rotation" in side]
+    if not matrices:
+        return None
+    if len(matrices) != 1:
+        raise UnsupportedSourceError("conflicting display matrices")
+    side = matrices[0]
+    raw = side.get("displaymatrix")
+    if side.get("side_data_type") not in ("Display Matrix", "3x3 displaymatrix") or not isinstance(raw, str):
+        raise UnsupportedSourceError("missing display matrix")
+    try:
+        rows = [line.split(":") for line in raw.strip().splitlines()]
+        if [int(label) for label, _ in rows] != [0, 1, 2]:
+            raise ValueError
+        (x, b, u), (c, y, v), (tx, ty, w) = [
+            [int(value) for value in values.split()] for _, values in rows
+        ]
+    except ValueError as exc:
+        raise UnsupportedSourceError("invalid display matrix") from exc
+    if (any((b, u, c, v, tx, ty)) or w != 1 << 30 or abs(x) != 65536 or abs(y) != 65536
+            or side.get("rotation") not in ((0,) if x > 0 else (-180, 180))):
+        raise UnsupportedSourceError(
+            "unsupported display transform: a 2:1 panorama must stay upright, mirrored or rotated 180 degrees"
+        )
+    return x, y
+
+
+def probe_display_transform(path: Path, tools: FFmpegTools, index: int, *, timeout_s: float,
+                            cancel_event: Optional[threading.Event]) -> bool:
+    """Check the selected stream and its initial packet, including older projects.
+
+    A decoder can also report frame-level orientation without a stream
+    matrix. Seeking into an edit cannot rely on such a transform. Do not
+    decode the entire source or mistake a discard packet for a timing anchor.
+    """
+    report = _ffprobe_json(tools, path, [
+        "-select_streams", str(index), "-read_intervals", "%+#1", "-show_streams", "-show_frames",
+        "-show_entries", "stream=index,codec_type:stream_tags=rotate:stream_side_data=side_data_type,displaymatrix,rotation"
+                         ":frame=stream_index:frame_side_data=side_data_type,displaymatrix,rotation",
+    ], timeout_s=timeout_s, cancel_event=cancel_event)
+    streams = report.get("streams", [])
+    if len(streams) != 1 or streams[0].get("index") != index or streams[0].get("codec_type") != "video":
+        raise ProbeError("cannot verify video display transform")
+    axes = _display_axes(streams[0])
+    for frame in report.get("frames", []):
+        frame_axes = _display_axes(frame)
+        if frame_axes is not None and frame_axes != axes:
+            raise UnsupportedSourceError("frame-level display transform has no matching stream matrix")
+    return axes not in (None, (65536, 65536))
+
+
 def _spherical_markers(probe: dict[str, Any]) -> list[str]:
     """Collect structural spherical markers from streams (side data + tags).
 
@@ -539,8 +603,11 @@ def validate_output(
         raise ArtifactValidationError(f"video codec {v.get('codec_name')!r} != h264")
     if v.get("pix_fmt") != "yuv420p":
         raise ArtifactValidationError(f"output pixel format {v.get('pix_fmt')!r} != yuv420p")
-    if any(int(sd.get("rotation", 0)) != 0 for sd in v.get("side_data_list", [])) or int(v.get("tags", {}).get("rotate", 0)) != 0:
-        raise ArtifactValidationError("output carries nonzero display rotation")
+    try:
+        if _display_axes(v) not in (None, (65536, 65536)):
+            raise ArtifactValidationError("output carries an unapplied display transform")
+    except UnsupportedSourceError as exc:
+        raise ArtifactValidationError(f"invalid output display transform: {exc}") from exc
     out_fps = parse_frac(v.get("avg_frame_rate") or "0", name="out fps")
     if out_fps != expected_fps:
         raise ArtifactValidationError(f"output fps {v.get('avg_frame_rate')} != {expected_fps}")

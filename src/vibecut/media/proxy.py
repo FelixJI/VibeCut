@@ -20,7 +20,10 @@ from typing import Optional
 from vibecut.core.cache import Cache, CacheError, copy_file_checked, normalized_key
 from vibecut.core.contracts import CONTRACT_VERSION, ColorContract, MediaSource, NormalizedAsset, TimeMap
 from vibecut.media.ffmpeg import FFmpegMissingError, FFmpegTools
-from vibecut.media.probe import ProbeCancelledError, ProbeTimeoutError, content_fingerprint, validate_output
+from vibecut.media.probe import (
+    ProbeCancelledError, ProbeError, ProbeTimeoutError, UnsupportedSourceError,
+    content_fingerprint, probe_display_transform, validate_output,
+)
 
 
 def _source_duration_s(source: MediaSource) -> Fraction:
@@ -131,6 +134,11 @@ def ensure_proxy(
         )
 
     check_source()
+    try:
+        probe_display_transform(Path(source.path), tools, source.video.index,
+                                timeout_s=remaining(), cancel_event=cancel_event)
+    except (ProbeError, UnsupportedSourceError) as exc:
+        raise ExportError(f"proxy source preflight failed: {exc}") from exc
     try:
         identity = tools.identity(timeout_s=min(15, remaining()), cancel_event=cancel_event)
     except FFmpegMissingError as exc:

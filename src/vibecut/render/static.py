@@ -34,7 +34,10 @@ from vibecut.core.sequence import SequencePlan
 from vibecut.core.geometry import v360_filter
 from vibecut.core.proc import run_bounded
 from vibecut.media.ffmpeg import FFmpegTools
-from vibecut.media.probe import ArtifactValidationError, ProbeCancelledError, ProbeError, ProbeTimeoutError, content_fingerprint, validate_output
+from vibecut.media.probe import (
+    ArtifactValidationError, ProbeCancelledError, ProbeError, ProbeTimeoutError, UnsupportedSourceError,
+    content_fingerprint, probe_display_transform, validate_output,
+)
 
 
 class ExportError(RuntimeError):
@@ -345,6 +348,15 @@ def render_static(
         if all(candidate.exists() for candidate in _unique_candidates(out_path)):
             return _fail(_no_free_name(out_path))
 
+    transformed = False
+    try:
+        for item in sources.values():
+            if probe_display_transform(Path(item.path), tools, item.video.index,
+                                       timeout_s=config.timeout_s, cancel_event=cancel_event):
+                transformed = True
+    except (OSError, ProbeError, UnsupportedSourceError) as exc:
+        return _fail(exc)
+
     if on_ready is not None:
         on_ready()
 
@@ -402,7 +414,12 @@ def render_static(
                 config={"space": "canonical-equirect-mono", "stabilization_provenance": item.stabilization_provenance},
                 color=item.color.to_json(),
             ) for item in sources.values()]
-            cache_key = render_key(normalized="|".join(nkeys), config_identity=render_config_identity(config, plan))
+            identity = render_config_identity(config, plan)
+            if dynamic and transformed:
+                # A later mirrored input could leave a wrong picture even
+                # in a valid legacy preview with no output display matrix.
+                identity["display_transform"] = "before-projection"
+            cache_key = render_key(normalized="|".join(nkeys), config_identity=identity)
             if dynamic and config.preview:
                 hit = cache.get(cache_key)
                 if hit is not None and hit[1] is not None:
