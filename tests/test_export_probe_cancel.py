@@ -63,7 +63,18 @@ def blocking_probe(monkeypatch, ready):
             return (sys.executable, "-c", script)
         return real(self, *args)
 
+    real_run = FFmpegTools.run
+    results = []
+
+    def record_probe(self, argv, **kwargs):
+        result = real_run(self, argv, **kwargs)
+        if tuple(argv) == (sys.executable, "-c", script):
+            results.append(result)
+        return result
+
     monkeypatch.setattr(FFmpegTools, "ffprobe_argv", ffprobe_argv)
+    monkeypatch.setattr(FFmpegTools, "run", record_probe)
+    return results
 
 
 def owned_children(monkeypatch, ready, cancel_on_ready):
@@ -101,12 +112,17 @@ def validation_calls(monkeypatch):
     return calls
 
 
-def assert_interrupted_after_readiness(children, ready):
+def assert_interrupted_after_readiness(children, ready, results, mode):
     """The blocked probe was reached, killed promptly (never left to finish) and each owned child waited for."""
     assert ready.exists(), "the export never reached its blocked probe"
     assert children and all(child.returncode is not None for child in children), "an owned child was not waited for"
     blocked = children[-1]
     assert sys.executable in blocked.args and blocked.returncode != 0, "the blocked probe must be killed, never complete"
+    # A late cancellation check can mask a child actually killed by its timeout.
+    assert len(results) == 1
+    assert results[0].cancelled == (mode == "cancel")
+    assert results[0].timed_out == (mode == "timeout")
+    assert results[0].pipes_drained
     announced = float(ready.read_text())
     assert time.monotonic() - announced < 10, "the blocked probe was not interrupted promptly"
 
@@ -126,7 +142,7 @@ def test_blocked_output_probe_is_interrupted_reaped_and_never_committed(tools, t
     if mode == "timeout":
         expire_process_timeout_when_ready(monkeypatch, ready, TIMEOUT_S)  # the stage deadline expires once the probe is ready
     calls = validation_calls(monkeypatch)
-    blocking_probe(monkeypatch, ready)
+    probe_results = blocking_probe(monkeypatch, ready)
     children = owned_children(monkeypatch, ready, cancel if mode == "cancel" else None)
     out = tmp_path / "out.mp4"
     result = export(kind, source, tools, out, config_for(kind), cache=cache, cancel_event=cancel)
@@ -142,7 +158,7 @@ def test_blocked_output_probe_is_interrupted_reaped_and_never_committed(tools, t
         assert result.error.startswith(f"ArtifactProcessError: output validation timed out after {TIMEOUT_S}s")
         assert result.events[-1][0] == "failed"
     assert result.artifact is None
-    assert_interrupted_after_readiness(children, ready)
+    assert_interrupted_after_readiness(children, ready, probe_results, mode)
     # No commit; own temporary artifacts cleaned; sources, existing outputs and caches untouched.
     assert not out.exists() and not list(tmp_path.glob("*.partial")) and not list(tmp_path.glob(".vibecut-camera-*"))
     assert src.read_bytes() == before and existing.read_bytes() == b"previous valid artifact"
@@ -167,7 +183,7 @@ def test_blocked_cached_payload_recheck_gets_same_controls_and_is_never_corrupti
     if mode == "timeout":
         expire_process_timeout_when_ready(monkeypatch, ready, TIMEOUT_S)
     calls = validation_calls(monkeypatch)
-    blocking_probe(monkeypatch, ready)
+    probe_results = blocking_probe(monkeypatch, ready)
     children = owned_children(monkeypatch, ready, cancel if mode == "cancel" else None)
     real_run = FFmpegTools.run
 
@@ -185,7 +201,7 @@ def test_blocked_cached_payload_recheck_gets_same_controls_and_is_never_corrupti
     detail = [note for name, note in second.events if name == "cache-unverified"][0]
     assert ("cancelled" if mode == "cancel" else "timed out") in detail and "corrupt" not in detail
     assert second.artifact is None and second.status == ("cancelled" if mode == "cancel" else "failed")
-    assert_interrupted_after_readiness(children, ready)
+    assert_interrupted_after_readiness(children, ready, probe_results, mode)
     # A deadline or a cancellation is no evidence: the valid entry, its payload and the first output all stay.
     assert {p.name: p.read_bytes() for p in cache.root.iterdir()} == snapshot
     assert payload.is_file() and not out.exists()
