@@ -75,3 +75,67 @@ def test_refuse_invalid_or_conflicting_edits(original, keep, trims):
     with pytest.raises(ValueError):
         recut_sequence(original, keep=keep, trims=trims)
     assert original.to_json() == before
+
+
+def test_second_edit_reopens_the_original_video_sampling_window(original):
+    before = original.to_json()
+    assert before["schema_version"] == 1 and all("sampling_window" not in c for c in before["clips"])
+    assert recut_sequence(original, keep=[2, 1], trims=[(1, 0, 0)]).schema_version == 1
+    once = recut_sequence(original, keep=[2, 1], trims=[(1, 4, 7)])
+    assert once.schema_version == 2
+    twice = recut_sequence(SequencePlan.from_json(once.to_json()), trims=[(2, 3, 2)])
+    assert twice == recut_sequence(original, keep=[2, 1], trims=[(1, 7, 9)])
+    assert twice.clips[1].sampling_window == (original.clips[0].cut_in_rel, original.clips[0].cut_out_rel)
+    assert SequencePlan.from_json(twice.to_json()) == twice
+    assert recut_sequence(twice, keep=[1]) == recut_sequence(original, keep=[2])
+    assert original.to_json() == before
+
+
+@pytest.mark.parametrize("invalid", [None, [], ["2/1"], ["2/1", "6/1"], ["0/1", "3/1"],
+                                     ["2/1", "3/1"], ["3/1", "2/1"], "invalid"])
+def test_cannot_silently_misread_an_edited_window(original, invalid):
+    saved = recut_sequence(original, keep=[1], trims=[(1, 1, 1)]).to_json()
+    with pytest.raises(ValueError):
+        SequencePlan.from_json(dict(saved, schema_version=1))
+    saved["clips"][0]["sampling_window"] = invalid
+    with pytest.raises(ValueError):
+        SequencePlan.from_json(saved)
+
+
+def test_shots_lists_original_numbers_without_model_render_or_source_files(original, tmp_path, capsys, monkeypatch):
+    from vibecut import cli
+    from vibecut.core.jobs import make_event
+    from vibecut.core.project import Project
+
+    def no_tools():
+        pytest.fail("listing saved versions cannot require a media tool")
+
+    monkeypatch.setattr(cli, "_resolve_tools", no_tools)
+    project = Project.create(tmp_path / "cuts")
+    project.save()
+
+    def shots(*args):
+        return cli.main(["shots", str(project.path), *args])
+
+    assert shots() == 0 and "还没有" in capsys.readouterr().out
+    first, second = "cccccccc0" + "a" * 23, "cccccccc1" + "b" * 23
+    project.sequences[first] = original
+    project.sequences[second] = recut_sequence(original, keep=[1], trims=[(1, 10, 2)])
+    project.add_job_event(make_event(second, project.revision, "failed", error="test"))
+    project.save()
+    before = project.path.read_bytes()
+    assert shots() == 0
+    text = capsys.readouterr().out
+    assert first in text and second in text and "failed" in text and "3 段" in text
+    assert text.index(second) < text.index(first)  # newest event first, even with a sorted project file
+    assert "30000/1001" in text and "9:16" in text and "静音" in text
+    assert shots(first[:8]) == 2 and "多个" in capsys.readouterr().err
+    assert shots("dddddddd") == 2 and "未找到" in capsys.readouterr().err
+    assert shots(first[:9]) == 0
+    details = capsys.readouterr().out
+    assert "1  输出帧 [0, 60)" in details and "3  输出帧 [120, 180)" in details
+    assert "手动" in details and "自动" in details and "yaw -45" in details
+    assert shots(second) == 0
+    edited = capsys.readouterr().out
+    assert "输出帧 [0, 48)" in edited and "yaw 15" in edited
+    assert project.path.read_bytes() == before

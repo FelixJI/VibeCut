@@ -1,4 +1,4 @@
-"""Version 1 dynamic sequence, independent of the existing v2 static contracts."""
+"""Dynamic sequences. Version 2 retains the original sampling window for frame edits."""
 from __future__ import annotations
 
 import math
@@ -75,6 +75,9 @@ class SequenceClip:
     cut_in_rel: Fraction
     cut_out_rel: Fraction
     path: BoundCameraPath
+    # Only a cropped shot needs its pre-edit video sampling window. The
+    # active cut still defines the audio window, camera times and duration.
+    sampling_window: tuple[Fraction, Fraction] | None = None
 
     @property
     def duration_rel(self):
@@ -86,14 +89,32 @@ class SequenceClip:
         _check(self.path.asset_id == self.source_id, "camera asset binding mismatch")
         _check(self.path.camera.keys[0][0] <= self.cut_in_rel and self.path.camera.keys[-1][0] >= self.cut_out_rel,
                "camera must cover entire clip window")
+        if self.sampling_window is not None:
+            bounds = self.sampling_window
+            _check(isinstance(bounds, tuple) and len(bounds) == 2 and all(isinstance(t, Fraction) for t in bounds),
+                   "sampling window needs two Fraction times")
+            _check(self.path.camera.keys[0][0] <= bounds[0] <= self.cut_in_rel
+                   and self.cut_out_rel <= bounds[1] <= self.path.camera.keys[-1][0]
+                   and bounds != (self.cut_in_rel, self.cut_out_rel),
+                   "sampling window must enclose the edited shot within its camera path")
 
     def to_json(self):
-        return {"source_id": self.source_id, "cut_in_rel": frac_str(self.cut_in_rel),
-                "cut_out_rel": frac_str(self.cut_out_rel), "path": self.path.to_json()}
+        row = {"source_id": self.source_id, "cut_in_rel": frac_str(self.cut_in_rel),
+               "cut_out_rel": frac_str(self.cut_out_rel), "path": self.path.to_json()}
+        if self.sampling_window is not None:
+            row["sampling_window"] = [frac_str(t) for t in self.sampling_window]
+        return row
 
     @classmethod
     def from_json(cls, d):
-        return cls(d["source_id"], parse_frac(d["cut_in_rel"]), parse_frac(d["cut_out_rel"]), BoundCameraPath.from_json(d["path"]))
+        window = None
+        if "sampling_window" in d:
+            raw = d["sampling_window"]
+            _check(isinstance(raw, list) and len(raw) == 2 and all(isinstance(t, str) for t in raw),
+                   "sampling window needs two rational times")
+            window = (parse_frac(raw[0]), parse_frac(raw[1]))
+        return cls(d["source_id"], parse_frac(d["cut_in_rel"]), parse_frac(d["cut_out_rel"]),
+                   BoundCameraPath.from_json(d["path"]), window)
 
 
 @dataclass(frozen=True)
@@ -105,7 +126,9 @@ class SequencePlan:
     schema_version: int = 1
 
     def __post_init__(self):
-        _check(self.schema_version == 1, "unsupported sequence schema")
+        edited = any(c.sampling_window is not None for c in self.clips)
+        _check(type(self.schema_version) is int and self.schema_version == (2 if edited else 1),
+               "unsupported sequence schema or missing frame edits")
         _check(isinstance(self.audio, bool), "audio must be a boolean")
         _check(bool(self.clips), "sequence needs clips")
         _check(isinstance(self.project_fps, Fraction) and self.project_fps > 0, "sequence fps must be a positive Fraction")
@@ -113,6 +136,12 @@ class SequencePlan:
         _check(all(c.path.aspect == self.aspect for c in self.clips), "each aspect needs its own bound path")
         _check(all((c.duration_rel * self.project_fps).denominator == 1 for c in self.clips),
                "clip durations must contain whole output frames")
+        for clip in self.clips:
+            if clip.sampling_window is not None:
+                start, end = clip.sampling_window
+                _check(((clip.cut_in_rel - start) * self.project_fps).denominator == 1
+                       and ((end - clip.cut_out_rel) * self.project_fps).denominator == 1,
+                       "shot trims must contain whole output frames")
 
     @property
     def duration_rel(self):
@@ -128,7 +157,7 @@ class SequencePlan:
             _check(clip.path.camera.keys[-1][0] <= duration, "camera key exceeds source range")
 
     def to_json(self):
-        return {"schema_version": 1, "clips": [c.to_json() for c in self.clips], "project_fps": frac_str(self.project_fps),
+        return {"schema_version": self.schema_version, "clips": [c.to_json() for c in self.clips], "project_fps": frac_str(self.project_fps),
                 "aspect": self.aspect, "audio": self.audio}
 
     @classmethod

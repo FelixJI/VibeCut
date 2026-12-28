@@ -53,7 +53,13 @@ def recut_sequence(plan: SequencePlan, *, keep: list[int] | None = None,
             raise ValueError(f"镜头 {number} 共 {frames} 帧，至少保留一帧")
         # Keys and hard cuts are expressed on the source clock. Only move
         # the endpoints, leaving the camera and its manual/derived status intact.
-        clips[number - 1] = replace(clip, cut_in_rel=clip.cut_in_rel + head / plan.project_fps,
-                                    cut_out_rel=clip.cut_out_rel - tail / plan.project_fps)
+        if head or tail:
+            clips[number - 1] = replace(
+                clip, cut_in_rel=clip.cut_in_rel + head / plan.project_fps,
+                cut_out_rel=clip.cut_out_rel - tail / plan.project_fps,
+                sampling_window=clip.sampling_window or (clip.cut_in_rel, clip.cut_out_rel),
+            )
         trimmed.add(number)
-    return replace(plan, clips=tuple(clips[n - 1] for n in order))
+    result = tuple(clips[n - 1] for n in order)
+    version = 2 if any(c.sampling_window is not None for c in result) else 1
+    return replace(plan, clips=result, schema_version=version)
