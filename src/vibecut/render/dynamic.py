@@ -44,27 +44,39 @@ def probe_backends(tools, directory, timeout_s, cancel_event):
 def _video_sampling(src, clip, start: Fraction, end: Fraction, fps: Fraction) -> str:
     from vibecut.render.static import _dec
 
+    # Convert the original window at the original phase. Only then
+    # discard output ticks. Audio and camera time use the edited cut.
+    origin = clip.cut_in_rel
+    if clip.sampling_window is not None:
+        origin, stop = clip.sampling_window
+        start, end = src.cut_window_absolute(origin, stop)
+    rate = src.video.fps
+    head = clip.cut_in_rel - origin
+    # Preserve first-picture padding near the start, but never ask fps
+    # to fill the entire skipped prefix after a late seek.
+    pad = ":start_time=0" if head <= 1 / rate else ""
+    crop = f",trim=start_pts={int(head * fps)}" if head else ""
     if clip.path.camera.provenance != "derived":
         return (f"trim=start={_dec(start)}:end={_dec(end)},"
-                f"setpts=PTS-({_dec(start)})/TB,fps={fps}:start_time=0")
+                f"setpts=PTS-({_dec(start)})/TB,fps={fps}{pad}{crop}")
 
-    # Use the first input PTS inside [start, end), even when a decimal
-    # timestamp would round to a picture before the selected interval.
+    # The first picture in the original take might have been skipped by
+    # the seek. Compute its PTS on the verified CFR grid in that case.
     tb = src.video.time_base
+    delay = math.ceil(origin * rate) / rate - origin
+    reset = f"({int((start + delay) / tb)})" if head else "STARTPTS"
     timing = (f"settb=expr={tb},trim=start_pts={math.ceil(start / tb)}:end_pts={math.ceil(end / tb)},"
-              "setpts=PTS-STARTPTS")
-    rate = src.video.fps
-    delay = math.ceil(clip.cut_in_rel * rate) / rate - clip.cut_in_rel
+              f"setpts=PTS-{reset}")
     if delay:
         # Keep the first picture's offset from the cut without truncating
         # a fractional tick. Reset before rescaling to avoid large absolute PTS.
-        scale = math.lcm(rate.numerator, clip.cut_in_rel.denominator)
+        scale = math.lcm(rate.numerator, origin.denominator)
         if scale >= 2**31:
             raise ValueError("automatic shot needs an unrepresentable video time base")
         timing += f",settb=expr=1/{scale},setpts=PTS+{int(delay * scale)}"
     # A new picture takes effect at the first output tick at or after
     # its PTS. This is also the rule used by analysis.draft.
-    return f"{timing},fps={fps}:start_time=0:round=up"
+    return f"{timing},fps={fps}{pad}:round=up{crop}"
 
 
 def build_sequence_argv(sources, plan: SequencePlan, config, tmp_out: Path, directory: Path, *, nvdec=False, nvenc=False, cancel_event=None):
@@ -85,7 +97,10 @@ def build_sequence_argv(sources, plan: SequencePlan, config, tmp_out: Path, dire
         start, end = src.cut_window_absolute(clip.cut_in_rel, clip.cut_out_rel)
         # Input -ss is relative to the demuxer origin. Leave at least one
         # second of preroll. With -copyts both trims below stay absolute.
-        seek = int(start - src.timeline_origin) - 1
+        # A trimmed time-lapse can still be showing a picture that
+        # started more than a second before the retained output tick.
+        preroll = max(1, math.ceil(1 / src.video.fps)) if clip.sampling_window else 1
+        seek = int(start - src.timeline_origin) - preroll
         if seek > 0:
             args += ["-ss", str(seek)]
         if nvdec:

@@ -373,14 +373,14 @@ def render_static(
                 cancel_event=cancel_event,
             )
 
-            if automatic:
-                # Automatic shots promise whole frames. A one-frame tolerance
-                # can hide loss of the only picture backing a short shot.
+            if automatic or (dynamic and plan.schema_version == 2):
+                # Neither a selected picture nor a frame kept by the user
+                # can disappear within the usual one-frame tolerance.
                 video = next(s for s in probe["streams"] if s.get("codec_type") == "video")
                 actual = video.get("nb_frames")
                 expected = int(plan.duration_rel * plan.project_fps)
                 if str(actual) != str(expected):
-                    raise ArtifactValidationError(f"automatic sequence frame count {actual} != {expected}")
+                    raise ArtifactValidationError(f"sequence frame count {actual} != {expected}")
 
         def _decode_to_eof(path: Path):
             # ffmpeg_argv pins -loglevel error, so any stderr line is error-level evidence

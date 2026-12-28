@@ -488,9 +488,11 @@ def _cmd_shots(args):
             stop = start + int(clip.duration_rel * plan.project_fps)
             camera = clip.path.evaluate(clip.cut_in_rel)
             origin = "自动" if clip.path.camera.provenance == "derived" else "手动"
+            source = project.sources.get(clip.source_id)
+            name = f"{Path(source.path).name!r} " if source else ""
             print(f"  {number}  输出帧 [{start}, {stop})  共 {stop - start} 帧  "
                   f"{float(start / plan.project_fps):.3f}s–{float(stop / plan.project_fps):.3f}s  "
-                  f"原片 {clip.source_id!r} "
+                  f"原片 {name}{clip.source_id!r} "
                   f"[{clip.cut_in_rel}, {clip.cut_out_rel}) 秒  {origin}  "
                   f"起始 yaw {camera.yaw_deg:g}° pitch {camera.pitch_deg:g}° "
                   f"roll {camera.roll_deg:g}° hFOV {camera.h_fov_deg:g}°")
@@ -505,7 +507,11 @@ def _sequence_input(args, project):
         from vibecut.editing import recut_sequence, resolve_sequence
 
         _, original = resolve_sequence(project.sequences, args.job)
-        return recut_sequence(original, keep=args.keep, trims=args.trim)
+        edited = recut_sequence(original, keep=args.keep, trims=args.trim)
+        print(f"重剪计划  {len(original.clips)} 段 → {len(edited.clips)} 段  "
+              f"{float(original.duration_rel):.3f}s → {float(edited.duration_rel):.3f}s  "
+              f"{int(edited.duration_rel * edited.project_fps)} 帧  {edited.project_fps} fps  {edited.aspect}")
+        return edited
 
     data = json.loads(args.sequence.read_text(encoding="utf-8"))
     if not args.from_analysis:
@@ -547,7 +553,7 @@ def _cmd_sequence(args):
         if not (args.preview or args.accept_derived) and any(
             clip.path.camera.provenance == "derived" for clip in plan.clips
         ):
-            raise ValueError("director drafts need --preview or explicit --accept-derived")
+            raise ValueError("包含自动机位，请用 --preview 预览。确认后加 --accept-derived 输出成片")
         plan.validate_sources(project.sources)
         job_id = jobs.new_job_id()
 

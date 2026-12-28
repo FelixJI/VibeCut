@@ -52,7 +52,8 @@ def test_recut_saved_analysis_reopen_confirm_and_restore_original(tools, tmp_pat
     job, = original.sequences
     analysis.unlink()  # Neither the analysis file nor its model is needed again.
     assert cli("shots", project, job[:8]) == 0
-    assert "2  输出帧 [59, 118)" in capsys.readouterr().out
+    details = capsys.readouterr().out
+    assert "2  输出帧 [59, 118)" in details and src.name in details
 
     def recut(key, name, *options):
         return cli("recut", root, key, name, "--cpu", *options)
@@ -65,6 +66,7 @@ def test_recut_saved_analysis_reopen_confirm_and_restore_original(tools, tmp_pat
     assert recut(job, first, *edits, "--preview") == 5
     assert project.read_bytes() == saved and not preview.exists()
     assert recut(job[:8], preview, *edits, "--preview") == 0
+    assert "109 帧" in capsys.readouterr().out
     check_recut(tools, preview, (640, 360))
     edited = Project.load(project)
     edited_id, = edited.sequences.keys() - {job}
@@ -130,3 +132,22 @@ def test_trim_keeps_displayed_frames_across_rate_changes(tools, tmp_path, rate, 
     for number in (0, 1, count - 1):
         edited = recut_sequence(plan, trims=[(1, number, count - number - 1)])
         assert pixels(edited, f"one-{number}") == pytest.approx([before[number]], abs=12)
+
+
+@requires_ffmpeg
+def test_recut_keeps_a_time_lapse_picture_already_on_screen(tools, tmp_path):
+    # With three seconds per source picture a one-second seek margin
+    # drops the first picture we need, or even lands after the last one.
+    frames = [bytes([35 + 60 * (i % 4)]) * (160 * 80) for i in range(10)]
+    src = _encode_gray_video(tools, tmp_path / "slow.mp4", frames, 160, 80, F(1, 3))
+    source = probe_source(src, tools, declared_projection="equirect")
+    sid = source.source_id
+    camera = CameraPath(CONTRACT_VERSION, ((F(0), CameraView()), (F(30), CameraView())))
+    clip = SequenceClip(sid, F(0), F(30), BoundCameraPath(sid, "16:9", camera))
+    plan = SequencePlan((clip, clip), F(6), audio=False)
+    edited = recut_sequence(plan, trims=[(1, 71, 107), (2, 176, 2)])
+    out = tmp_path / "sparse.mp4"
+    cfg = StaticRenderConfig(out_width=160, out_height=90, backend="cpu", preview=True)
+    result = render_sequence(edited, {sid: source}, tools, out, cfg)
+    assert result.status == "succeeded", result.error
+    assert list(center_pixels(tools, out)) == pytest.approx([215, 35, 95, 95], abs=12)
