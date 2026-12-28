@@ -56,10 +56,15 @@ def build_sequence_argv(sources, plan: SequencePlan, config, tmp_out: Path, dire
     for i, clip in enumerate(plan.clips):
         check_preparation()
         src = sources[clip.source_id]
+        start, end = src.cut_window_absolute(clip.cut_in_rel, clip.cut_out_rel)
+        # Input -ss is relative to the demuxer origin. Leave at least one
+        # second of preroll. With -copyts both trims below stay absolute.
+        seek = int(start - src.timeline_origin) - 1
+        if seek > 0:
+            args += ["-ss", str(seek)]
         if nvdec:
             args += ["-hwaccel", "cuda"]
         args += ["-noautorotate", "-i", src.path]
-        start, end = src.cut_window_absolute(clip.cut_in_rel, clip.cut_out_rel)
         frames = int(clip.duration_rel * plan.project_fps)
         commands = directory / f"camera-{i}.txt"
         with commands.open("w", encoding="utf-8", newline="\n") as fh:
