@@ -383,7 +383,8 @@ def test_clear_shot_edges_reuse_observations_but_refresh_selection(lm, tools, tm
     assert new.candidates[:-1] == old.candidates[:-1]
     assert (new.candidates[-1].start_rel, new.candidates[-1].end_rel) == (11, 15)
     assert new.metering.cache["observation_batches_hit"] == 4
-    assert new.metering.cache["edge_frames_decoded"] == 32
+    assert new.metering.cache["edge_frames_decoded"] == 36
+    assert new.metering.cache["edge_source_frames"] == 4
     assert new.metering.request_count == 1 and new.metering.cache["selection"] == "miss"
     shot, = new.plan.segments
     assert (shot.cut_in_rel, shot.cut_out_rel, shot.evidence[0].img_id) == (11, 15, image)
@@ -391,6 +392,7 @@ def test_clear_shot_edges_reuse_observations_but_refresh_selection(lm, tools, tm
     hot = analyze(*args, transport=transport)
     assert hot.plan == new.plan and hot.metering.request_count == 0
     assert hot.metering.cache["edge_windows_hit"] == 1 and hot.metering.cache["edge_frames_decoded"] == 0
+    assert hot.metering.cache["edge_source_hit"] == 1
     assert hot.metering.cache["selection"] == "hit" and len(lm.chat_calls) == 6
 
 

@@ -16,7 +16,7 @@ from subprocess import TimeoutExpired
 
 from vibecut.analysis.cachekeys import cheap_features_key
 from vibecut.analysis.errors import ExtractionError, ModelCancelledError
-from vibecut.analysis.extract import _require_ffmpeg_ok
+from vibecut.analysis.extract import AssetTiming, _require_ffmpeg_ok
 from vibecut.analysis.frames import fit_frame_window
 from vibecut.core.cache import CacheError
 from vibecut.core.contracts import CameraView
@@ -26,7 +26,8 @@ _MAX_WINDOWS = 10
 _MAX_FRAMES = 4800
 _MAX_WINDOW_FRAMES = 960
 _SIZE = 160
-_KIND = "local-view-edges-v2"
+_KIND = "local-view-edges-v3"
+_SOURCE_KIND = "source-view-black-v1"
 
 
 def _bounds(signal, left, right, anchor, sustained, minimum):
@@ -123,7 +124,19 @@ def refine_edges(added, observations, sampling, fps, min_take_s, read, *, projec
             continue
         begin, end = (first + lo) / fps, (first + hi) / fps
         cut = _playable_edges(shot, begin, end, t, fps, project_fps, sustained)
-        if cut is not None:
+        if cut is None:
+            continue
+
+        # The proxy may have erased lights or colour. A proposed removal
+        # must also be black in the original, at the final viewing scale.
+        # Charge cached ranges too so a warm run makes the same decisions.
+        removed = [(int(a * fps), int(cut[0] * fps)), (int(cut[1] * fps), int(b * fps))]
+        removed = [(p, q) for p, q in removed if p < q]
+        cost = sum(q - p for p, q in removed)
+        if cost > remaining:
+            continue
+        remaining -= cost
+        if all(read(view, p, q, original=True) == "B" * (q - p) for p, q in removed):
             adjusted[i] = replace(shot, start_rel=cut[0], end_rel=cut[1])
     return tuple(adjusted)
 
@@ -150,7 +163,38 @@ def _classify(frame: bytes) -> str:
     return "?"
 
 
-def _decode(tools, path, timing, view, first, stop, remaining, cancel_event):
+def _source_states(fh, begin, step, count, remaining):
+    """Only confirm black when *every* original frame has neutral extrema."""
+    # The metadata filter is given a clean slate before signalstats. Reject
+    # missing, duplicated or displaced pictures, even when all look black.
+    if fh.seek(0, 2) > 4096 * count:
+        raise ExtractionError("unexpected local source statistics")
+    fh.seek(0)
+    prefix, *blocks = fh.read().split(b"frame:")
+    if prefix or len(blocks) != count:
+        raise ExtractionError("local source does not match the verified frame count")
+    states = []
+    for i, block in enumerate(blocks):
+        remaining()
+        try:
+            header, *rows = block.splitlines()
+            number, _, pts = header.partition(b"pts:")
+            if int(number) != i or int(pts.split()[0]) != begin + i * step:
+                raise ExtractionError("local source does not match the verified timestamps")
+            stats = dict(row.split(b"=", 1) for row in rows)
+            black = True
+            for plane, neutral in ((b"Y", 16), (b"U", 128), (b"V", 128)):
+                key = b"lavfi.signalstats." + plane
+                low, high = int(stats[key + b"MIN"]), int(stats[key + b"MAX"])
+                if not low <= neutral <= high or high - low > 2:
+                    black = False
+        except (KeyError, IndexError, ValueError) as exc:
+            raise ExtractionError("invalid local source statistics") from exc
+        states.append("B" if black else "?")
+    return "".join(states)
+
+
+def _decode(tools, path, timing, view, first, stop, remaining, cancel_event, source_index):
     from vibecut.core.proc import ProcessError, run_bounded
 
     tb = timing.time_base
@@ -158,22 +202,27 @@ def _decode(tools, path, timing, view, first, stop, remaining, cancel_event):
     end = timing.first_pts + Fraction(stop) / timing.fps / tb
     if begin.denominator != 1 or end.denominator != 1:
         raise ExtractionError("local view is off the verified packet grid")
-    # Project at preview resolution BEFORE reducing: projecting directly
-    # to a tiny raster can entirely miss distant lights. The square covers
-    # both the landscape and portrait preview, including the poles.
     camera = CameraView(view.yaw_deg, view.pitch_deg, view.roll_deg, view.h_fov_deg)
-    # A one-pixel light can be lost when averaging a 4x4 block. Spread
-    # its peak over adjacent luma samples before reduction, by at most
-    # 12 levels (half the detail threshold). Do not dilate chroma.
-    vf = (f"settb=expr={tb},trim=start_pts={int(begin)}:end_pts={int(end)},"
-          + v360_filter(camera, 640, 640)
-          + ",format=yuv420p,dilation=threshold0=12:threshold1=0:threshold2=0,"
-          + f"scale={_SIZE}:{_SIZE}:flags=area")
+    vf = f"settb=expr={tb},trim=start_pts={int(begin)}:end_pts={int(end)},"
+    if source_index is not None:
+        # The square contains both 1920x1080 and 1080x1920 shots. Their
+        # 3x smaller previews also sample this grid at pixel centres.
+        vf += (v360_filter(camera, 1920, 1920)
+               + ",format=yuv420p,metadata=mode=delete,signalstats,metadata=mode=print:file=-")
+        output = ("-f", "null", "-")
+        stream = f"0:{source_index}"
+    else:
+        # Project before reduction and protect faint points on the proxy.
+        vf += (v360_filter(camera, 640, 640)
+               + ",format=yuv420p,dilation=threshold0=12:threshold1=0:threshold2=0,"
+               + f"scale={_SIZE}:{_SIZE}:flags=area")
+        output = ("-f", "rawvideo", "-pix_fmt", "yuv420p", "-")
+        stream = "0:v:0"
     seek = max(0, math.floor(begin * tb - timing.timeline_origin) - 1)
     argv = tools.ffmpeg_argv(
         "-xerror", "-err_detect", "explode", "-copyts", *(("-ss", str(seek)) if seek else ()), "-noautorotate",
-        "-i", str(path), "-map", "0:v:0", "-an", "-vf", vf, "-frames:v", str(stop - first),
-        "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-",
+        "-i", str(path), "-map", stream, "-an", "-vf", vf, "-frames:v", str(stop - first),
+        "-fps_mode", "passthrough", *output,
     )
     frame_size = _SIZE * _SIZE * 3 // 2
     with tempfile.TemporaryFile() as fh:
@@ -185,6 +234,8 @@ def _decode(tools, path, timing, view, first, stop, remaining, cancel_event):
         # Cancellation may race a child failure or an incomplete output.
         remaining()
         _require_ffmpeg_ok(res, "local view")
+        if source_index is not None:
+            return _source_states(fh, begin, 1 / timing.fps / tb, stop - first, remaining)
         if fh.seek(0, 2) != frame_size * (stop - first):
             raise ExtractionError("local view does not match the verified frame count")
         fh.seek(0)
@@ -202,7 +253,8 @@ def signal_reader(source, asset, timing, tools, cache, probe_tools, metering, ca
     """Bound the whole stage, including lookups, decoding and frame reads."""
     build = None
     counters = metering.cache
-    counters.update(edge_windows_hit=0, edge_windows_miss=0, edge_frames_decoded=0)
+    counters.update(edge_windows_hit=0, edge_windows_miss=0, edge_frames_decoded=0,
+                    edge_source_hit=0, edge_source_miss=0, edge_source_frames=0)
 
     def remaining():
         if cancel_event.is_set():
@@ -212,15 +264,27 @@ def signal_reader(source, asset, timing, tools, cache, probe_tools, metering, ca
             raise ExtractionError("local view timed out", stage="shot-edges", code="timeout")
         return budget
 
-    def read(view, first, stop):
+    def read(view, first, stop, *, original=False):
         nonlocal build
         remaining()
         if build is None:
             build = probe_tools()
             remaining()
         # Same cheap-feature cache contract, with its own sampling geometry.
-        sample = {"kind": _KIND, "view": view.to_json(), "first": first, "stop": stop,
-                  "fps": str(timing.fps), "first_pts": timing.first_pts, "time_base": str(timing.time_base)}
+        kind = _SOURCE_KIND if original else _KIND
+        counter = "edge_source" if original else "edge_windows"
+        if original:
+            video = source.video
+            if video.start_pts is None:
+                return "?" * (stop - first)
+            grid = AssetTiming(video.start_pts, video.time_base, source.timeline_origin, video.fps)
+            path, stream = source.path, video.index
+        else:
+            grid = timing
+            path, stream = asset.path, None
+        sample = {"kind": kind, "view": view.to_json(), "first": first, "stop": stop,
+                  "fps": str(grid.fps), "first_pts": grid.first_pts, "time_base": str(grid.time_base),
+                  "timeline_origin": str(grid.timeline_origin), "stream": stream}
         key = cheap_features_key(source_fingerprint=source.content_fingerprint, asset_id=asset.asset_id,
                                  tool_identity=build, sampling_identity=sample)
         try:
@@ -230,17 +294,20 @@ def signal_reader(source, asset, timing, tools, cache, probe_tools, metering, ca
         if entry is not None:
             meta, payload = entry
             states = meta.get("states")
-            if (payload is None and meta.get("kind") == _KIND and meta.get("sample") == sample
-                    and isinstance(states, str) and len(states) == stop - first and not states.strip("BD?")):
+            if (payload is None and meta.get("kind") == kind and meta.get("sample") == sample
+                    and isinstance(states, str) and len(states) == stop - first
+                    and not states.strip("B?" if original else "BD?")):
                 remaining()
-                counters["edge_windows_hit"] += 1
+                counters[counter + "_hit"] += 1
                 return states
 
-        counters["edge_windows_miss"] += 1
-        states = _decode(tools, asset.path, timing, view, first, stop, remaining, cancel_event)
+        counters[counter + "_miss"] += 1
+        states = _decode(tools, path, grid, view, first, stop, remaining, cancel_event, stream)
         remaining()
         counters["edge_frames_decoded"] += len(states)
-        cache.put_atomic(key, meta={"kind": _KIND, "sample": sample, "states": states})
+        if original:
+            counters["edge_source_frames"] += len(states)
+        cache.put_atomic(key, meta={"kind": kind, "sample": sample, "states": states})
         remaining()
         return states
 

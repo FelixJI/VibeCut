@@ -37,7 +37,10 @@ IMAGE = Observation("s01.seam", F(12), "seam", (), "sail", "good", "static")
     ("B" * 48, (10, 14)),                                     # no signal
 ])
 def test_adjust_only_sustained_edges_of_the_observed_view(inside, want):
-    def read(view, first, stop):
+    def read(view, first, stop, *, original=False):
+        if original:
+            assert view == VIEW and 120 <= first < stop <= 168
+            return "B" * (stop - first)
         assert view == VIEW and (first, stop) == (96, 192)
         return "D" * 24 + inside + "D" * 24
 
@@ -48,15 +51,23 @@ def test_adjust_only_sustained_edges_of_the_observed_view(inside, want):
 
 
 def test_no_extension_over_uncertain_picture_or_neighbour_midpoint():
-    def read(view, first, stop):
+    def read(view, first, stop, *, original=False):
+        if original:
+            assert (first, stop) == (120, 132)
+            return "B" * (stop - first)
         assert (first, stop) == (96, 174)
         return "D" * 24 + "B" * 12 + "D" * 39 + "?" + "D" * 2
 
     plan = replace(PLAN, times=(F(4), F(12), F(17)))
     result, = refine_edges((SHOT,), [IMAGE], plan, F(12), F(1), read)
     assert (result.start_rel, result.end_rel) == (F(11), F(57, 4))
-    result, = refine_edges((SHOT,), [IMAGE], plan, F(12), F(1),
-                           lambda *args: "D" * 24 + "B" * 12 + "D" * 42)
+
+    def continuous(view, first, stop, *, original=False):
+        if original:
+            return read(view, first, stop, original=True)
+        return "D" * 24 + "B" * 12 + "D" * 42
+
+    result, = refine_edges((SHOT,), [IMAGE], plan, F(12), F(1), continuous)
     assert result.end_rel == F(29, 2)
 
 
@@ -205,7 +216,10 @@ def test_rounding_to_verified_frame_grid_can_exceed_four_seconds():
     shot = replace(SHOT, start_rel=252 / rate, end_rel=349 / rate)
     image = replace(IMAGE, time_rel=times[1])
 
-    def read(view, first, stop):
+    def read(view, first, stop, *, original=False):
+        if original:
+            assert (first, stop) == (252, 264)
+            return "B" * (stop - first)
         assert (first, stop) == (204, 397)
         return "B" * 60 + "D" * 133
 
@@ -243,7 +257,10 @@ def test_trailing_black_cannot_leave_the_only_evidence_unplayable(output_fps):
     from test_contracts import make_source
     from vibecut.analysis.draft import _whole_frames
 
-    def read(view, first, stop):
+    def read(view, first, stop, *, original=False):
+        if original:
+            assert first in (361, 362) and stop == 420
+            return "B" * (stop - first)
         assert (first, stop) == (240, 480)
         # Picture 360 is the only observation, immediately before black.
         return "D" * 121 + "B" * 119
@@ -280,3 +297,107 @@ def test_invalid_project_rate_is_diagnosed_before_media_or_model_work(tmp_path, 
                      project_fps=fps)
     assert result.status == "failed" and result.diagnostics[0]["code"] == "invalid-project-fps"
     assert not result.observations and result.metering.request_count == 0
+
+
+@requires_ffmpeg
+def test_proxy_cannot_erase_portrait_lights_from_a_larger_source(tools, tmp_path):
+    from vibecut.media.probe import probe_source
+    from vibecut.media.proxy import ensure_proxy
+
+    # A genuine black section precedes dim lights in the last two frames
+    # before the stripes. The proxy labels the entire prefix as black.
+    width, height = 3840, 1920
+    lights = bytearray(width * height)
+    for x in (1424, 1775):
+        lights[528 * width + x] = 50
+    bars = bytearray(width * height)
+    for y in range(920, 1000):
+        bars[y * width + 1520:y * width + 1680] = (bytes(16) + bytes([235]) * 16) * 5
+    frames = [bytes(width * height)] * 20 + [bytes(lights)] * 2 + [bytes(bars)] * 10
+    rate = F(2)
+    raw = _encode_gray_video(tools, tmp_path / "night.mp4", frames, width, height, rate, crf=0, ts_offset=2.5)
+    source = probe_source(raw, tools, declared_projection="equirect")
+    cache = Cache(tmp_path / "features")
+    proxy = ensure_proxy(source, tools, cache)
+    timing = probe_asset_timing(tools, proxy.path, expected_fps=rate, expected_frames=32)
+    plan = SamplingPlan((F(4), F(12)), default_view_set(), F(16))
+    shot = replace(SHOT, source_id=source.source_id, view_id="eq-30")
+    observed = replace(IMAGE, img_id="s01.eq-30", view_id=shot.view_id)
+    assert source.first_video_frame_seconds != timing.first_pts * timing.time_base
+
+    def adjust(meter):
+        read = signal_reader(source, proxy, timing, tools, cache, lambda: "build", meter, threading.Event(),
+                             time.monotonic() + 60)
+        return refine_edges((shot,), [observed], plan, rate, F(1), read)
+
+    meter = MeteringReport()
+    assert adjust(meter) == (shot,)
+    assert meter.cache["edge_source_frames"] == 2
+    assert meter.cache["edge_frames_decoded"] == 18
+    hot = MeteringReport()
+    assert adjust(hot) == (shot,)
+    assert hot.cache["edge_source_hit"] == 1 and hot.cache["edge_frames_decoded"] == 0
+
+
+def test_original_can_veto_either_edge_without_partially_moving_the_window():
+    checks = []
+
+    def read(view, first, stop, *, original=False):
+        if not original:
+            return "B" * 36 + "D" * 24 + "B" * 36
+        checks.append((first, stop))
+        return "B" * (stop - first) if first < 156 else "?" + "B" * (stop - first - 1)
+
+    assert refine_edges((SHOT,), [IMAGE], PLAN, F(12), F(1), read) == (SHOT,)
+    assert checks == [(120, 132), (156, 168)]
+
+
+def test_original_checks_share_the_total_frame_budget():
+    cost = []
+
+    def read(view, first, stop, *, original=False):
+        cost.append(stop - first)
+        if original:
+            return "B" * (stop - first)
+        return "B" * 324 + "D" * 540
+
+    shots = tuple(replace(SHOT, candidate_id=f"c{i}") for i in range(10))
+    result = refine_edges(shots, [IMAGE], PLAN, F(108), F(1), read)
+    # There is enough room for a fifth proxy window but no room to
+    # verify its outgoing pictures. Leave the entire fifth shot alone.
+    assert [c.start_rel for c in result] == [11] * 4 + [10] * 6
+    assert sum(cost) <= 4800
+
+
+@pytest.mark.parametrize("failure", ["truncated", "wrong-time", "cancelled", "bad-stat"])
+def test_never_cache_unverified_original_black(tmp_path, monkeypatch, failure):
+    from test_contracts import make_source
+    from vibecut.core import proc
+
+    source = make_source(fps=F(30))
+    assert source.video.start_pts is not None
+    timing = AssetTiming(0, F(1, 120), F(0), F(30))
+    cache = Cache(tmp_path / "features")
+    stop = threading.Event()
+
+    def run(argv, *, cancel_event, timeout_s, stdout_file):
+        pts = source.video.start_pts + int(failure == "wrong-time")
+        record = f"frame:0    pts:{pts}    pts_time:0\n".encode()
+        for plane, value in [("Y", 16), ("U", 128), ("V", 128)]:
+            for key in ("MIN", "MAX"):
+                record += f"lavfi.signalstats.{plane}{key}={value}\n".encode()
+        if failure == "bad-stat":
+            record = record.replace(b"YMIN=16", b"YMIN=unknown")
+        if failure != "truncated":
+            stdout_file.write(record)
+        if failure == "cancelled":
+            stop.set()
+        return SimpleNamespace(cancelled=False, timed_out=False, returncode=0, stderr_tail=b"")
+
+    monkeypatch.setattr(proc, "run_bounded", run)
+    tools = SimpleNamespace(ffmpeg_argv=lambda *args: args)
+    read = signal_reader(source, SimpleNamespace(asset_id="proxy"), timing, tools, cache, lambda: "build",
+                         MeteringReport(), stop, time.monotonic() + 30)
+    with pytest.raises(ModelCancelledError if failure == "cancelled" else ExtractionError):
+        read(VIEW, 0, 1, original=True)
+    assert not list(cache.root.glob("*.json"))
