@@ -268,3 +268,61 @@ def test_invalid_hard_cut_list_cannot_change_a_held_direction(original, edited):
     assert continuous.clips[0].path.evaluate(when).yaw_deg == -15
     del camera["cuts"]
     assert SequencePlan.from_json(saved) == continuous
+
+
+def test_existing_report_stays_with_its_original_version_only(original, tmp_path):
+    import json
+    from vibecut.core.project import Project
+    from vibecut.render.static import StaticRenderConfig, render_config_identity
+
+    project = Project.create(tmp_path / "report")
+    first = "a" * 32
+    project.sequences[first] = recut_sequence(original, keep=[3])
+    project.save()
+    data = json.loads(project.path.read_bytes())
+    old = data["sequences"][first]
+    old["tracking"] = {
+        "algorithm": "template-follow-v1", "visible_samples": 1,
+        "observations": [{"time": "5", "yaw": -45, "pitch": 0, "confidence": 1, "status": "seed"}],
+    }
+    project.path.write_text(json.dumps(data), encoding="utf-8")
+
+    reopened = Project.load(project.path)
+    plan = reopened.sequences[first]
+    config = StaticRenderConfig(preview=True)
+    assert render_config_identity(config, plan) == render_config_identity(config, project.sequences[first])
+    second = "b" * 32
+    edited = recut_sequence(plan, trims=[(1, 1, 1)])
+    reopened.sequences[second] = edited
+    reopened.save()
+    records = json.loads(project.path.read_bytes())["sequences"]
+    assert records[first] == old
+    assert records[second] == edited.to_json()
+    latest = Project.load(project.path)
+    assert latest.sequences == reopened.sequences
+    latest.sequences[first] = edited
+    assert "tracking" not in latest.to_payload()["sequences"][first]
+
+
+@pytest.mark.parametrize("command", ["shots", "recut"])
+def test_unprintable_saved_duration_is_a_usage_error(original, tmp_path, monkeypatch, capsys, command):
+    import json
+    from vibecut import cli
+    from vibecut.core.project import Project
+
+    project = Project.create(tmp_path / "too-long")
+    project.sequences["a" * 32] = recut_sequence(original, keep=[2])
+    project.save()
+    data = json.loads(project.path.read_bytes())
+    draft = data["sequences"]["a" * 32]
+    draft["project_fps"] = "30/1"
+    clip = draft["clips"][0]
+    clip["cut_out_rel"] = clip["path"]["camera"]["keys"][-1][0] = "1e310"
+    project.path.write_text(json.dumps(data), encoding="utf-8")
+    snapshot = project.path.read_bytes()
+    output = tmp_path / "preview.mp4"
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    extra = [str(output), "--preview"] if command == "recut" else []
+    assert cli.main([command, str(project.path), "aaaaaaaa", *extra]) == 2
+    assert "时长" in capsys.readouterr().err
+    assert not output.exists() and project.path.read_bytes() == snapshot

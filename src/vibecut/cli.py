@@ -457,6 +457,13 @@ def _export_locked(args, project, tools) -> int:
     return _record_result(project, result, job_id)
 
 
+def _sequence_seconds(value: Fraction) -> str:
+    try:
+        return f"{float(value):.3f}s"
+    except OverflowError as exc:
+        raise ValueError("镜头时长超出显示范围，请检查工程中的时间和帧率") from exc
+
+
 def _cmd_shots(args):
     from vibecut.editing import resolve_sequence
 
@@ -479,7 +486,7 @@ def _cmd_shots(args):
         filename = f"  {Path(artifact).name!r}" if isinstance(artifact, str) and artifact else ""
         label = job_id if job_id.isalnum() else repr(job_id)
         audio = "保留声音" if plan.audio else "静音"
-        print(f"{label}  {status}  {len(plan.clips)} 段  {float(plan.duration_rel):.3f}s  "
+        print(f"{label}  {status}  {len(plan.clips)} 段  {_sequence_seconds(plan.duration_rel)}  "
               f"{plan.project_fps} fps  {plan.aspect}  {audio}{filename}")
         if args.job is None:
             continue
@@ -491,7 +498,7 @@ def _cmd_shots(args):
             source = project.sources.get(clip.source_id)
             name = f"{Path(source.path).name!r} " if source else ""
             print(f"  {number}  输出帧 [{start}, {stop})  共 {stop - start} 帧  "
-                  f"{float(start / plan.project_fps):.3f}s–{float(stop / plan.project_fps):.3f}s  "
+                  f"{_sequence_seconds(start / plan.project_fps)}–{_sequence_seconds(stop / plan.project_fps)}  "
                   f"原片 {name}{clip.source_id!r} "
                   f"[{clip.cut_in_rel}, {clip.cut_out_rel}) 秒  {origin}  "
                   f"起始 yaw {camera.yaw_deg:g}° pitch {camera.pitch_deg:g}° "
@@ -509,7 +516,7 @@ def _sequence_input(args, project):
         _, original = resolve_sequence(project.sequences, args.job)
         edited = recut_sequence(original, keep=args.keep, trims=args.trim)
         print(f"重剪计划  {len(original.clips)} 段 → {len(edited.clips)} 段  "
-              f"{float(original.duration_rel):.3f}s → {float(edited.duration_rel):.3f}s  "
+              f"{_sequence_seconds(original.duration_rel)} → {_sequence_seconds(edited.duration_rel)}  "
               f"{int(edited.duration_rel * edited.project_fps)} 帧  {edited.project_fps} fps  {edited.aspect}")
         return edited
 
