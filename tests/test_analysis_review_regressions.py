@@ -44,7 +44,7 @@ def test_motion_threshold_matches_cold_and_existing_rounded_cache(tmp_path, monk
     raw_features = (SampleFeatures(0, F(10), (), (0.0099999,) * 6),)
     monkeypatch.setattr(service, "compute_features", lambda *args: raw_features)
     monkeypatch.setattr(extract, "extract_gray_stream", lambda *args, **kwargs: nullcontext(((), 1, 1)))
-    source, asset, tools = NS(content_fingerprint="fp"), NS(path="synthetic", asset_id="proxy960"), NS(identity=lambda: "tool")
+    source, asset, tools = NS(content_fingerprint="fp"), NS(path="synthetic", asset_id="proxy960"), NS(identity=lambda *, timeout_s, cancel_event: "tool")
     sampling, config, cancel = plan_sampling(F(60), samples=3), service.AnalysisConfig(), threading.Event()
     cache = Cache(tmp_path)
     cold = service._cheap_features(source, asset, tools, cache, sampling, config, cancel, MeteringReport())
@@ -68,7 +68,7 @@ def test_cheap_features_are_cold_for_different_normalized_asset_ids(tmp_path,mon
         return nullcontext(((), 1, 1))
     monkeypatch.setattr(extract,"extract_gray_stream",gray)
     monkeypatch.setattr(service,"compute_features",lambda *args: ())
-    source, tools = NS(content_fingerprint="same-source"), NS(identity=lambda:"tool")
+    source, tools = NS(content_fingerprint="same-source"), NS(identity=lambda *, timeout_s, cancel_event: "tool")
     sampling, cache = plan_sampling(F(60),samples=3), Cache(tmp_path)
     for identity, expected in (("proxy960","miss"),("proxy960","hit"),("proxy480","miss"),("canonical","miss")):
         meter = MeteringReport()

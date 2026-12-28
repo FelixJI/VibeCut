@@ -36,7 +36,7 @@ def test_interrupted_gray_stream_closes_and_retries_without_partial_cache(tmp_pa
 
     inputs = (SimpleNamespace(content_fingerprint="synthetic"),
               SimpleNamespace(path="synthetic", asset_id="proxy"),
-              SimpleNamespace(identity=lambda: "test", ffmpeg_argv=lambda *a: a),
+              SimpleNamespace(identity=lambda *, timeout_s, cancel_event: "test", ffmpeg_argv=lambda *a: a),
               Cache(tmp_path), plan_sampling(Fraction(1), samples=1), service.AnalysisConfig(), cancel)
     monkeypatch.setattr(proc, "run_bounded", decode)
     expected = {"truncated": ExtractionError, "cancelled": ModelCancelledError, "consumer": OSError}
