@@ -53,23 +53,28 @@ def _parse_fps(text: str) -> Fraction:
 def _analysis_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("project", type=Path, help="工程目录或已有的 vibecut.project.json")
     parser.add_argument("input", type=Path, help="标准单目全景原片（SDR）")
-    parser.add_argument("--focus", required=True, help="中文重点描述（人物/风景/时长/排除项）")
-    parser.add_argument("--person-priority", action="store_true", help="人物优先")
-    parser.add_argument("--scenery-priority", action="store_true", help="风景优先")
-    parser.add_argument("--target-duration", type=_parse_time, default=None, metavar="SEC",
-                        help="目标总时长（秒，允许误差 ≤1s）")
-    parser.add_argument("--endpoint", default="http://127.0.0.1:1234",
-                        help="本地回环模型服务（仅 127.0.0.1/::1/localhost，禁止公网）")
-    parser.add_argument("--model", default=None, help="模型 ID（默认 qwen3.8-27b@q4_k_xl，探测核实）")
-    parser.add_argument("--samples", type=int, default=12, help="全片均匀采样点数（1..64）")
-    parser.add_argument("--projection", choices=["equirect"], default=None,
-                        help="确认输入为等距柱状投影时指定，缺少投影元数据时必填")
-    parser.add_argument("--max-requests", type=int, default=32, help="模型请求预算（含重试）")
-    parser.add_argument("--images-per-request", type=int, default=8, help="每次视觉请求的图片上限（1..8）")
-    parser.add_argument("--model-budget", type=float, default=900.0, help="模型探测及推理的累计时限（秒）")
-    parser.add_argument("--timeout", type=float, default=300.0, help="单次模型请求超时秒")
-    parser.add_argument("--allow-jit-load", action="store_true",
-                        help="模型未加载时允许首个推理请求触发 JIT 加载（需显式授权 GPU 窗口；默认拒绝无人值守加载）")
+    focus = parser.add_argument_group("剪辑重点与原片")
+    focus.add_argument("--focus", required=True, help="用中文描述要保留和排除的内容，可包含目标时长")
+    focus.add_argument("--projection", choices=["equirect"], default=None,
+                       help="确认是等距柱状全景时使用。缺少投影元数据时必填")
+    focus.add_argument("--person-priority", action="store_true", help="人物优先")
+    focus.add_argument("--scenery-priority", action="store_true", help="风景优先")
+    focus.add_argument("--target-duration", type=_parse_time, default=None, metavar="SEC",
+                       help="覆盖描述里的目标时长（秒），选片允许相差 1 秒")
+
+    model = parser.add_argument_group("本地视觉模型")
+    model.add_argument("--endpoint", default="http://127.0.0.1:1234",
+                       help="回环服务地址，默认 http://127.0.0.1:1234")
+    model.add_argument("--model", default=None, help="模型 ID（默认 qwen3.8-27b@q4_k_xl，探测核实）")
+    model.add_argument("--allow-jit-load", action="store_true",
+                       help="允许首次推理加载未就绪的模型，默认关闭")
+
+    budget = parser.add_argument_group("采样与请求预算")
+    budget.add_argument("--samples", type=int, default=12, help="全片均匀采样点数（1..64），默认 12")
+    budget.add_argument("--max-requests", type=int, default=32, help="模型请求总数上限（含重试），默认 32")
+    budget.add_argument("--images-per-request", type=int, default=8, help="每次请求的图片上限（1..8），默认 8")
+    budget.add_argument("--model-budget", type=float, default=900.0, help="模型探测与推理累计限时，默认 900 秒")
+    budget.add_argument("--timeout", type=float, default=300.0, help="单次模型请求限时，默认 300 秒")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -153,15 +158,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--json", action="store_true", help="stdout 输出完整 JSON 结果")
     p_an.add_argument("--out", type=Path, default=None,
                       help="把完整 JSON 写入一个新文件（原子写入，绝不覆盖已有文件）")
-    p_auto = sub.add_parser("autocut", help="从全景原片和中文重点直接生成可重剪的平面预览",
-                            epilog="示例  vibecut autocut ./trip panorama.mp4 draft.mp4 "
-                                   "--projection equirect --focus 风景优先，剪出12秒 --aspect 9:16")
+    p_auto = sub.add_parser(
+        "autocut", help="从全景原片和中文重点直接生成可重剪的平面预览",
+        usage="%(prog)s 工程 全景原片 预览.mp4 --focus 重点 [选项]",
+        description='vibecut autocut trip pano.mp4 draft.mp4 --projection equirect --focus "剪出12秒"\n\n'
+                    '先启动本地视觉模型。竖版加 --aspect 9:16。只生成预览，确认机位后再导出成片。',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    preview = p_auto.add_argument_group("平面预览")
     _analysis_arguments(p_auto)
     p_auto.add_argument("output", type=Path, help="新预览 .mp4，旁边同时保存同名 .analysis.json")
-    p_auto.add_argument("--aspect", choices=("16:9", "9:16"), default="16:9", help="预览画幅，默认 16:9")
-    p_auto.add_argument("--source-fps", action="store_true", help="按原片帧率预览，保留既有工程帧率设置")
-    p_auto.add_argument("--cpu", action="store_true", help="只用 CPU 预览")
-    p_auto.add_argument("--render-timeout", type=float, default=600.0, help="预览渲染限时秒")
+    preview.add_argument("--aspect", choices=("16:9", "9:16"), default="16:9", help="预览画幅，默认 16:9")
+    preview.add_argument("--source-fps", action="store_true", help="按原片帧率预览，保留既有工程帧率设置")
+    preview.add_argument("--cpu", action="store_true", help="只用 CPU 预览")
+    preview.add_argument("--render-timeout", type=float, default=600.0, help="预览渲染限时，默认 600 秒")
     p_auto.set_defaults(preview=True, accept_derived=False, unique_suffix=False, json=False)
     p_cast = sub.add_parser("cast-candidates", help="experiment: infer recurring subjects from local perspective images")
     p_cast.add_argument("manifest", type=Path, help="verified image and window manifest")
