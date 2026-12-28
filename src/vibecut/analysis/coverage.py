@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from fractions import Fraction
 
 from vibecut.analysis.plan import SelectionPlan
@@ -96,3 +97,34 @@ def coverage_report(mode: str, duration: Fraction, plan: SelectionPlan) -> dict:
     return {"stage": "coverage", "status": "complete" if complete else "partial",
             "mode": mode, "requested": wanted, "covered": len(seen), "missing": missing,
             "matches": matches, "message": message}
+
+
+def choose_coverage(mode: str, duration: Fraction, limit: int, offers):
+    """Pick distinct nonoverlapping cuts from the selector's equal-share offers.
+
+    Each offer consists of the retained anchor time, quality score and cut.
+    One shot gets at most one share of the target. A short take can always
+    yield time back to the ordinary duration allocator.
+    """
+    limit = min(limit, requested_count(mode))
+    # Weighted interval scheduling. For every prefix of cuts sorted by
+    # end time, keep its best path per (shot count, last third). Earlier
+    # thirds cannot recur as the timeline advances. With distinct moments,
+    # disjoint intervals alone prevent reusing the same sample.
+    ends = []
+    prefixes = [{(0, None): (Fraction(0), 0.0, ())}]
+    for t, score, cut in sorted(offers, key=lambda entry: entry[2][1]):
+        start, end = cut[:2]
+        part = moment_key(mode, t, duration) if mode == "thirds" else None
+        compatible = prefixes[bisect_right(ends, start)]
+        current = prefixes[-1].copy()
+        for (count, last), (seconds, quality, chosen) in compatible.items():
+            if count >= limit or (part is not None and part == last):
+                continue
+            key = count + 1, part
+            proposal = seconds + end - start, quality + score, chosen + (cut,)
+            if key not in current or proposal[:2] > current[key][:2]:
+                current[key] = proposal
+        ends.append(end)
+        prefixes.append(current)
+    return max(prefixes[-1].values(), key=lambda row: (len(row[2]), row[0], row[1]))[2]

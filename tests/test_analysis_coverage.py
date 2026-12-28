@@ -84,3 +84,31 @@ def test_two_references_in_one_segment_do_not_make_two_shots():
     plan = SelectionPlan("short", (shot("a", 0, 4, 1, 3),), F(8), F(4))
     assert coverage_report("2", F(5), plan)["covered"] == 1
     assert coverage_report("thirds", F(5), plan)["covered"] == 1
+
+
+def test_sharing_time_selects_distinct_shots_before_filling_the_remaining_duration():
+    from vibecut.analysis.coverage import choose_coverage
+
+    # A single excellent wide window overlaps both of the shorter cuts.
+    # Each alternative has already been checked against the sample it cites.
+    offers = [
+        (F(8), 0.99, (F(6), F(12), "wide")),
+        (F(6), 0.80, (F(4), F(8), "start")),
+        (F(10), 0.60, (F(8), F(12), "middle")),
+        (F(10), 0.85, (F(8), F(12), "clear middle")),
+        (F(22), 0.90, (F(20), F(24), "end")),
+    ]
+    selected = choose_coverage("thirds", F(24), 3, offers)
+    assert [row[2] for row in selected] == ["start", "clear middle", "end"]
+    assert len(choose_coverage("4", F(24), 4, offers)) == 3
+    assert not choose_coverage("thirds", F(24), 0, offers)
+
+
+def test_two_moments_can_be_in_the_same_third_but_cannot_make_two_thirds():
+    from vibecut.analysis.coverage import choose_coverage
+
+    offers = [(F(n), 0.8, (F(n - 1), F(n + 1))) for n in [2, 4, 6, 27]]
+    assert len(choose_coverage("thirds", F(30), 3, offers)) == 2
+    assert len(choose_coverage("4", F(30), 4, offers)) == 4
+    assert len(choose_coverage("4", F(30), 2, offers)) == 2
+    assert not choose_coverage("4", F(30), 4, [])
