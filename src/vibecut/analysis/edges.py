@@ -8,11 +8,12 @@ for the subject. Neither the source nor any saved edit is changed.
 from __future__ import annotations
 
 import math
+import os
 import tempfile
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from fractions import Fraction
-from pathlib import Path
 from subprocess import TimeoutExpired
 
 from vibecut.analysis.cachekeys import cheap_features_key
@@ -28,8 +29,8 @@ _MAX_FRAMES = 4800
 _MAX_WINDOW_FRAMES = 960
 _SIZE = 160
 _KIND = "local-view-edges-v3"
-_KINDS = {None: (_KIND, "BD?"), "black": ("source-view-black-v2", "B?"),
-          "detail": ("source-view-detail-v1", "D?")}
+_KINDS = {None: (_KIND, "BD?"), "black": ("source-view-black-v3", "B?"),
+          "detail": ("source-view-detail-v2", "D?")}
 
 
 def _bounds(signal, left, right, anchor, sustained, minimum):
@@ -207,7 +208,7 @@ def _source_states(fh, begin, step, count, remaining, proof):
     return "".join(states)
 
 
-def _decode(tools, path, timing, view, first, stop, remaining, cancel_event, source_index, proof):
+def _decode(tools, path, timing, view, first, stop, remaining, cancel_event, source_index, proof, original):
     from vibecut.core.proc import ProcessError, run_bounded
 
     tb = timing.time_base
@@ -239,13 +240,15 @@ def _decode(tools, path, timing, view, first, stop, remaining, cancel_event, sou
     seek = max(0, math.floor(begin * tb - timing.timeline_origin) - 1)
     argv = tools.ffmpeg_argv(
         "-xerror", "-err_detect", "explode", "-copyts", *(("-ss", str(seek)) if seek else ()), "-noautorotate",
-        "-i", str(path), "-map", stream, "-an", "-vf", vf, "-frames:v", str(stop - first),
+        "-i", "fd:" if original is not None else str(path), "-map", stream, "-an",
+        "-vf", vf, "-frames:v", str(stop - first),
         "-fps_mode", "passthrough", *output,
     )
     frame_size = _SIZE * _SIZE * 3 // 2
     with tempfile.TemporaryFile() as fh:
         try:
-            res = run_bounded(argv, cancel_event=cancel_event, timeout_s=remaining(), stdout_file=fh)
+            res = run_bounded(argv, cancel_event=cancel_event, timeout_s=remaining(),
+                              stdin_file=original, stdout_file=fh)
         except (ProcessError, TimeoutExpired, OSError) as exc:
             remaining()
             raise ExtractionError(f"local view extraction failed: {exc}") from exc
@@ -267,17 +270,17 @@ def _decode(tools, path, timing, view, first, stop, remaining, cancel_event, sou
         return "".join(states)
 
 
-def _source_stamp(path):
-    # A -> B while decoding -> A again can escape the final content
-    # check. Treat a change during this read as a veto, never as proof
-    # of matching content. Nothing here becomes a persistent cache key.
-    info = Path(path).stat()
-    return info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino
+def _source_stamp(stream):
+    # A change can veto publication. This does not establish content
+    # equality or become part of the persistent cache key.
+    info = os.fstat(stream.fileno())
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def publish_source_checks(pending, source, cache, cancel_event):
     """Publish only after the analysis service revalidates the original."""
-    current = _source_stamp(source.path)
+    with open(source.path, "rb") as original:
+        current = _source_stamp(original)
     if any(before != current for before, _ in pending.values()):
         raise SourceUnavailableError("source changed during local checks", code="source-changed")
     for key, (_, meta) in pending.items():
@@ -339,8 +342,11 @@ def signal_reader(source, asset, timing, tools, cache, probe_tools, metering, ca
                 return states
 
         counters[counter + "_miss"] += 1
-        stamp = _source_stamp(path) if proof else None
-        states = _decode(tools, path, grid, view, first, stop, remaining, cancel_event, stream, proof)
+        # Give FFmpeg the same open file we checked. The fd protocol
+        # keeps input seeking on a regular file even if the name is moved.
+        with open(path, "rb") if proof else nullcontext() as original:
+            stamp = _source_stamp(original) if proof else None
+            states = _decode(tools, path, grid, view, first, stop, remaining, cancel_event, stream, proof, original)
         remaining()
         counters["edge_frames_decoded"] += len(states)
         meta = {"kind": kind, "sample": sample, "states": states}

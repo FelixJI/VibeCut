@@ -169,7 +169,7 @@ def test_failed_local_check_never_publishes_partial_states(tmp_path, monkeypatch
     cache = Cache(tmp_path / "features")
     files = []
 
-    def run(argv, *, cancel_event, timeout_s, stdout_file):
+    def run(argv, *, cancel_event, timeout_s, stdout_file, stdin_file):
         assert cancel_event is event and 0 < timeout_s <= 30
         if failure == "expired":
             pytest.fail("already expired")
@@ -204,7 +204,7 @@ def test_dim_grey_and_tinted_edges_are_not_empty(tmp_path, monkeypatch):
               bytes([16]) * area + bytes([127]) * (area // 4) + bytes([129]) * (area // 4),
               bytes([14, 22]) * (area // 2) + neutral]
 
-    def run(argv, *, cancel_event, timeout_s, stdout_file):
+    def run(argv, *, cancel_event, timeout_s, stdout_file, stdin_file):
         stdout_file.write(b"".join(frames))
         return SimpleNamespace(cancelled=False, timed_out=False, returncode=0, stderr_tail=b"")
 
@@ -400,7 +400,7 @@ def test_never_cache_unverified_original_black(tmp_path, monkeypatch, failure):
     cache = Cache(tmp_path / "features")
     stop = threading.Event()
 
-    def run(argv, *, cancel_event, timeout_s, stdout_file):
+    def run(argv, *, cancel_event, timeout_s, stdout_file, stdin_file):
         pts = source.video.start_pts + int(failure == "wrong-time")
         record = f"frame:0    pts:{pts}    pts_time:0\n".encode()
         for plane, value in [("Y", 16), ("U", 128), ("V", 128)]:
@@ -463,3 +463,43 @@ def test_extra_display_time_cannot_hide_a_picture_after_the_anchor():
         return "D" * 121 + "B" * 119
 
     assert refine_edges((SHOT,), [IMAGE], PLAN, F(30), F(1), read) == (SHOT,)
+
+
+@requires_ffmpeg
+def test_original_proof_reads_the_open_picture_even_if_the_path_is_replaced(tools, tmp_path, monkeypatch):
+    from vibecut.core import proc
+    from vibecut.media.probe import probe_source
+
+    rate = F(4)
+    bars = (bytes(16) + bytes([235]) * 16) * 10 * 160
+    raw = _encode_gray_video(tools, tmp_path / "a.mp4", [bars] * 8, 320, 160, rate)
+    other = _encode_gray_video(tools, tmp_path / "b.mp4", [bytes(len(bars))] * 8, 320, 160, rate)
+    saved = tmp_path / "parked.mp4"
+    source = probe_source(raw, tools, declared_projection="equirect")
+    real = proc.run_bounded
+    calls = []
+
+    def during_read(argv, **kwargs):
+        # Swap the name only during FFmpeg. Afterwards, any check of A
+        # by name sees the original file and its original contents again.
+        calls.append(True)
+        try:
+            raw.rename(saved)
+        except PermissionError:
+            # On Windows an active reader can deny the rename altogether.
+            return real(argv, **kwargs)
+        try:
+            other.rename(raw)
+            try:
+                return real(argv, **kwargs)
+            finally:
+                raw.rename(other)
+        finally:
+            saved.rename(raw)
+
+    monkeypatch.setattr(proc, "run_bounded", during_read)
+    read = signal_reader(source, SimpleNamespace(asset_id="proxy"), None, tools, Cache(tmp_path / "features"),
+                         lambda: "build", MeteringReport(), threading.Event(), time.monotonic() + 30, pending={})
+    assert read(VIEW, 2, 6, proof="black") == "????"
+    assert read(VIEW, 2, 6, proof="detail") == "DDDD"
+    assert len(calls) == 2

@@ -296,6 +296,8 @@ def analyze(
         if pending_source_checks:
             from vibecut.analysis.edges import publish_source_checks
             publish_source_checks(pending_source_checks, source, cache, cancel_event)
+            if cancel_event.is_set():
+                raise ModelCancelledError("cancelled while publishing local source checks", stage="shot-edges")
         diagnostics.extend(select_diagnostics)
         plan_status = plan.status if plan is not None else None
         status = "partial" if partial_reason or any(d["code"] == "budget-exceeded" for d in select_diagnostics) else "succeeded"

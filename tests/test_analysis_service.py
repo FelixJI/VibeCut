@@ -660,7 +660,7 @@ def test_cancel_during_proxy_preparation_is_not_reported_as_failure(tmp_path, mo
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("interrupt", ["changed", "restored", "cancel"])
+@pytest.mark.parametrize("interrupt", ["changed", "restored", "cancel", "publish"])
 def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monkeypatch, interrupt):
     from conftest import _encode_gray_video
     from vibecut.analysis import service
@@ -687,7 +687,7 @@ def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monke
 
     def substitute(*args, **kwargs):
         result = observe(*args, **kwargs)
-        if interrupt != "cancel":
+        if interrupt in ("changed", "restored"):
             copyfile(other, raw)
         return result
 
@@ -699,20 +699,32 @@ def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monke
             raw.write_bytes(original)
         return result
 
+    publish = cache.put_atomic
+
+    def during_publish(key, meta, *args, **kwargs):
+        if interrupt == "publish" and meta["kind"].startswith("source-view-detail-"):
+            cancel.set()
+        return publish(key, meta, *args, **kwargs)
+
     with monkeypatch.context() as patch:
+        patch.setattr(cache, "put_atomic", during_publish)
         patch.setattr(service, "_observe", substitute)
         patch.setattr(service, "_select", after_selection)
         rejected = analyze(*args, transport=transport, cancel_event=cancel)
     if interrupt == "changed":
         raw.write_bytes(original)
-    assert rejected.status == ("cancelled" if interrupt == "cancel" else "failed")
+    stopping = interrupt in ("cancel", "publish")
+    assert cancel.is_set() == stopping
+    assert rejected.status == ("cancelled" if stopping else "failed")
     assert rejected.plan is None
-    if interrupt != "cancel":
+    if not stopping:
         assert rejected.diagnostics[0]["code"] == "source-changed"
 
     retry = analyze(*args, transport=transport)
     assert retry.status == "succeeded" and retry.metering.cache["observation_batches_hit"] == 4
-    assert retry.metering.cache["edge_source_hit"] == 0
+    # A complete, already verified entry committed during cancellation can be reused.
+    if interrupt != "publish":
+        assert retry.metering.cache["edge_source_hit"] == 0
     assert (retry.candidates[-1].start_rel, retry.candidates[-1].end_rel) == (11, 15)
     hot = analyze(*args, transport=transport)
     assert hot.candidates == retry.candidates and hot.metering.cache["edge_frames_decoded"] == 0
