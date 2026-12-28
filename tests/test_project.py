@@ -414,6 +414,24 @@ def test_lockfile_created_next_to_project(tmp_path):
         assert p.lock_path.exists()
 
 
+@pytest.mark.parametrize("before", [b"", b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00"], ids=["empty", "media"])
+def test_project_lock_preserves_existing_file_on_save_and_conflict(tmp_path, before):
+    project = Project.create(tmp_path)
+    project.lock_path.write_bytes(before)
+    project.save()
+    assert project.lock_path.read_bytes() == before
+
+    stale = Project.load(project.path)
+    with project.exclusive_lock(timeout_s=0):
+        assert project.save() == 2
+    with pytest.raises(StaleRevisionError):
+        stale.save()
+    assert project.lock_path.read_bytes() == before
+    with Project.load(project.path).exclusive_lock(timeout_s=0):
+        pass
+    assert project.lock_path.read_bytes() == before
+
+
 def test_job_owner_can_save_without_relocking(tmp_path):
     p = make_project(tmp_path)
     with p.exclusive_lock(timeout_s=0):
