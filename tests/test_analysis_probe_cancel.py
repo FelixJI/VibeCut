@@ -69,7 +69,8 @@ def test_asset_probe_aborts_blocked_child_and_cleans_temp(tmp_path,monkeypatch,p
             assert kwargs["cancel_event"] is cancel
             if phase == "packets":
                 # Isolate the packet-process deadline from unrelated Python metadata startup.
-                return NS(returncode=0,cancelled=False,timed_out=False,stderr_tail=b"",stdout_tail=json.dumps(metadata).encode())
+                return NS(returncode=0, cancelled=False, timed_out=False, pipes_drained=True,
+                          stderr_tail=b"", stdout_tail=json.dumps(metadata).encode())
             return run_bounded(argv,**kwargs)
     start = time.monotonic()
     with pytest.raises(ModelCancelledError if mode == "cancel" else ExtractionError) as raised:

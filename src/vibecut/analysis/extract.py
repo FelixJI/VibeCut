@@ -96,7 +96,7 @@ def probe_asset_timing(tools, media_path, *, expected_fps, expected_frames, canc
     """Check normalized geometry and packet timing without decoding the full panorama."""
     from vibecut.media.probe import (
         _probe_rendered_video, _video_packet_pts, _verify_cfr, ArtifactValidationError, ProbeError, UnsupportedSourceError,
-        ProbeCancelledError, ProbeTimeoutError,
+        ProbeCancelledError, ProbeIncompleteError, ProbeTimeoutError,
     )
     deadline = time.monotonic() + timeout_s
     def remaining():
@@ -137,6 +137,8 @@ def probe_asset_timing(tools, media_path, *, expected_fps, expected_frames, canc
         raise ModelCancelledError("analysis asset timing probe cancelled", stage="asset-timing") from exc
     except ProbeTimeoutError as exc:
         raise ExtractionError("analysis asset timing probe timed out", stage="asset-timing", code="timeout") from exc
+    except ProbeIncompleteError as exc:
+        raise ExtractionError(str(exc), stage="asset-geometry") from exc
     except (ProbeError, UnsupportedSourceError, KeyError, ValueError, ZeroDivisionError) as exc:
         raise ExtractionError("cannot verify analysis asset displayed timing") from exc
 

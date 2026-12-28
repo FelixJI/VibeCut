@@ -505,3 +505,88 @@ def test_hevc_large_margin_requires_complete_header_evidence(tools, tmp_path, mo
         monkeypatch.setattr(probe, "run_bounded", lambda *a, **kw: failure)
         with pytest.raises(error):
             probe.probe_display_transform(src, tools, 0, timeout_s=10, cancel_event=None)
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("coding", ["fake-interlaced", "tff", "bff", "crop"])
+def test_avc_bottom_margin_uses_the_encoded_row_height(tools, tmp_path, coding):
+    from vibecut.analysis.errors import ExtractionError
+    from vibecut.analysis.extract import probe_asset_timing
+
+    # The fake-interlaced picture and the cropped progressive picture
+    # both report progressive, coded 720x384, displayed 712x356.
+    cropped = coding == "crop"
+    raw = make_marker_equirect(tools, tmp_path / "input.mp4", width=720 if cropped else 712,
+                                height=384 if cropped else 356, yaw_deg=90, pitch_deg=0,
+                                span_deg=12, frames=4, fps=F(4))
+    src = tmp_path / "panorama.mp4"
+    options = (["-c:v", "copy", "-bsf:v", "h264_metadata=crop_right=8:crop_bottom=28"]
+               if cropped else ["-c:v", "libx264", "-x264-params", f"{coding}=1"])
+    result = run_ffmpeg(tools, ["-i", str(raw), *options, str(src)])
+    assert result.returncode == 0, result.stderr
+
+    if cropped:
+        with pytest.raises(UnsupportedSourceError, match="crop"):
+            probe_source(src, tools, declared_projection="equirect")
+        with pytest.raises(ExtractionError) as failure:
+            probe_asset_timing(tools, src, expected_fps=F(4), expected_frames=4)
+        assert failure.value.stage == "asset-geometry"
+        return
+
+    source = probe_source(src, tools, declared_projection="equirect")
+    assert (source.video.width, source.video.height) == (712, 356)
+    timing = probe_asset_timing(tools, src, expected_fps=F(4), expected_frames=4)
+    assert timing.first_pts == 0
+    frames = decode_gray_frames(tools, src, 712, 356)
+    assert len(frames) == 4 and all(f[178 * 712 + 534] > 160 for f in frames)
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("where", ["source", "master", "cached-output"])
+def test_incomplete_display_probe_cannot_approve_media(tools, tmp_path, monkeypatch, where):
+    from dataclasses import replace
+
+    from vibecut.analysis.errors import ExtractionError
+    from vibecut.analysis.extract import probe_asset_timing
+
+    src = _marker(tools, tmp_path / "source.mp4", 90, 35)
+    run = type(tools).run
+
+    def incomplete(self, argv, **kwargs):
+        result = run(self, argv, **kwargs)
+        if "-show_frames" in argv and (where != "cached-output" or "-show_format" in argv):
+            assert result.returncode == 0 and result.stdout_tail and not result.stderr_tail
+            return replace(result, pipes_drained=False)
+        return result
+
+    if where == "source":
+        monkeypatch.setattr(type(tools), "run", incomplete)
+        with pytest.raises(probe.ProbeError, match="incomplete"):
+            probe_source(src, tools, declared_projection="equirect")
+        return
+    if where == "master":
+        monkeypatch.setattr(type(tools), "run", incomplete)
+        with pytest.raises(ExtractionError, match="incomplete"):
+            probe_asset_timing(tools, src, expected_fps=F(2), expected_frames=2)
+        return
+
+    source = probe_source(src, tools, declared_projection="equirect")
+    plan = SequencePlan((_shot(source),), F(2), audio=False)
+    cfg = StaticRenderConfig(out_width=160, out_height=90, preview=True, backend="cpu")
+    cache = Cache(tmp_path / "cache")
+
+    def preview(name):
+        return render_sequence(plan, {source.source_id: source}, tools, name, cfg, cache=cache)
+
+    first = preview(tmp_path / "first.mp4")
+    assert first.status == "succeeded", first.error
+    dest = tmp_path / "retry.mp4"
+    with monkeypatch.context() as active:
+        active.setattr(type(tools), "run", incomplete)
+        hit = preview(dest)
+    assert hit.status == "failed" and "incomplete" in hit.error
+    assert "cache-hit" in dict(hit.events)
+    assert not dest.exists() and cache.has(first.cache_key)
+    retry = preview(dest)
+    assert retry.status == "succeeded" and "cache-hit" in dict(retry.events)
+    _assert_marker(tools, dest, 160, 90, 2)

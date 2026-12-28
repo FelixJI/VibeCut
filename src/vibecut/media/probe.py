@@ -59,6 +59,10 @@ class ProbeTimeoutError(ProbeError):
     pass
 
 
+class ProbeIncompleteError(ProbeError):
+    """Inconclusive metadata, with a path-free explanation for analysis reports."""
+
+
 def _check_probe_cancel(cancel_event):
     if cancel_event is not None and cancel_event.is_set():
         raise ProbeCancelledError("ffprobe cancelled")
@@ -115,7 +119,9 @@ def _ffprobe_json(tools: FFmpegTools, path: Path, argv_extra: list[str], *, time
         raise ProbeCancelledError("ffprobe metadata cancelled")
     if res.timed_out:
         raise ProbeTimeoutError("ffprobe metadata timed out")
-    if res.returncode != 0 or res.timed_out or res.cancelled or res.stderr_tail.strip():
+    if not res.pipes_drained:
+        raise ProbeIncompleteError("ffprobe metadata incomplete。未能读完媒体探测结果，请重试")
+    if res.returncode != 0 or res.stderr_tail.strip():
         tail = res.stderr_tail.decode("utf-8", "replace")[-500:].strip()
         raise ProbeError(f"ffprobe failed for {path.name} (rc={res.returncode}): {tail}")
     try:
@@ -505,15 +511,16 @@ _DISPLAY_SIDE_FIELDS = "side_data_type,displaymatrix,rotation," + ",".join(_CROP
 _DISPLAY_FRAME_FIELDS = "stream_index,width,height,sample_aspect_ratio," + ",".join(_CROP_FIELDS)
 
 
-def _hevc_tree_size(path: Path, tools: FFmpegTools, index: int, deadline: float,
-                    cancel_event: Optional[threading.Event]) -> int:
-    """Resolve an ambiguous right/bottom margin from the selected HEVC SPS."""
+def _sps_block_size(path: Path, tools: FFmpegTools, index: int, codec: str, deadline: float,
+                    cancel_event: Optional[threading.Event]) -> tuple[int, int]:
+    """Resolve ambiguous encoder padding using the selected stream's SPS."""
+    label = "HEVC" if codec == "hevc" else "H.264"
     _check_probe_cancel(cancel_event)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise ProbeTimeoutError("HEVC header probe timed out")
-    # ffprobe has no CTU field. Copy one packet to the null muxer and read
-    # only the two named syntax elements emitted by FFmpeg's header filter.
+        raise ProbeTimeoutError(f"{label} header probe timed out")
+    # Copy a single packet to the null muxer. The reported field order
+    # cannot tell us how many rows the encoder must allocate.
     # Encoder SEI can make the trace large. Never trust a truncated tail.
     limit = 1024 * 1024
     argv = tools.ffmpeg_argv(
@@ -525,19 +532,19 @@ def _hevc_tree_size(path: Path, tools: FFmpegTools, index: int, deadline: float,
         res = run_bounded(argv, timeout_s=remaining, cancel_event=cancel_event, tail_limit=limit)
     except subprocess.TimeoutExpired as exc:
         _check_probe_cancel(cancel_event)
-        raise ProbeTimeoutError("HEVC header probe timed out") from exc
+        raise ProbeTimeoutError(f"{label} header probe timed out") from exc
     except (ProcessError, OSError) as exc:
         _check_probe_cancel(cancel_event)
-        raise ProbeError(f"HEVC header probe failed: {exc}") from exc
+        raise ProbeError(f"{label} header probe failed: {exc}") from exc
     _check_probe_cancel(cancel_event)
     if res.cancelled:
-        raise ProbeCancelledError("HEVC header probe cancelled")
+        raise ProbeCancelledError(f"{label} header probe cancelled")
     if res.timed_out or time.monotonic() >= deadline:
-        raise ProbeTimeoutError("HEVC header probe timed out")
+        raise ProbeTimeoutError(f"{label} header probe timed out")
     trace = res.stderr_tail
-    error = "cannot verify HEVC padding。请使用支持 trace_headers 的 FFmpeg 或导出无裁切的全景"
+    error = f"cannot verify {label} padding。请使用支持 trace_headers 的 FFmpeg 或导出无裁切的全景"
     if res.returncode != 0 or not res.pipes_drained or len(trace) >= limit:
-        raise ProbeError(error)
+        raise ProbeIncompleteError(error)
 
     prefix = rb"^\[trace_headers @ (?:0x)?[0-9a-fA-F]+\] \[info\] "
     count = len(re.findall(prefix + rb"Sequence Parameter Set\r?$", trace, re.M))
@@ -545,14 +552,22 @@ def _hevc_tree_size(path: Path, tools: FFmpegTools, index: int, deadline: float,
     def field(name: bytes) -> int:
         values = re.findall(prefix + rb"\d+ +" + name + rb" +[01]+ = (\d)\r?$", trace, re.M)
         if len(values) != count or len(set(values)) != 1:
-            raise ProbeError(error)
+            raise ProbeIncompleteError(error)
         return int(values[0])
+
+    if codec == "h264":
+        # Even progressive pictures can use SPS map units two macroblocks
+        # high (e.g. x264 fake-interlaced).
+        frames_only = field(b"frame_mbs_only_flag")
+        if frames_only not in (0, 1):
+            raise ProbeIncompleteError(error)
+        return 16, 16 * (2 - frames_only)
 
     log2 = (3 + field(b"log2_min_luma_coding_block_size_minus3")
             + field(b"log2_diff_max_min_luma_coding_block_size"))
     if not 4 <= log2 <= 6:
-        raise ProbeError(error)
-    return 1 << log2
+        raise ProbeIncompleteError(error)
+    return 1 << log2, 1 << log2
 
 
 def _check_coded_window(stream: dict[str, Any], frames: list[dict[str, Any]], *,
@@ -569,21 +584,17 @@ def _check_coded_window(stream: dict[str, Any], frames: list[dict[str, Any]], *,
                 and 0 <= coded_h - height <= (-height) % block_h)
 
     message = "unsupported display crop: need all original pixels。请先导出无偏移、无裁切的完整画面"
-    if stream.get("codec_name") == "hevc":
-        # A margin within the next 16-pixel boundary is safe for every
-        # HEVC CTU size. Only the ambiguous middle case needs an SPS.
-        if not fits(64, 64):
+    if not fits(16, 16):
+        # AVC map units are 16x16 or 16x32. HEVC coding trees are square
+        # with sides 16, 32 or 64. Only the middle case needs an SPS.
+        codec = stream.get("codec_name")
+        if not ((codec == "h264" and fits(16, 32)) or (codec == "hevc" and fits(64, 64))):
             raise UnsupportedSourceError(message)
-        if not fits(16, 16):
-            index = stream.get("index")
-            if type(index) is not int or index < 0:
-                raise ProbeError("cannot select HEVC stream")
-            block = _hevc_tree_size(path, tools, index, deadline, cancel_event)
-            if not fits(block, block):
-                raise UnsupportedSourceError(message)
-    else:
-        interlaced = stream.get("field_order") in ("tt", "bb", "tb", "bt")
-        if not fits(16, 32 if interlaced else 16):
+        index = stream.get("index")
+        if type(index) is not int or index < 0:
+            raise ProbeError("cannot select video stream for padding check")
+        block = _sps_block_size(path, tools, index, codec, deadline, cancel_event)
+        if not fits(*block):
             raise UnsupportedSourceError(message)
     for frame in frames:
         if not all(type(frame.get(k)) is int and frame[k] > 0 for k in ("width", "height")):
@@ -662,7 +673,7 @@ def probe_display_transform(path: Path, tools: FFmpegTools, index: int, *, timeo
     report = _ffprobe_json(tools, path, [
         "-apply_cropping", "0", "-select_streams", str(index), "-read_intervals", "%+#1",
         "-show_streams", "-show_frames",
-        "-show_entries", "stream=index,codec_type,codec_name,field_order,width,height,coded_width,coded_height,"
+        "-show_entries", "stream=index,codec_type,codec_name,width,height,coded_width,coded_height,"
                          "sample_aspect_ratio:stream_tags=rotate"
                          f":stream_side_data={_DISPLAY_SIDE_FIELDS}"
                          f":frame={_DISPLAY_FRAME_FIELDS}:frame_side_data={_DISPLAY_SIDE_FIELDS}",
@@ -722,7 +733,9 @@ def _probe_rendered_video(
     frames = [f for f in probe.get("frames", []) if f.get("stream_index") == v.get("index")]
     if not frames:
         # An inconclusive probe is not proof of a corrupt cache entry.
-        raise ProbeError("cannot verify output frame display geometry")
+        raise ProbeIncompleteError(
+            "cannot verify output frame display geometry。起始包未得到视频画面，请使用开头可解码的文件"
+        )
     try:
         if any(_display_axes(item) not in (None, (65536, 65536)) for item in [v, *frames]):
             raise ArtifactValidationError("output carries an unapplied display transform")
