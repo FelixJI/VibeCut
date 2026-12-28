@@ -167,3 +167,70 @@ def test_reopen_refuses_unrecognised_edits_in_one_of_several_shots(original, tmp
     with pytest.raises(ProjectFormatError):
         Project.load(project.path)
     assert project.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("clips", [["bad"], [[]], "bad", {"shot": {}}])
+def test_invalid_legacy_shots_fail_before_registration(tmp_path, monkeypatch, capsys, clips):
+    import json
+    from vibecut import cli
+    from vibecut.core.project import Project
+
+    project = Project.create(tmp_path / "project")
+    project.save()
+    before = project.path.read_bytes()
+    draft = tmp_path / "shots.json"
+    output = tmp_path / "preview.mp4"
+    draft.write_text(json.dumps(dict(schema_version=1, clips=clips, project_fps="30/1",
+                                     aspect="16:9", audio=False)), encoding="utf-8")
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    assert cli.main(["render-sequence", str(project.path), str(draft), str(output), "--preview"]) == 2
+    assert capsys.readouterr().err and not output.exists()
+    assert project.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("on_sequence", [True, False])
+def test_legacy_project_cannot_silently_discard_misplaced_frame_edits(original, tmp_path, on_sequence):
+    import json
+    from vibecut.core.project import Project, ProjectFormatError
+
+    project = Project.create(tmp_path / "project")
+    project.sequences["a" * 32] = recut_sequence(original, keep=[1], trims=[(1, 1, 1)])
+    project.save()
+    saved = json.loads(project.path.read_text(encoding="utf-8"))
+    plan = saved["sequences"]["a" * 32]
+    plan["schema_version"] = 1
+    shot = plan["clips"][0]
+    bounds = shot.pop("sampling_window")
+    if on_sequence:
+        plan["sampling_window"] = bounds
+    else:
+        shot["sampling_window_v3"] = bounds
+    project.path.write_text(json.dumps(saved), encoding="utf-8")
+    before = project.path.read_bytes()
+    with pytest.raises(ProjectFormatError):
+        Project.load(project.path)
+    assert project.path.read_bytes() == before
+
+
+def test_legacy_default_audio_and_tracking_report_remain_readable(original):
+    legacy = original.to_json()
+    legacy.pop("audio")
+    legacy["tracking"] = {"observations": [], "visible_samples": 0}
+    restored = SequencePlan.from_json(legacy)
+    assert restored.audio and restored.clips == original.clips
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_invalid_hard_cut_list_cannot_change_a_held_direction(original, edited):
+    plan = recut_sequence(original, trims=[(1, 1, 1)]) if edited else original
+    saved = plan.to_json()
+    when = F(2) + 5 / plan.project_fps
+    assert SequencePlan.from_json(saved).clips[0].path.evaluate(when).yaw_deg == -45
+    camera = saved["clips"][0]["path"]
+    camera["cuts"] = {}
+    with pytest.raises(ValueError):
+        SequencePlan.from_json(saved)
+    camera["cuts"] = []
+    continuous = SequencePlan.from_json(saved)
+    assert continuous.clips[0].path.evaluate(when).yaw_deg == -15
+    del camera["cuts"]
+    assert SequencePlan.from_json(saved) == continuous

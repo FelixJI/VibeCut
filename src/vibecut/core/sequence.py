@@ -65,8 +65,10 @@ class BoundCameraPath:
 
     @classmethod
     def from_json(cls, d):
+        cuts = d.get("cuts", []) if isinstance(d, dict) else None
+        _check(isinstance(cuts, list), "camera cuts must be a list of times")
         return cls(d["asset_id"], d["aspect"], CameraPath.from_json(d["camera"]),
-                   tuple(parse_frac(t) for t in d.get("cuts", [])), d["geometry_revision"], d["schema_version"])
+                   tuple(parse_frac(t) for t in cuts), d["geometry_revision"], d["schema_version"])
 
 
 @dataclass(frozen=True)
@@ -172,13 +174,18 @@ class SequencePlan:
 
     @classmethod
     def from_json(cls, d):
-        if d["schema_version"] == 2:
-            _check(set(d) == {"schema_version", "clips", "project_fps", "aspect", "audio"}
-                   and isinstance(d["clips"], list), "unsupported or incomplete edited sequence")
-            fields = {"source_id", "cut_in_rel", "cut_out_rel", "path", "sampling_window"}
-            _check(all(isinstance(c, dict) and set(c) == fields for c in d["clips"]),
-                   "unsupported or incomplete shot edit")
+        _check(isinstance(d, dict) and isinstance(d.get("clips"), list), "sequence clips must be a list")
+        required = {"schema_version", "clips", "project_fps", "aspect"}
+        fields = {"source_id", "cut_in_rel", "cut_out_rel", "path"}
+        if d.get("schema_version") == 2:
+            _check(set(d) == required | {"audio"}, "unsupported or incomplete edited sequence")
+            fields.add("sampling_window")
         else:
-            _check(all("sampling_window" not in c for c in d["clips"]), "frame edits require sequence v2")
+            # v1 allows the optional track-subject report and defaults audio
+            # to True. A misplaced or renamed frame edit must not disappear.
+            _check(required <= set(d) <= required | {"audio", "tracking"},
+                   "unsupported or incomplete legacy sequence")
+        _check(all(isinstance(c, dict) and set(c) == fields for c in d["clips"]),
+               "unsupported or incomplete sequence shot")
         return cls(tuple(SequenceClip.from_json(c) for c in d["clips"]), parse_frac(d["project_fps"]),
                    d["aspect"], d.get("audio", True), d["schema_version"])
