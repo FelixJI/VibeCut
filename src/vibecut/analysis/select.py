@@ -86,6 +86,22 @@ def _merge_selected(items):
     return groups
 
 
+def _playable_seconds(cuts, rate, fps):
+    """Sum complete output frames, or reject a mixed/unplayable timeline."""
+    duration = Fraction(0)
+    for start, end, times in cuts:
+        window = fit_frame_window(start, end, fps, times, rate)
+        if window is None:
+            return None
+        duration += window[1] - window[0]
+    return duration
+
+
+def plan_duration_at(plan: SelectionPlan, rate: Fraction, fps: Fraction) -> Fraction | None:
+    cuts = ((s.cut_in_rel, s.cut_out_rel, [r.time_rel for r in s.evidence]) for s in plan.segments)
+    return _playable_seconds(cuts, rate, fps)
+
+
 def build_selection_plan(
     candidates: tuple[CandidateWindow, ...],
     selections: tuple[ModelSelection, ...],
@@ -115,14 +131,8 @@ def build_selection_plan(
         # Prefer a directly playable project. Only switch away from it
         # when whole source frames bring a short cut within tolerance.
         if original.status == "complete":
-            duration = Fraction(0)
-            for segment in original.segments:
-                window = fit_frame_window(segment.cut_in_rel, segment.cut_out_rel, verified_fps,
-                                          [r.time_rel for r in segment.evidence], verified_fps)
-                if window is None:
-                    return plan
-                duration += window[1] - window[0]
-            if focus.target_duration_s - duration <= params.tolerance_s:
+            duration = plan_duration_at(original, verified_fps, verified_fps)
+            if duration is not None and focus.target_duration_s - duration <= params.tolerance_s:
                 return original
     return plan
 
@@ -222,8 +232,17 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
 
     while len(chosen) < params.max_segments:
         remaining = target - total
-        if remaining <= 0 or (chosen and remaining <= params.tolerance_s):
+        if remaining <= 0:
             break
+        if chosen and remaining <= params.tolerance_s:
+            # The source intervals may just meet tolerance while their
+            # whole output frames do not. Only spend unused source time.
+            if verified_fps is None or remaining < min(params.min_take_s, duration_s):
+                break
+            cuts = ((a, b, [r[3] for r in refs]) for a, b, _, _, refs in chosen)
+            visible = _playable_seconds(cuts, verified_fps, output_fps)
+            if visible is None or target - visible <= params.tolerance_s:
+                break
         options = []
         for group in groups:
             group_score = max(s.weight for _, s in group["items"])

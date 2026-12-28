@@ -109,9 +109,7 @@ def _whole_frames(start: Fraction, end: Fraction, fps: Fraction, times: list[Fra
         return result
     message = ("镜头不足一帧，无法以当前帧率导出" if (end - start) * fps < 1
                else "无法在一个输出帧误差内保留镜头的图像证据")
-    if fps != rate and fit_frame_window(start, end, rate, times, rate):
-        raise ValueError(f"{message}，请尝试 --source-fps 使用原片帧率")
-    raise ValueError(f"{message}，请重新分析并检查目标时长和选段范围")
+    raise ValueError(message)
 
 
 def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_fps: Fraction,
@@ -148,7 +146,7 @@ def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_
     segments = _index(plan, "segments", "segment_id")
     if len(segments) > limits.max_segments:
         raise ValueError("镜头数量超出标准选片上限")
-    clips = []
+    shots = []
     previous_end = total = Fraction(0)
     for segment in segments.values():
         view = views.get(_id(segment, "view_id"))
@@ -161,12 +159,7 @@ def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_
         previous_end = end
         total += end - start
         times = _evidence(segment, view, candidates, images, start, end)
-        left, right = _whole_frames(start, end, project_fps, times, source)
-        fov = view.h_fov_deg if aspect == "16:9" else view.vfov_deg()
-        held = CameraView(view.yaw_deg, view.pitch_deg, view.roll_deg, fov)
-        camera = CameraPath(CONTRACT_VERSION, ((left, held), (right, held)), provenance="derived")
-        path = BoundCameraPath(source_id, aspect, camera, schema_version=2)
-        clips.append(SequenceClip(source_id, left, right, path))
+        shots.append((start, end, times, view))
 
     target = _time(plan, "target_duration_s")
     if (not 1 <= target <= 600 or not isinstance(data.get("focus"), dict)
@@ -174,6 +167,21 @@ def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_
             or total != _time(plan, "total_duration_s") or total > target
             or (target - total > limits.tolerance_s) != (plan["status"] == "short")):
         raise ValueError("选片时长、目标与短缺状态不一致")
+    clips = []
+    for start, end, times, view in shots:
+        try:
+            left, right = _whole_frames(start, end, project_fps, times, source)
+        except ValueError as exc:
+            # A different clock is a useful retry only for the entire edit.
+            rate = source.video.fps
+            if project_fps != rate and all(fit_frame_window(a, b, rate, ts, rate) for a, b, ts, _ in shots):
+                raise ValueError(f"{exc}，请尝试 --source-fps 使用原片帧率") from exc
+            raise ValueError(f"{exc}，请重新分析并检查目标时长和选段范围") from exc
+        fov = view.h_fov_deg if aspect == "16:9" else view.vfov_deg()
+        held = CameraView(view.yaw_deg, view.pitch_deg, view.roll_deg, fov)
+        camera = CameraPath(CONTRACT_VERSION, ((left, held), (right, held)), provenance="derived")
+        path = BoundCameraPath(source_id, aspect, camera, schema_version=2)
+        clips.append(SequenceClip(source_id, left, right, path))
     sequence = SequencePlan(tuple(clips), project_fps, aspect, audio=source.audio is not None)
     sequence.validate_sources(sources)
     return sequence

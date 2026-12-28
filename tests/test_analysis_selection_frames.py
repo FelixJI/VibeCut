@@ -159,3 +159,54 @@ def test_unplayable_saved_analysis_does_not_suggest_an_impossible_retry(fps):
     with pytest.raises(ValueError, match="图像证据") as error:
         _whole_frames(F(3, 2), F(5, 2), fps, [F(2)], source)
     assert "--source-fps" not in str(error.value)
+
+
+@pytest.mark.parametrize("fps,count", [(F(30000, 1001), 2), (F(25), 1), (F(2), 1)])
+def test_fill_last_second_only_if_whole_output_frames_fall_short(fps, count):
+    main = CandidateWindow("c1", "s", F(11), F(14), "eq-30", "coverage", 0.9)
+    earlier = CandidateWindow("c2", "s", F(2), F(6), "eq-90", "coverage", 0.4)
+    choices = (decision(main, F(12)), decision(earlier, F(4), 0.8, "earlier"))
+    focus = parse_focus("风景优先，剪出4秒")
+    plan = build_selection_plan((main, earlier), choices, focus, F(16), verified_fps=F(2), project_fps=fps)
+
+    assert len(plan.segments) == count
+    assert plan.total_duration_s <= 4 and plan.status == "complete"
+    assert plan.segments[-1].cut_in_rel == 11 and plan.segments[-1].cut_out_rel == 14
+    seconds = F(0)
+    for segment in plan.segments:
+        t = segment.evidence[0].time_rel
+        start, stop = _whole_frames(segment.cut_in_rel, segment.cut_out_rel, fps, [t], make_source(fps=F(2)))
+        assert start <= t < stop
+        seconds += stop - start
+    assert 3 <= seconds <= plan.total_duration_s
+    # No other chosen picture: never invent a shot to reach the target.
+    limited = build_selection_plan((main, earlier), choices[:1], focus, F(16), verified_fps=F(2), project_fps=fps)
+    assert limited.total_duration_s == 3 and len(limited.segments) == 1
+    assert limited.segments[0].evidence == plan.segments[-1].evidence
+
+
+def test_source_fps_advice_must_work_for_the_entire_saved_sequence():
+    source = make_source(fps=F(1))
+    source = replace(source, video=replace(source.video, nb_frames=8))
+    view = "eq-90"
+    pair = (
+        CandidateWindow("a", source.source_id, F(3, 2), F(7, 2), view, "coverage", 0.9),
+        CandidateWindow("b", source.source_id, F(5), F(13, 2), view, "coverage", 0.8),
+    )
+    images = [Observation(f"s{i:02d}.{view}", F(t), view, (), "bright", "good", "static")
+              for i, t in enumerate((2, 6))]
+    choices = tuple(decision(c, o.time_rel, image=o.img_id) for c, o in zip(pair, images, strict=True))
+    focus = parse_focus("风景优先，剪出4秒")
+    old = build_selection_plan(pair, choices, focus, F(8), direction_of=lambda c, s: (-90, 0))
+    assert len(old.segments) == 2
+    data = dict(schema_version=2, source_id=source.source_id, status="succeeded",
+                plan_status=old.status, plan=old.to_json(), focus=focus.to_json(),
+                metering=dict(budget=dict(effective_samples=2)), candidates=[c.to_json() for c in pair],
+                observations=[o.to_json() for o in images])
+
+    # The first shot can only be played on the source clock. The second
+    # can only be played on the project clock: switching is no remedy.
+    for use_source in (False, True):
+        with pytest.raises(ValueError, match="图像证据") as error:
+            sequence_from_analysis(data, {source.source_id: source}, F(30), use_source_fps=use_source)
+        assert "--source-fps" not in str(error.value)
