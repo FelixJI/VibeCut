@@ -12,7 +12,7 @@ from test_contracts import make_source
 from vibecut.analysis.draft import sequence_from_analysis
 from vibecut.analysis.views import default_view_set
 from vibecut.cli import main
-from vibecut.core.contracts import CONTRACT_VERSION, CameraPath, CameraView, EditPlan
+from vibecut.core.contracts import CONTRACT_VERSION, CameraPath, CameraView, EditPlan, frac_str
 from vibecut.core.project import Project
 
 
@@ -39,11 +39,15 @@ def draft():
 
 def test_partial_can_keep_last_evidence_without_padding_or_stepping_outside(draft):
     data, sources = draft
-    # At 3/2 fps only one whole frame fits. Trimming the tail would lose the sample at 11/15.
+    # At 3/2 fps the sample at 11/15 lies too late in a 1 s shot to survive.
+    with pytest.raises(ValueError, match="图像证据"):
+        sequence_from_analysis(data, sources, F(3, 2))
+    data["plan"]["segments"][0].update(cut_out_rel="7/5", duration_rel="7/5")
+    data["plan"]["total_duration_s"] = "7/5"
     plan = sequence_from_analysis(data, sources, F(3, 2), "9:16")
     clip, = plan.clips
-    assert (clip.cut_in_rel, clip.cut_out_rel) == (F(1, 3), F(1))
-    assert not plan.audio and plan.duration_rel * plan.project_fps == 1
+    assert (clip.cut_in_rel, clip.cut_out_rel) == (F(1, 15), F(7, 5))
+    assert not plan.audio and plan.duration_rel * plan.project_fps == 2
     assert clip.path.schema_version == 2 and clip.path.camera.provenance == "derived"
     assert clip.path.evaluate(F(11, 15)) == CameraView(-90, 0, 0, default_view_set()[1].vfov_deg())
 
@@ -234,3 +238,88 @@ def test_partial_silent_draft_requires_registered_unchanged_source(tools, tmp_pa
     analysis.write_text(json.dumps(plan.to_json()), encoding="utf-8")
     assert cli(*args, "--aspect", "9:16") == 2
     assert "--from-analysis" in capsys.readouterr().err
+
+
+@requires_ffmpeg
+def test_one_missing_frame_cannot_publish_an_automatic_preview(tools, tmp_path, draft, monkeypatch):
+    from vibecut.core.cache import Cache
+    from vibecut.media.probe import probe_source
+    from vibecut.render import dynamic
+    from vibecut.render.static import StaticRenderConfig
+
+    src = make_marker_equirect(tools, tmp_path / "pano.mp4", yaw_deg=-90, pitch_deg=0, frames=90)
+    source = probe_source(src, tools, declared_projection="equirect")
+    data, sources = draft
+    data = json.loads(json.dumps(data).replace(next(iter(sources)), source.source_id))
+    sources = {source.source_id: source}
+    plan = sequence_from_analysis(data, sources, F(30))
+    build = dynamic.build_sequence_argv
+
+    def short_encode(*args, **kwargs):
+        argv = build(*args, **kwargs)
+        return (*argv[:-1], "-frames:v", "29", argv[-1])
+
+    monkeypatch.setattr(dynamic, "build_sequence_argv", short_encode)
+    out = tmp_path / "short.mp4"
+    cache = Cache(tmp_path / "cache")
+    cfg = StaticRenderConfig(out_width=160, out_height=90, preview=True)
+    result = dynamic.render_sequence(plan, sources, tools, out, cfg, cache=cache)
+    assert result.status == "failed" and "frame count" in result.error
+    assert not out.exists() and not list(cache.root.glob("*.json"))
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("rate,timescale,offset,start,end,sample,fps", [
+    (60, 15360, 0, F(0), F(2), 1, F(30000, 1001)),        # sole flash skipped when downsampling
+    (60, 15360, 0, F(1), F(2), 1, F(30000, 1001)),        # evidence is the first frame
+    (30, 30, 0, F(1, 100), F(199, 100), 1, F(30000, 1001)),  # one tick per frame
+    (30, 15360, 0, F(1, 50000), F(99999, 50000), 1, F(30000, 1001)),  # sub-tick in-point
+    (24, 24, 0, F(1009, 1000), F(149, 50), 2, F(30000, 1001)),  # coarse upsampling
+    (25, 25, 37.68, F(4, 25), F(84, 25), 2, F(25)),       # offset PTS with roundoff
+])
+def test_evidence_survives_actual_resampling(tools, tmp_path, draft, rate, timescale, offset,
+                                             start, end, sample, fps):
+    import math
+
+    from conftest import _encode_gray_video, decode_gray_frames
+    from vibecut.media.probe import probe_source
+    from vibecut.render.dynamic import render_sequence
+    from vibecut.render.static import StaticRenderConfig
+
+    # Only the observed frame is grey. Mark the previous, excluded picture white.
+    levels = [16] * (4 * rate)
+    levels[sample * rate] = 140
+    if start:
+        levels[math.ceil(start * rate) - 1] = 230
+    src = _encode_gray_video(tools, tmp_path / "flash.mp4", [bytes([v]) * (160 * 80) for v in levels],
+                             160, 80, F(rate), extra_out=["-video_track_timescale", str(timescale)],
+                             ts_offset=offset)
+    source = probe_source(src, tools, declared_projection="equirect")
+    assert source.video.time_base == F(1, timescale)
+    assert source.first_video_frame_seconds == F(str(offset))
+    data, sources = draft
+    data = json.loads(json.dumps(data).replace(next(iter(sources)), source.source_id))
+    segment = data["plan"]["segments"][0]
+    data["metering"]["budget"]["effective_samples"] = 2 if sample == 1 else 1
+    data["observations"][0]["time_rel"] = segment["evidence"][0]["time_rel"] = frac_str(F(sample))
+    segment.update(cut_in_rel=frac_str(start), cut_out_rel=frac_str(end), duration_rel=frac_str(end - start))
+    data["plan"]["target_duration_s"] = data["focus"]["target_duration_s"] = "6/1"
+    data["plan"]["total_duration_s"] = segment["duration_rel"]
+    data["candidates"][0]["end_rel"] = "4/1"
+    sources = {source.source_id: source}
+    plan = sequence_from_analysis(data, sources, fps)
+    clip, = plan.clips
+    assert start <= clip.cut_in_rel < start + F(1, rate) + 1 / fps
+    assert end - 1 / fps < clip.cut_out_rel <= end
+    out = tmp_path / "flash-cut.mp4"
+    config = StaticRenderConfig(out_width=160, out_height=90, backend="cpu", preview=True)
+    result = render_sequence(plan, sources, tools, out, config)
+    assert result.status == "succeeded", result.error
+    decoded = decode_gray_frames(tools, out, 160, 90)
+    assert len(decoded) == plan.duration_rel * fps
+    center = [frame[45 * 160 + 80] for frame in decoded]
+    assert max(center) < 190
+    assert any(v > 95 for v in center)
+    assert [v > 95 for v in center] == [
+        sample <= clip.cut_in_rel + n / fps < sample + F(1, rate) for n in range(len(center))
+    ]

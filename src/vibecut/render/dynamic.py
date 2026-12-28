@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from fractions import Fraction
+import math
 from pathlib import Path
 import time
 
@@ -76,8 +77,17 @@ def build_sequence_argv(sources, plan: SequencePlan, config, tmp_out: Path, dire
         check_preparation()
         opts = v360_args(clip.path.evaluate(clip.cut_in_rel), config.out_width, config.out_height)
         projection = f"v360@cam{i}=e:flat:rorder=ypr:reset_rot=1:" + ":".join(f"{k}={opts[k]}" for k in ("w", "h", "yaw", "pitch", "roll", "h_fov", "v_fov"))
-        graph.append(f"[{i}:{src.video.index}]trim=start={_dec(start)}:end={_dec(end)},"
-                     f"setpts=PTS-({_dec(start)})/TB,fps={plan.project_fps}:start_time=0,trim=end_frame={frames},"
+        if clip.path.camera.provenance == "derived" and (clip.cut_in_rel * src.video.fps).denominator == 1:
+            # Keep the verified input ticks. At an output tick the picture
+            # whose PTS has just passed is still on screen until the next
+            # picture starts. This is also the rule used by analysis.draft.
+            tb = src.video.time_base
+            timing = (f"settb=expr={tb},trim=start_pts={math.ceil(start / tb)}:end_pts={math.ceil(end / tb)},"
+                      f"setpts=PTS-STARTPTS,fps={plan.project_fps}:start_time=0:round=up")
+        else:
+            timing = (f"trim=start={_dec(start)}:end={_dec(end)},"
+                      f"setpts=PTS-({_dec(start)})/TB,fps={plan.project_fps}:start_time=0")
+        graph.append(f"[{i}:{src.video.index}]{timing},trim=end_frame={frames},"
                      f"settb=1/{plan.project_fps.numerator},setpts=N*{plan.project_fps.denominator},"
                      f"sendcmd=f={_filter_path(commands)},{projection},format=yuv420p,setsar=1[v{i}]")
         if plan.audio:

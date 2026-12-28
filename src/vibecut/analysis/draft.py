@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from fractions import Fraction
 
 from vibecut.analysis.plan import ANALYSIS_SCHEMA_VERSION
@@ -99,19 +100,40 @@ def _evidence(segment, view: ViewSpec, candidates, images, start, end) -> list[F
     return times
 
 
-def _whole_frames(start, end, fps, times):
-    frames = int((end - start) * fps)
-    if not frames:
+def _whole_frames(start: Fraction, end: Fraction, fps: Fraction, times: list[Fraction],
+                  source: MediaSource) -> tuple[Fraction, Fraction]:
+    """Match the displayed source picture at each output PTS."""
+    rate = source.video.fps
+    first = math.ceil(start * rate) / rate
+    if (end - start) * fps < 1:
         raise ValueError("镜头不足一帧，无法以工程帧率导出")
-    duration = frames / fps
 
-    # Trim inward only. Prefer the original start unless trimming the tail
-    # would discard evidence that could be kept by trimming the head.
-    def retained(left):
-        return sum(left <= t < left + duration for t in times)
+    # At tick n the derived renderer shows source frame floor(n*rate/fps)
+    # relative to the first picture. Downsampling can skip an observed
+    # frame. Try the smallest forward shift that brings it onto that tick.
+    starts = {first}
+    if rate > fps:
+        for t in times:
+            tick = int((t - first) * fps)
+            starts.add(t - int(tick * rate / fps) / rate)
 
-    left = max((start, end - duration), key=retained)
-    return left, left + duration
+    best = None
+    for left in sorted(starts):
+        frames = int((end - left) * fps)
+        if frames < 1:
+            break
+        retained = 0
+        for t in times:
+            # The first output tick at or after t must precede the next
+            # displayed source picture and the end of this shot.
+            n = math.ceil((t - left) * fps)
+            if left <= t and n < frames and n / fps < t - left + 1 / rate:
+                retained += 1
+        if retained and (best is None or retained > best[0]):
+            best = retained, left, left + frames / fps
+    if best is None:
+        raise ValueError("当前工程帧率无法保留镜头的图像证据，请使用原片帧率")
+    return best[1], best[2]
 
 
 def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_fps: Fraction,
@@ -159,7 +181,7 @@ def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_
         previous_end = end
         total += end - start
         times = _evidence(segment, view, candidates, images, start, end)
-        left, right = _whole_frames(start, end, project_fps, times)
+        left, right = _whole_frames(start, end, project_fps, times, source)
         fov = view.h_fov_deg if aspect == "16:9" else view.vfov_deg()
         held = CameraView(view.yaw_deg, view.pitch_deg, view.roll_deg, fov)
         camera = CameraPath(CONTRACT_VERSION, ((left, held), (right, held)), provenance="derived")

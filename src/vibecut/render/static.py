@@ -216,6 +216,10 @@ def build_ffmpeg_argv(
     return tuple(args)
 
 
+def _has_automatic_shots(plan: SequencePlan) -> bool:
+    return any(clip.path.camera.provenance == "derived" for clip in plan.clips)
+
+
 def render_config_identity(config: StaticRenderConfig, plan: EditPlan | SequencePlan) -> dict[str, Any]:
     """Cache identity of a render: config + plan content that shapes the output.
 
@@ -223,7 +227,10 @@ def render_config_identity(config: StaticRenderConfig, plan: EditPlan | Sequence
     bumping a revision never invalidates caches.
     """
     if isinstance(plan, SequencePlan):
-        return {**config.identity(), "pipeline": "sequence-v1", "sequence": plan.to_json()}
+        # Older automatic previews used nearest-tick sampling and can omit
+        # the very picture selected by the model. Keep manual caches valid.
+        pipeline = "sequence-v2" if _has_automatic_shots(plan) else "sequence-v1"
+        return {**config.identity(), "pipeline": pipeline, "sequence": plan.to_json()}
     return {
         **config.identity(),
         "cut_in_rel": str(plan.cut_in_rel),
@@ -292,11 +299,11 @@ def render_static(
     if cancel_event is not None and cancel_event.is_set():
         return _fail(ExportError("cancelled before render"), "cancelled")
     sources = source if dynamic else {source.source_id: source}
+    automatic = False
     if dynamic:
         try:
-            if not config.preview and accept_derived is not True and any(
-                clip.path.camera.provenance == "derived" for clip in plan.clips
-            ):
+            automatic = _has_automatic_shots(plan)
+            if automatic and not config.preview and accept_derived is not True:
                 raise ExportError("director drafts require explicit acceptance for final render")
             plan.validate_sources(sources)
             if config.out_width * (9 if plan.aspect == "16:9" else 16) != config.out_height * (16 if plan.aspect == "16:9" else 9):
@@ -350,7 +357,7 @@ def render_static(
     try:
         # Output validation and cache diagnostics share the same job controls.
         def _validate(path: Path) -> None:
-            validate_output(
+            probe = validate_output(
                 path,
                 tools,
                 expected_width=config.out_width,
@@ -361,6 +368,15 @@ def render_static(
                 timeout_s=config.timeout_s,
                 cancel_event=cancel_event,
             )
+
+            if automatic:
+                # Automatic shots promise whole frames. A one-frame tolerance
+                # can hide loss of the only picture backing a short shot.
+                video = next(s for s in probe["streams"] if s.get("codec_type") == "video")
+                actual = video.get("nb_frames")
+                expected = int(plan.duration_rel * plan.project_fps)
+                if str(actual) != str(expected):
+                    raise ArtifactValidationError(f"automatic sequence frame count {actual} != {expected}")
 
         def _decode_to_eof(path: Path):
             # ffmpeg_argv pins -loglevel error, so any stderr line is error-level evidence
