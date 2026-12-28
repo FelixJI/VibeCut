@@ -11,8 +11,8 @@ Pipeline order (invariant - never reordered):
        "unique" mode that link result picks the ``stem-N`` sibling;
   8. only then report success (the caller publishes the succeeded JobEvent).
 
-Cancellation, timeouts and non-zero exits abort before step 5 - no partial
-artifact is ever committed and no success event is emitted.
+The export timeout and cancellation event also govern output validation.
+An interrupted probe must exit before cleanup and cannot prove cache corruption.
 """
 
 from __future__ import annotations
@@ -344,7 +344,7 @@ def render_static(
     command_dir = None
     final = None
     try:
-        # Artifact acceptance bar, shared by the output and - on demand - the cached payload.
+        # Output validation and cache diagnostics share the same job controls.
         def _validate(path: Path) -> None:
             validate_output(
                 path,
@@ -354,6 +354,8 @@ def render_static(
                 expected_fps=plan.project_fps,
                 expected_duration_s=float(plan.duration_rel),
                 expect_audio=plan.audio if dynamic else plan.audio and source.audio is not None,
+                timeout_s=config.timeout_s,
+                cancel_event=cancel_event,
             )
 
         def _decode_to_eof(path: Path):
@@ -449,8 +451,12 @@ def render_static(
         # 5. probe-validate BEFORE any commit
         try:
             _validate(tmp_out)
+        except ProbeCancelledError as exc:
+            return _fail(ExportError(f"cancelled during output validation: {exc}"), "cancelled")
         except ArtifactValidationError as exc:
             return _fail_hot(exc)
+        except ProbeTimeoutError as exc:  # a deadline is no evidence about the cache: no attribution
+            return _fail(ArtifactProcessError(f"output validation timed out after {config.timeout_s}s ({exc})"))
         except Exception as exc:  # probe infrastructure failure - still a clean abort
             return _fail(ExportError(f"validation did not run cleanly: {exc}"))
         events.append(("validated", "probe contract ok"))
