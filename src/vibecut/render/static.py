@@ -227,9 +227,10 @@ def render_config_identity(config: StaticRenderConfig, plan: EditPlan | Sequence
     bumping a revision never invalidates caches.
     """
     if isinstance(plan, SequencePlan):
-        # Older automatic previews used nearest-tick sampling and can omit
-        # the very picture selected by the model.
-        pipeline = "sequence-v2" if _has_automatic_shots(plan) else "sequence-v1"
+        # Old manual shots can be one tick early. Old joins can hide a
+        # missing picture behind a correct total. Single automatic shots
+        # already used this exact clock and can keep their preview cache.
+        pipeline = "sequence-v2" if len(plan.clips) == 1 and _has_automatic_shots(plan) else "sequence-v3"
         identity = {**config.identity(), "pipeline": pipeline, "sequence": plan.to_json()}
         if plan.audio:
             # Old previews can play audio early across short packet gaps.
@@ -373,14 +374,14 @@ def render_static(
                 cancel_event=cancel_event,
             )
 
-            if automatic:
-                # Automatic shots promise whole frames. A one-frame tolerance
-                # can hide loss of the only picture backing a short shot.
+            if dynamic:
+                # Every shot is capped before concatenation. With the
+                # joined clock rebuilt, a missing picture shortens the total.
                 video = next(s for s in probe["streams"] if s.get("codec_type") == "video")
                 actual = video.get("nb_frames")
                 expected = int(plan.duration_rel * plan.project_fps)
                 if str(actual) != str(expected):
-                    raise ArtifactValidationError(f"automatic sequence frame count {actual} != {expected}")
+                    raise ArtifactValidationError(f"sequence frame count {actual} != {expected}")
 
         def _decode_to_eof(path: Path):
             # ffmpeg_argv pins -loglevel error, so any stderr line is error-level evidence

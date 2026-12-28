@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from conftest import expire_process_timeout_when_ready
@@ -50,15 +51,51 @@ def pid_alive(pid: int) -> bool:
     status = Path(f"/proc/{pid}/stat")
     try:
         stat = status.read_text()
-    except FileNotFoundError:
-        stat = None  # The process may exit while we are checking it.
+    except (FileNotFoundError, ProcessLookupError):
+        stat = None  # The process can disappear while opening or reading stat.
     if stat is not None and stat.rsplit(")", 1)[1].split()[0] == "Z":
         return False  # A reparented zombie has exited and cannot hold pipes or run code.
     try:
         os.kill(pid, 0)
         return True
-    except OSError:
+    except ProcessLookupError:
         return False
+    except PermissionError:
+        return True  # A denied probe does not establish exit.
+
+
+@pytest.mark.parametrize("stat_error, probe_error, alive", [
+    (ProcessLookupError, ProcessLookupError, False),
+    (ProcessLookupError, None, True),
+    (FileNotFoundError, None, True),
+    (FileNotFoundError, PermissionError, True),
+])
+def test_disappearing_stat_rechecks_pid(monkeypatch, stat_error, probe_error, alive):
+    monkeypatch.setitem(globals(), "IS_WINDOWS", False)
+    with (patch.object(Path, "read_text", side_effect=stat_error),
+          patch.object(os, "kill", side_effect=probe_error) as probe):
+        assert pid_alive(42) is alive
+        probe.assert_called_once_with(42, 0)
+
+
+def test_pid_check_does_not_hide_unrelated_errors(monkeypatch):
+    monkeypatch.setitem(globals(), "IS_WINDOWS", False)
+    with (patch.object(Path, "read_text", side_effect=OSError("read failed")),
+          patch.object(os, "kill") as probe, pytest.raises(OSError, match="read failed")):
+        pid_alive(42)
+    probe.assert_not_called()
+    with (patch.object(Path, "read_text", side_effect=FileNotFoundError),
+          patch.object(os, "kill", side_effect=OSError("probe failed")),
+          pytest.raises(OSError, match="probe failed")):
+        pid_alive(42)
+
+
+def test_exited_zombie_cannot_hold_pipes(monkeypatch):
+    monkeypatch.setitem(globals(), "IS_WINDOWS", False)
+    with (patch.object(Path, "read_text", return_value="42 (exited child) Z 1"),
+          patch.object(os, "kill") as probe):
+        assert not pid_alive(42)
+        probe.assert_not_called()
 
 
 def test_normal_run_captures_output():
