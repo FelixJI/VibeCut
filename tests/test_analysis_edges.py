@@ -199,7 +199,7 @@ def test_failed_local_check_never_publishes_partial_states(inputs, tmp_path, mon
             event.set()
         return SimpleNamespace(cancelled=False, timed_out=failure.endswith("timeout"),
                                returncode=2 if failure == "cancel-error" else 0,
-                               stderr_tail=b"corrupt video" if failure == "decoder" else b"")
+                               stderr_tail=b"corrupt video" if failure == "decoder" else b"", pipes_drained=True)
 
     monkeypatch.setattr(proc, "run_bounded", run)
     tools = SimpleNamespace(ffmpeg_argv=lambda *args: args)
@@ -231,7 +231,8 @@ def test_dim_grey_and_tinted_edges_are_not_empty(inputs, tmp_path, monkeypatch, 
             stdout_file.write(f"frame:{n} pts:{n * 512} pts_time:0\n".encode())
             for plane, a, b in (("Y", low, high), ("U", u, u), ("V", v, v)):
                 stdout_file.write(f"lavfi.signalstats.{plane}MIN={a}\nlavfi.signalstats.{plane}MAX={b}\n".encode())
-        return SimpleNamespace(cancelled=False, timed_out=False, returncode=0, stderr_tail=b"")
+        return SimpleNamespace(cancelled=False, timed_out=False, returncode=0, stderr_tail=b"",
+                               pipes_drained=True)
 
     monkeypatch.setattr(proc, "run_bounded", run)
     tools = SimpleNamespace(ffmpeg_argv=lambda *args: args)
@@ -281,8 +282,11 @@ def test_portrait_only_lights_in_a_high_latitude_view_are_not_a_gap(inputs, tool
     assert result == original
 
 
-@pytest.mark.parametrize("output_fps", [F(30000, 1001), F(25), F(30), F(60)])
-def test_trailing_black_cannot_leave_the_only_evidence_unplayable(output_fps):
+@pytest.mark.parametrize("output_fps,usable,count", [
+    (F(30000, 1001), 121, 119), (F(25), 121, 100), (F(30), 121, 120), (F(60), 121, 240),
+    (F(25), 118, 99),  # a shorter run still has 99 complete project frames
+])
+def test_trailing_black_cannot_leave_the_only_evidence_unplayable(output_fps, usable, count):
     from test_contracts import make_source
     from vibecut.analysis.draft import _whole_frames
 
@@ -292,15 +296,18 @@ def test_trailing_black_cannot_leave_the_only_evidence_unplayable(output_fps):
             return "B" * (stop - first)
         assert (first, stop) == (240, 480)
         # Picture 360 is the only observation, immediately before black.
-        return "D" * 121 + "B" * 119
+        return "?" * (121 - usable) + "D" * usable + "B" * 119
 
     rate = F(30)
     source = make_source(fps=rate)
     result, = refine_edges((SHOT,), [IMAGE], PLAN, rate, F(1), read, project_fps=output_fps)
     left, right = _whole_frames(result.start_rel, result.end_rel, output_fps, [IMAGE.time_rel], source)
-    assert left <= IMAGE.time_rel < right and right - left >= 3
-    # All output ticks must precede the first black picture.
+    assert (right - left) * output_fps == count
+    # Both a project preview and an offline --source-fps replay must
+    # finish on picture 360, even when the project tick straddles black.
     assert IMAGE.time_rel <= right - 1 / output_fps < F(361, 30)
+    _, replay_end = _whole_frames(result.start_rel, result.end_rel, rate, [IMAGE.time_rel], source)
+    assert IMAGE.time_rel <= replay_end - 1 / rate < F(361, 30)
 
 
 def test_correction_does_not_pad_a_sustained_black_tail_for_a_slow_project():
@@ -401,7 +408,7 @@ def test_original_checks_share_the_total_frame_budget():
     assert sum(cost) <= 4800
 
 
-@pytest.mark.parametrize("failure", ["truncated", "wrong-time", "cancelled", "bad-stat"])
+@pytest.mark.parametrize("failure", ["truncated", "wrong-time", "cancelled", "bad-stat", "undrained"])
 def test_never_cache_unverified_original_black(inputs, tmp_path, monkeypatch, failure):
     from test_contracts import make_source
     from vibecut.core import proc
@@ -425,7 +432,8 @@ def test_never_cache_unverified_original_black(inputs, tmp_path, monkeypatch, fa
             stdout_file.write(record)
         if failure == "cancelled":
             stop.set()
-        return SimpleNamespace(cancelled=False, timed_out=False, returncode=0, stderr_tail=b"")
+        return SimpleNamespace(cancelled=False, timed_out=False, returncode=0, stderr_tail=b"",
+                               pipes_drained=failure != "undrained")
 
     monkeypatch.setattr(proc, "run_bounded", run)
     tools = SimpleNamespace(ffmpeg_argv=lambda *args: args)
@@ -597,3 +605,53 @@ def test_source_views_match_the_display_rotation_used_for_observations(inputs, t
                              threading.Event(), time.monotonic() + 30, pending={}, inputs=inputs)
         assert read(view, 1, 3) == center
         assert read(view, 1, 3, full=True) == full
+
+
+@requires_ffmpeg
+def test_mirrored_selection_keeps_its_last_visible_frames(inputs, tools, tmp_path):
+    from conftest import decode_gray_frames, run_ffmpeg
+    from vibecut.core.contracts import CONTRACT_VERSION, CameraPath, CameraView
+    from vibecut.core.sequence import BoundCameraPath, SequenceClip, SequencePlan
+    from vibecut.media.probe import probe_source
+    from vibecut.render.dynamic import render_sequence
+    from vibecut.render.static import StaticRenderConfig
+
+    # Different activity at opposite latitudes. The displayed northern
+    # view is the stored southern one. The final two frames expose a
+    # renderer that samples the right seconds but the wrong latitude.
+    w, h = 960, 480
+    frames = []
+    for index in range(32):
+        frame = bytearray(w * h)
+        for start, y in [(20, 93), (22, 387)]:
+            if start <= index < start + 8:
+                for row in range(y - 36, y + 36):
+                    frame[row * w + 192:row * w + 288] = (bytes(8) + bytes([235]) * 8) * 6
+        frames.append(bytes(frame))
+    raw = _encode_gray_video(tools, tmp_path / "raw.mp4", frames, w, h, F(2), crf=0, ts_offset=2.5)
+    path = tmp_path / "mirror.mp4"
+    mux = run_ffmpeg(tools, ["-copyts", "-display_vflip:v:0", "-i", str(raw), "-c", "copy", str(path)])
+    assert mux.returncode == 0, mux.stderr
+    source = probe_source(path, tools, declared_projection="equirect")
+    view = next(v for v in default_view_set() if v.view_id == "p+090L")
+    sample = SamplingPlan((F(4), F(12)), default_view_set(), F(16))
+    shot = replace(SHOT, source_id=source.source_id, view_id=view.view_id)
+    observation = replace(IMAGE, img_id="s01.p+090L", view_id=view.view_id)
+    read = signal_reader(source, tools, Cache(tmp_path / "features"), lambda: "build", MeteringReport(),
+                         threading.Event(), time.monotonic() + 30, pending={}, inputs=inputs)
+    moved, = refine_edges((shot,), [observation], sample, F(2), F(1), read, project_fps=F(2))
+    assert (moved.start_rel, moved.end_rel) == (11, 15)
+
+    camera = CameraView(view.yaw_deg, view.pitch_deg, 0, view.vfov_deg())
+    keys = ((moved.start_rel, camera), (moved.end_rel, camera))
+    curve = CameraPath(CONTRACT_VERSION, keys, provenance="derived")
+    bound = BoundCameraPath(source.source_id, "9:16", curve, schema_version=2)
+    clip = SequenceClip(source.source_id, moved.start_rel, moved.end_rel, bound)
+    plan = SequencePlan((clip,), F(2), "9:16", audio=False)
+    output = tmp_path / "portrait.mp4"
+    cfg = StaticRenderConfig(out_width=180, out_height=320, preview=True, backend="cpu")
+    result = render_sequence(plan, {source.source_id: source}, tools, output, cfg)
+    assert result.status == "succeeded", result.error
+    pictures = decode_gray_frames(tools, output, 180, 320)
+    assert len(pictures) == 8
+    assert all(max(p) - min(p) > 150 for p in pictures)

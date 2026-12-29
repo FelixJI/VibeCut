@@ -61,17 +61,26 @@ def _playable_edges(shot, begin, end, anchor, rate, project_fps, sustained):
     if fit_frame_window(begin, end, project_fps, [anchor], rate) is not None:
         return begin, end
 
-    # A slower project may need a fraction of a tick after the last
-    # source frame. Give that tick room inside the original nomination,
-    # keeping its length bounded and its last displayed picture nonblack.
-    stop = anchor + math.ceil(rate / project_fps) / rate
-    if not end < stop <= shot.end_rel or (stop - end) * rate >= sustained:
-        return None
-    start = max(begin, stop - (shot.end_rel - shot.start_rel))
-    window = fit_frame_window(start, stop, project_fps, [anchor], rate)
-    if window is not None and window[1] - 1 / project_fps < end:
-        return start, stop
-    return None
+    # The observation falls just before a black run. A slower
+    # project needs a full output tick to show it. Prefer the smallest
+    # extension that retains all playable ticks. Rounding up to a source
+    # frame alone can put black back at the end on a --source-fps replay.
+    tick = Fraction(1) / project_fps
+    exact = anchor + tick
+    rounded = anchor + math.ceil(rate / project_fps) / rate
+    best = None
+    for stop in sorted({exact, rounded}):
+        if not end < stop <= shot.end_rel or (stop - end) * rate >= sustained:
+            continue
+        start = max(begin, stop - (shot.end_rel - shot.start_rel))
+        window = fit_frame_window(start, stop, project_fps, [anchor], rate)
+        if window is None or window[1] - tick >= end:
+            continue
+        duration = window[1] - window[0]
+        if best is None or duration > best[0]:
+            # Leave out any partial tick after the usable output window.
+            best = duration, (start, window[1])
+    return best[1] if best else None
 
 
 def refine_edges(added, observations, sampling, fps, min_take_s, read, *, project_fps=None):
