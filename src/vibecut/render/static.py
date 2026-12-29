@@ -31,6 +31,9 @@ from vibecut.core.cache import Cache, copy_file_checked, normalized_key, render_
 from vibecut.core.contracts import EditPlan, MediaSource
 from vibecut.core.sequence import SequencePlan
 from vibecut.core.geometry import v360_filter
+from vibecut.core.output_paths import (
+    OutputDirectory, StagedFile, blocked_parent, location_key, output_name_error, temporary_label,
+)
 from vibecut.core.proc import run_bounded
 from vibecut.media.ffmpeg import FFmpegTools
 from vibecut.media.probe import (
@@ -104,11 +107,26 @@ def _dec(f: Fraction, digits: int = 6) -> str:
 _MAX_UNIQUE_SUFFIX = 999  # the requested name plus stem-1 .. stem-999
 
 
-def _unique_candidates(final: Path):
-    """``final`` itself, then ``stem-N.ext`` for N = 1.._MAX_UNIQUE_SUFFIX."""
+def _reserved_outputs(directory: Path, media: set[Path]) -> set[Path]:
+    """Keep missing files and the first directory leading to each file free."""
+    reserved = set()
+    parent = location_key(directory)
+    for item in media:
+        path = location_key(item.resolve())
+        if parent.is_relative_to(path):
+            raise OutputExistsError(f"输出目录占用了工程素材路径，请更换位置  {path}")
+        if path.is_relative_to(parent):
+            reserved.add(directory / path.relative_to(parent).parts[0])
+    return reserved
+
+
+def _unique_candidates(final: Path, reserved: set[Path]):
+    """Only try names that can never block restoration of project media."""
     yield final
     for i in range(1, _MAX_UNIQUE_SUFFIX + 1):
-        yield final.with_name(f"{final.stem}-{i}{final.suffix}")
+        candidate = final.with_name(f"{final.stem}-{i}{final.suffix}")
+        if candidate not in reserved:
+            yield candidate
 
 
 def _no_free_name(final: Path) -> OutputExistsError:
@@ -142,20 +160,35 @@ def commit_artifact(tmp: Path, final: Path) -> Path:
             f"atomic no-clobber commit unavailable on this filesystem ({exc}); "
             "refusing to risk overwriting an existing artifact"
         ) from exc
-    # The final name is already published. A busy temporary link is only a cleanup error.
-    _remove_temp_artifact(tmp)
+    # The caller cleans up the temporary link in the verified directory.
     return final
 
 
-def _commit_unique(tmp: Path, requested: Path, *, cancel_event: Optional[threading.Event] = None) -> Optional[Path]:
-    """Claim the first available name atomically. Return None on cancellation."""
-    for cand in _unique_candidates(requested):
+def _check_output_folder(folder: OutputDirectory) -> None:
+    if not folder.unchanged():
+        raise OutputExistsError(f"输出目录已变动，请检查后重试  {folder.requested}")
+
+
+def _check_staged(staged: StagedFile, path: Path) -> None:
+    if not staged.unchanged(path, exclusive=True):
+        raise OutputExistsError(f"视频临时文件已变动，请检查输出目录后重试  {path}")
+
+
+def _commit_checked(staged: StagedFile, tmp: Path, requested: Path, reserved: set[Path], *, folder: OutputDirectory,
+                    unique: bool, cancel_event: Optional[threading.Event]) -> Optional[Path]:
+    """Check every name, including the first, immediately before publication."""
+    candidates = _unique_candidates(requested, reserved) if unique else (requested,)
+    for cand in candidates:
+        _check_output_folder(folder)
+        _check_staged(staged, tmp)
+        # Even the final folder and media checks may have taken time.
         if cancel_event is not None and cancel_event.is_set():
             return None
         try:
             return commit_artifact(tmp, cand)
         except OutputExistsError:
-            continue
+            if not unique:
+                raise
     raise _no_free_name(requested)
 
 
@@ -320,14 +353,17 @@ def render_static(
     job_id: Optional[str] = None,
     accept_derived: bool = False,
     on_ready: Callable[[], None] | None = None,
+    protected_paths: tuple[Path, ...] = (),
+    output_folder: OutputDirectory | None = None,
 ) -> RenderResult:
     """Export after preflight. An on_ready error aborts before any artifact is created."""
     job_id = job_id or uuid.uuid4().hex
     events: list[tuple[str, str]] = []
     cache_key = None
+    final = None
 
     def _fail(err: Exception, status: str = "failed") -> RenderResult:
-        if cancel_event is not None and cancel_event.is_set():
+        if final is None and cancel_event is not None and cancel_event.is_set():
             status = "cancelled"
         events.append((status, str(err)))
         return RenderResult(job_id=job_id, status=status, error=f"{type(err).__name__}: {err}", events=tuple(events))
@@ -355,6 +391,41 @@ def render_static(
     if not dynamic and plan.camera.provenance != "user":
         return _fail(ExportError("static render requires explicit manual ('user') camera locks"))
 
+    # Reserve even inactive media before reading a potentially long source.
+    # All numbered attempts stay in this same directory under the project lock.
+    try:
+        out_path = Path(out_path)
+        if issue := output_name_error(out_path):
+            return _fail(OutputExistsError(issue))
+        if parent := blocked_parent(out_path):
+            return _fail(OutputExistsError(f"上级路径无法用作目录  {parent}"))
+        # Never follow the last component. A link can arrive during analysis,
+        # and numbered retries must stay next to the name the user supplied.
+        # Autocut already published the analysis in this folder. Do not
+        # adopt a replacement at the same path when starting its preview.
+        folder = output_folder if output_folder is not None else OutputDirectory(out_path.parent)
+        if folder.requested != out_path.parent:
+            return _fail(OutputExistsError("预览目录与分析目录不一致"))
+        out_path = folder.resolved / out_path.name
+        media = set(protected_paths)
+        media.update(Path(item.path) for item in (source.values() if dynamic else (source,)))
+
+        def check_destination():
+            protected = _reserved_outputs(out_path.parent, media)
+            _check_output_folder(folder)
+            if out_path in protected:
+                raise OutputExistsError("output path must differ from the source path。请避开已登记的工程素材")
+            return protected
+
+        reserved = check_destination()
+    except (OSError, RuntimeError) as exc:
+        return _fail(exc)
+    if os.path.lexists(out_path):
+        if on_exists != "unique":
+            return _fail(OutputExistsError(f"output already exists: {out_path}"))
+        if all(os.path.lexists(candidate) for candidate in _unique_candidates(out_path, reserved)):
+            return _fail(_no_free_name(out_path))
+
     def _source_unchanged(item):
         return content_fingerprint(Path(item.path), cancel_event=cancel_event) == item.content_fingerprint
 
@@ -369,18 +440,14 @@ def render_static(
         return _fail(exc)
     except OSError as exc:
         return _fail(ExportError(f"source unreadable: {exc}"))
-    out_path = Path(out_path).resolve()
-    if any(out_path == Path(item.path).resolve() for item in sources.values()):
-        return _fail(OutputExistsError("output path must differ from the source path"))
     try:
+        reserved.update(check_destination())
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        _check_output_folder(folder)
+    except RuntimeError as exc:
+        return _fail(exc)
     except OSError as exc:
         return _fail(ExportError(f"output directory unavailable: {exc}"))
-    if out_path.exists():
-        if on_exists != "unique":
-            return _fail(OutputExistsError(f"output already exists: {out_path}"))
-        if all(candidate.exists() for candidate in _unique_candidates(out_path)):
-            return _fail(_no_free_name(out_path))
 
     transformed = False
     try:
@@ -388,7 +455,8 @@ def render_static(
             if probe_display_transform(Path(item.path), tools, item.video.index,
                                        timeout_s=config.timeout_s, cancel_event=cancel_event):
                 transformed = True
-    except (OSError, ProbeError, UnsupportedSourceError) as exc:
+        reserved.update(check_destination())
+    except (OSError, ProbeError, UnsupportedSourceError, RuntimeError) as exc:
         return _fail(exc)
 
     if cancel_event is not None and cancel_event.is_set():
@@ -399,14 +467,19 @@ def render_static(
     # 2. build argv; temp file in the OUTPUT directory (same volume -> atomic).
     # The temp name carries the FULL job_id (uuid) and is exclusively ours:
     # we never delete or overwrite a path we did not create ourselves.
-    tmp_out = out_path.with_name(f".{out_path.name}.tmp-{job_id}.partial")
+    tmp_out = out_path.with_name(f".{temporary_label(out_path)}.tmp-{job_id}.partial")
     try:
+        _check_output_folder(folder)
         fd = os.open(tmp_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        os.close(fd)
+        try:
+            staged = StagedFile(fd)
+        finally:
+            os.close(fd)
+    except RuntimeError as exc:
+        return _fail(exc)
     except OSError as exc:
         return _fail(ExportError(f"cannot exclusively create temp artifact: {exc}"))
-    command_dir = None
-    final = None
+    command_dir = camera_folder = None
     try:
         # Output validation and cache diagnostics share the same job controls.
         def _check_frame_count(actual: int) -> None:
@@ -510,21 +583,40 @@ def render_static(
             events.append(("backend", "cached-preview remux=cpu-copy; no projection/encoding"))
         elif dynamic:
             from vibecut.render.dynamic import build_sequence_argv, probe_backends
-            command_dir = tempfile.TemporaryDirectory(prefix=".vibecut-camera-", dir=out_path.parent)
+            _check_output_folder(folder)
+            # A finalizer must not recursively clean a different directory
+            # that took over this pathname during a lengthy encode.
+            command_dir = tempfile.TemporaryDirectory(prefix=".vibecut-camera-", dir=out_path.parent, delete=False)
+            camera_folder = OutputDirectory(Path(command_dir.name))
             if config.backend == "auto":
                 nvdec, nvenc, backend_events = probe_backends(tools, Path(command_dir.name), config.timeout_s, cancel_event)
                 events.extend(backend_events)
+                _check_output_folder(camera_folder)
             events.append(("backend", f"decode={'nvdec' if nvdec else 'cpu'} projection=cpu-v360 encode={'nvenc' if nvenc else 'libx264'}"))
             argv = tools.ffmpeg_argv(*build_sequence_argv(sources, plan, config, tmp_out, Path(command_dir.name), nvdec=nvdec, nvenc=nvenc, cancel_event=cancel_event))
         else:
             argv = tools.ffmpeg_argv(*build_ffmpeg_argv(source, plan, config, tmp_out))
 
         # 3-4. run and wait for the REAL process exit
-        res = tools.run(argv, timeout_s=config.timeout_s, cancel_event=cancel_event)
+        def run_encoder(command):
+            _check_output_folder(folder)
+            if camera_folder is not None:
+                _check_output_folder(camera_folder)
+            _check_staged(staged, tmp_out)
+            try:
+                result = tools.run(command, timeout_s=config.timeout_s, cancel_event=cancel_event)
+            finally:
+                staged.record_write(tmp_out)
+            _check_output_folder(folder)
+            _check_staged(staged, tmp_out)
+            return result
+
+        res = run_encoder(argv)
         if dynamic and (nvdec or nvenc) and not res.cancelled and not res.timed_out and (res.returncode != 0 or res.stderr_tail.strip()):
             events.append(("cpu-fallback", res.stderr_tail.decode("utf-8", "replace")[:1200]))
+            _check_output_folder(camera_folder)
             argv = tools.ffmpeg_argv(*build_sequence_argv(sources, plan, config, tmp_out, Path(command_dir.name), cancel_event=cancel_event))
-            res = tools.run(argv, timeout_s=config.timeout_s, cancel_event=cancel_event)
+            res = run_encoder(argv)
             events.append(("backend", "decode=cpu projection=cpu-v360 encode=libx264"))
         if res.cancelled:
             events.append(("cancelled", f"duration={res.duration_s:.2f}s"))
@@ -593,14 +685,15 @@ def render_static(
 
         # 7. Commit the validated file without replacing another job's output.
         try:
-            final = (_commit_unique(tmp_out, out_path, cancel_event=cancel_event) if on_exists == "unique"
-                     else commit_artifact(tmp_out, out_path))
+            reserved.update(check_destination())
+            final = _commit_checked(staged, tmp_out, out_path, reserved, folder=folder,
+                                    unique=on_exists == "unique", cancel_event=cancel_event)
         except (OutputExistsError, ExportError) as exc:
             if cached_payload is not None:
                 events.append(("cache-kept", "cached preview validated and decoded; commit failed on the output side"))
             return _fail(exc)
-        if final is None:  # cancelled between candidate commits
-            events.append(("cancelled", "before unique commit retry"))
+        if final is None:
+            events.append(("cancelled", "before commit"))
             return RenderResult(job_id=job_id, status="cancelled", cache_key=cache_key, events=tuple(events))
         if final != out_path:
             events.append(("unique-output", str(final)))
@@ -609,17 +702,23 @@ def render_static(
         # 8. Cache generation is optional. Once published, the artifact and
         # its exact name survive cancellation of the remaining cache work.
         if (cache is not None and cache_key is not None and cached_payload is None
-                and not (cancel_event is not None and cancel_event.is_set())):
+                and not (cancel_event is not None and cancel_event.is_set()) and folder.unchanged()):
             def check_copy():
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("cancelled preview cache copy")
+                if (not folder.unchanged() or not staged.unchanged(tmp_out)
+                        or not staged.unchanged(final)):
+                    raise InterruptedError("output changed during preview cache copy")
+
+            def copy_preview(target):
+                check_copy()
+                return copy_file_checked(tmp_out, target, check_copy)
 
             try:
                 cache.put_atomic(
                     cache_key,
                     meta={"kind": "render-manifest", "artifact": str(final), "job_id": job_id},
-                    payload_writer=(lambda target: copy_file_checked(final, target, check_copy))
-                    if dynamic and config.preview else None,
+                    payload_writer=copy_preview if dynamic and config.preview else None,
                 )
             except OSError:
                 pass  # cache bookkeeping is best-effort; artifact is already committed
@@ -630,11 +729,19 @@ def render_static(
     except Exception as exc:
         return _fail(exc)
     finally:
-        if final is None:
-            _remove_temp_artifact(tmp_out)
-        if command_dir is not None:
+        try:
+            if folder.unchanged() and staged.unchanged(tmp_out):
+                _remove_temp_artifact(tmp_out)
+        finally:
+            staged.close()
+        if (command_dir is not None and camera_folder is not None
+                and folder.unchanged() and camera_folder.unchanged()):
             try:
                 command_dir.cleanup()
             except OSError as exc:
                 logging.getLogger(__name__).warning("Could not remove camera directory %s: %s", command_dir.name, exc)
+    if not folder.unchanged():
+        return _fail(OutputExistsError(f"视频已提交，但输出目录已变动。请在原目录查找  {final.name}"))
+    if not staged.unchanged(final):
+        return _fail(OutputExistsError(f"已提交的视频已变动，请检查原位置  {final}"))
     return RenderResult(job_id=job_id, status="succeeded", artifact=final, cache_key=cache_key, events=tuple(events))

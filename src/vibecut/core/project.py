@@ -39,6 +39,7 @@ from vibecut.core.contracts import (
     parse_frac,
     write_json_atomic,
 )
+from vibecut.core.output_paths import location_key
 from vibecut.core.sequence import SequencePlan
 
 PROJECT_SCHEMA_VERSION = 2  # v2 adds sequences; old readers must not silently discard them
@@ -70,6 +71,14 @@ def _load_sources(records: list[dict[str, Any]]) -> dict[str, MediaSource]:
         if existing != source:
             raise ValueError(f"conflicting source records for {source.source_id!r}")
     return sources
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    try:
+        return first.samefile(second)
+    except OSError:
+        # An unrelated registered file may be offline. Its name is still reserved.
+        return False
 
 
 class Project:
@@ -276,17 +285,28 @@ class Project:
 
     # -- domain helpers ----------------------------------------------------
 
-    def add_source(self, source: MediaSource) -> None:
+    def check_source_content(self, source: MediaSource) -> None:
+        """A changed file cannot become a new source by using a second name."""
+        path = Path(source.path).resolve()
+        location = location_key(path)
         for existing in self.sources.values():
-            if Path(existing.path).resolve() == Path(source.path).resolve():
-                if existing.content_fingerprint != source.content_fingerprint:
-                    raise ProjectError(f"source content changed since ingest: {source.path}")
+            if existing.content_fingerprint == source.content_fingerprint:
+                continue
+            registered = Path(existing.path).resolve()
+            if location_key(registered) == location or _same_file(registered, path):
+                raise ProjectError(f"source content changed since ingest: {source.path}")
+
+    def add_source(self, source: MediaSource) -> None:
+        self.check_source_content(source)
         if source.source_id in self.sources:
             existing = self.sources[source.source_id]
             if existing.content_fingerprint != source.content_fingerprint:
                 raise ProjectError("source_id collision with different fingerprint")
-            if Path(existing.path).resolve() != Path(source.path).resolve():
-                raise ProjectError("source relocation is unsupported; use the ingested path or a new project")
+            old, new = Path(existing.path).resolve(), Path(source.path).resolve()
+            if old != new:
+                if location_key(old) != location_key(new) or not _same_file(old, new):
+                    raise ProjectError("source relocation is unsupported; use the ingested path or a new project")
+                source = replace(source, path=existing.path)
             if source.stabilization_provenance == "none":
                 source = replace(source, stabilization_provenance=existing.stabilization_provenance)
         self.sources[source.source_id] = source
