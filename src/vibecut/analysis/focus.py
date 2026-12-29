@@ -31,7 +31,10 @@ _DURATION_RE = re.compile(
 )
 # Only nearby qualifiers count. Do not let e.g. "原片" apply to a later total.
 _LOCAL_BEFORE = re.compile(
-    r"(?:原片|原始?视频|全景视频|片源|素材|每(?:隔|个?镜头|个?片段|段)?|镜头|第|开头|中间|结尾|片头|片尾|各|"
+    r"(?:(?:原片|原始?视频|全景视频|片源|素材)(?:总共|一共|合计|共)?|"
+    r"(?:(?:每(?:隔|个?镜头|个?片段|段|次|个时刻|个|部分)?|各自?|分别|镜头|开头|中间|结尾|片头|片尾)都?"
+    r"|(?:尾|后|时刻|时间点)都)"
+    r"(?:只?(?:要|保留|留|选取|挑选|取|挑|剪|截取|选|来))?|第|"
     r"(?:不要|去掉|排除|跳过|删掉)(?:片头|片尾)?(?:开头|结尾|最?[前后]面?)?)"
     r"的?(?:总?时长|长度|总?长)?(?:是|有|为|控制在|最多|最少|至少|至多|不要超过|别超过|不超过)?(?:大概|大约|约)?$"
 )
@@ -40,8 +43,9 @@ _LOCAL_AFTER = re.compile(
     r"|^(?:处|时有|出现|出场)"
 )
 _TOTAL_BEFORE = re.compile(
-    r"(?:目标|成片|总共|输出|总?时长|总长|片长|剪(?:辑)?[成为出个]|(?:压缩|浓缩|精简|缩)[成为到]|做成|控制在)"
-    r"的?(?:总?时长|长度|总?长)?(?:需要|要|是|为|:|：)?(?:大约|约)?$"
+    r"(?:目标|成片|总共|一共|合计(?:用时)?|共|整体|整片|全片|输出|总?时长|总长|片长|"
+    r"剪(?:辑)?[成为出个]|(?:压缩|浓缩|精简|缩)[成为到]|做成|控制在)"
+    r"的?(?:总?时长|长度|总?长)?(?:只?需(?:要)?|只?要|是|为|:|：)?(?:大约|约)?$"
 )
 _TOTAL_AFTER = re.compile(r"^的?(?:成片|短片|短视频)")
 _SPLIT_RE = re.compile(r"[，,。.、;；\s]+")
@@ -169,8 +173,10 @@ def _duration_from_text(text: str, default: Fraction) -> Fraction:
         if before.endswith("分之") or after.startswith("热度"):
             continue
         # In "第5秒至8秒", the second number is another position.
+        # A list like "分别留2秒、3秒" extends the same local scope.
         connected = _RANGE.fullmatch(before) or (i and not before and match["negative"])
-        if local and (connected or re.fullmatch(r"(?:和|及|与|、)(?:开头|结尾|最?[前后]面?)", before)):
+        if local and (connected or (before == "、" and not _TOTAL_AFTER.search(after))
+                      or re.fullmatch(r"(?:和|及|与|、)(?:开头|结尾|最?[前后]面?)", before)):
             continue
         local = bool(_LOCAL_BEFORE.search(before) or _LOCAL_AFTER.search(after)
                      or (not total and re.match(r"^的?(?:360°?)?全景视频", after))
