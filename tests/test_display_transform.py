@@ -714,7 +714,27 @@ def test_no_picture_cannot_prove_a_coded_margin_is_padding(tools, tmp_path, monk
         probe_source(path, tools, declared_projection="equirect")
 
 
-def _edited_gops(tools, tmp_path, orientations):
+@requires_ffmpeg
+@pytest.mark.parametrize("repeat", [False, True])
+def test_preroll_must_not_repeat_the_container_matrix(tools, tmp_path, repeat):
+    raw = make_marker_equirect(tools, tmp_path / "raw.mp4", yaw_deg=90, pitch_deg=-35,
+                               fps=F(8), frames=16, span_deg=12)
+    bsf = ["-bsf:v", "h264_metadata=display_orientation=insert:flip=vertical"] if repeat else []
+    src = tmp_path / "mirrored.mp4"
+    result = run_ffmpeg(tools, [
+        "-ss", "0.125", "-display_vflip:v:0", "-i", str(raw), "-c", "copy", *bsf, str(src),
+    ])
+    assert result.returncode == 0, result.stderr
+    if repeat:
+        with pytest.raises(UnsupportedSourceError, match="frame-level display"):
+            probe_source(src, tools, declared_projection="equirect")
+        return
+
+    source = probe_source(src, tools, declared_projection="equirect")
+    assert (source.video.first_frame_seconds(), source.video.nb_frames) == (0, 15)
+
+
+def _edited_gops(tools, tmp_path, orientations, *, skip=9):
     """Skip one whole GOP and decode the next keyframe only as preroll."""
     import struct
 
@@ -744,10 +764,10 @@ def _edited_gops(tools, tmp_path, orientations):
     movie_scale, = struct.unpack_from(">I", movie, mvhd + 16)
     media_scale, = struct.unpack_from(">I", movie, mdhd + 16)
     assert movie_scale % 8 == media_scale % 8 == 0
-    duration = (8 * len(orientations) - 9) * movie_scale // 8
+    duration = (8 * len(orientations) - skip) * movie_scale // 8
     struct.pack_into(">I", movie, mvhd + 20, duration)
     struct.pack_into(">I", movie, tkhd + 24, duration)
-    struct.pack_into(">Ii", movie, elst + 12, duration, 9 * media_scale // 8)
+    struct.pack_into(">Ii", movie, elst + 12, duration, skip * media_scale // 8)
     src.write_bytes(movie)
     return src
 
@@ -767,18 +787,22 @@ def test_source_uses_the_edited_preroll_not_the_first_gop(tools, tmp_path, orien
 
 @requires_ffmpeg
 @pytest.mark.parametrize("orientations", ["MPPPP", "PMMMM"])
-def test_normalized_video_checks_preroll_even_with_visible_frames(tools, tmp_path, orientations):
+@pytest.mark.parametrize("skip", [9, 14])
+def test_normalized_video_checks_preroll_with_or_without_visible_frames(tools, tmp_path, orientations, skip):
     from vibecut.analysis.errors import ExtractionError
     from vibecut.analysis.extract import probe_asset_timing
 
-    src = _edited_gops(tools, tmp_path, orientations)
+    # Skip an entire GOP, then one or six frames. In the latter case
+    # all four video packets in the geometry probe are decoder preroll.
+    src = _edited_gops(tools, tmp_path, orientations, skip=skip)
+    count = 40 - skip
     if orientations == "PMMMM":
         with pytest.raises(ExtractionError, match="display transform") as err:
-            probe_asset_timing(tools, src, expected_fps=F(8), expected_frames=31)
+            probe_asset_timing(tools, src, expected_fps=F(8), expected_frames=count)
         assert err.value.stage == "asset-geometry"
         return
 
-    timing = probe_asset_timing(tools, src, expected_fps=F(8), expected_frames=31)
+    timing = probe_asset_timing(tools, src, expected_fps=F(8), expected_frames=count)
     assert timing.first_pts == timing.timeline_origin == 0
 
 

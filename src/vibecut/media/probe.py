@@ -731,6 +731,12 @@ def _preroll_frame(path: Path, tools: FFmpegTools, stream: dict[str, Any], *,
     frames = report.get("frames", [])
     if len(frames) != 1 or frames[0].get("stream_index") != 0:
         raise ProbeIncompleteError(error)
+    # The raw stream has no container matrix to inherit. A matching SEI
+    # is a second transform too, and can break the filter graph after a seek.
+    if _display_axes(frames[0]) is not None:
+        raise UnsupportedSourceError(
+            "unsupported frame-level display transform in video preroll。请导出只在容器中设置一次方向的画面"
+        )
     return frames[0]
 
 
@@ -813,25 +819,30 @@ def _probe_rendered_video(
     records = [item for item in probe.get("packets_and_frames", [])
                if item.get("stream_index") == v.get("index")]
     frames = [item for item in records if item.get("type") == "frame"]
-    if not frames:
+    flags = [item.get("flags") for item in records if item.get("type") == "packet"]
+    # A normalized input can start with several decoder-only packets.
+    # Its caller verifies displayed PTS separately. An output must still
+    # supply a picture here before we publish it or blame its cache.
+    preroll_only = video_only and bool(flags) and all(isinstance(f, str) and "D" in f for f in flags)
+    if not frames and not preroll_only:
         # An inconclusive probe is not proof of a corrupt cache entry.
         raise ProbeIncompleteError(
             "cannot verify output frame display geometry。起始包未得到视频画面，请使用开头可解码的文件"
         )
     # A discarded keyframe may be followed immediately by visible frames
     # with no orientation of their own. Audio priming is unrelated.
-    flags = next((item.get("flags") for item in records if item.get("type") == "packet"), None)
-    if not isinstance(flags, str) or not flags:
+    if not flags or not all(isinstance(f, str) and f for f in flags):
         raise ProbeIncompleteError("cannot verify video preroll。未读全视频起始包标记，请检查探测工具后重试")
-    if "D" in flags:
-        frames.append(_preroll_frame(path, tools, v, deadline=deadline, cancel_event=cancel_event))
+    has_preroll = "D" in flags[0]
     try:
+        if has_preroll:
+            frames.append(_preroll_frame(path, tools, v, deadline=deadline, cancel_event=cancel_event))
         if any(_display_axes(item) not in (None, (65536, 65536)) for item in [v, *frames]):
             raise ArtifactValidationError("output carries an unapplied display transform")
         _check_coded_window(v, frames, path=path, tools=tools, deadline=deadline, cancel_event=cancel_event)
     except UnsupportedSourceError as exc:
         raise ArtifactValidationError(f"invalid output display transform: {exc}") from exc
-    if not video_only and "D" in flags:
+    if not video_only and has_preroll:
         # MP4 nb_frames includes decoder-only samples. Only artifacts
         # with video preroll need this extra scan. Analysis already
         # verifies the displayed PTS independently on every asset.
