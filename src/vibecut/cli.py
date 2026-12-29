@@ -491,6 +491,11 @@ def _cmd_export(args: argparse.Namespace) -> int:
         return _export_locked(args, project, tools)
 
 
+def _project_media_paths(project) -> tuple[Path, ...]:
+    # An unplugged drive must not make a registered path available for reuse.
+    return tuple(Path(item.path) for item in (*project.sources.values(), *project.assets))
+
+
 def _export_locked(args, project, tools) -> int:
     import vibecut.core.jobs as jobs
     from vibecut.core.cache import Cache
@@ -531,6 +536,7 @@ def _export_locked(args, project, tools) -> int:
         result = render_static(
             plan, source, tools, args.output, config,
             on_exists="unique" if args.unique_suffix else "fail",
+            protected_paths=_project_media_paths(project),
             cache=cache, cancel_event=cancel_event, job_id=job_id,
         )
         return _record_result(project, result, job_id)
@@ -678,6 +684,7 @@ def _render_plan_locked(args, project, tools, plan):
                                     backend="cpu" if args.cpu else "auto", preview=args.preview)
         result = render_sequence(plan, project.sources, tools, args.output, config,
                                  on_exists="unique" if args.unique_suffix else "fail",
+                                 protected_paths=_project_media_paths(project),
                                  cache=Cache(project.path.parent / ".vibecut-cache"), job_id=job_id,
                                  cancel_event=cancel_event,
                                  accept_derived=args.accept_derived, on_ready=register if defer_registration else None)
@@ -858,7 +865,7 @@ def _autocut_project(args):
         raise ProjectError("输出路径与工程锁冲突，请更换预览位置")
     if lock.is_file() and lock.samefile(args.input):
         raise ProjectError("原片与工程锁指向同一文件，请更换工程目录")
-    if any(conflicts(Path(item.path).resolve()) for item in (*project.sources.values(), *project.assets)):
+    if any(conflicts(media.resolve()) for media in _project_media_paths(project)):
         raise ProjectError("输出路径与已登记的工程素材冲突，请选择其他位置")
     return project, draft, new_project
 

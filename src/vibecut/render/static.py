@@ -104,11 +104,25 @@ def _dec(f: Fraction, digits: int = 6) -> str:
 _MAX_UNIQUE_SUFFIX = 999  # the requested name plus stem-1 .. stem-999
 
 
-def _unique_candidates(final: Path):
-    """``final`` itself, then ``stem-N.ext`` for N = 1.._MAX_UNIQUE_SUFFIX."""
+def _reserved_outputs(directory: Path, media: set[Path]) -> set[Path]:
+    """Keep missing files and the first directory leading to each file free."""
+    reserved = set()
+    for item in media:
+        path = item.resolve()
+        if directory.is_relative_to(path):
+            raise OutputExistsError(f"输出目录占用了工程素材路径，请更换位置  {path}")
+        if path.is_relative_to(directory):
+            reserved.add(directory / path.relative_to(directory).parts[0])
+    return reserved
+
+
+def _unique_candidates(final: Path, reserved: set[Path]):
+    """Only try names that can never block restoration of project media."""
     yield final
     for i in range(1, _MAX_UNIQUE_SUFFIX + 1):
-        yield final.with_name(f"{final.stem}-{i}{final.suffix}")
+        candidate = final.with_name(f"{final.stem}-{i}{final.suffix}")
+        if candidate not in reserved:
+            yield candidate
 
 
 def _no_free_name(final: Path) -> OutputExistsError:
@@ -147,9 +161,10 @@ def commit_artifact(tmp: Path, final: Path) -> Path:
     return final
 
 
-def _commit_unique(tmp: Path, requested: Path, *, cancel_event: Optional[threading.Event] = None) -> Optional[Path]:
+def _commit_unique(tmp: Path, requested: Path, reserved: set[Path], *,
+                   cancel_event: Optional[threading.Event] = None) -> Optional[Path]:
     """Claim the first available name atomically. Return None on cancellation."""
-    for cand in _unique_candidates(requested):
+    for cand in _unique_candidates(requested, reserved):
         if cancel_event is not None and cancel_event.is_set():
             return None
         try:
@@ -320,6 +335,7 @@ def render_static(
     job_id: Optional[str] = None,
     accept_derived: bool = False,
     on_ready: Callable[[], None] | None = None,
+    protected_paths: tuple[Path, ...] = (),
 ) -> RenderResult:
     """Export after preflight. An on_ready error aborts before any artifact is created."""
     job_id = job_id or uuid.uuid4().hex
@@ -355,6 +371,23 @@ def render_static(
     if not dynamic and plan.camera.provenance != "user":
         return _fail(ExportError("static render requires explicit manual ('user') camera locks"))
 
+    # Reserve even inactive media before reading a potentially long source.
+    # All numbered attempts stay in this same directory under the project lock.
+    try:
+        out_path = Path(out_path).resolve()
+        media = set(protected_paths)
+        media.update(Path(item.path) for item in (source.values() if dynamic else (source,)))
+        reserved = _reserved_outputs(out_path.parent, media)
+        if out_path in reserved:
+            return _fail(OutputExistsError("output path must differ from the source path。请避开已登记的工程素材"))
+    except (OSError, RuntimeError) as exc:
+        return _fail(exc)
+    if out_path.exists():
+        if on_exists != "unique":
+            return _fail(OutputExistsError(f"output already exists: {out_path}"))
+        if all(candidate.exists() for candidate in _unique_candidates(out_path, reserved)):
+            return _fail(_no_free_name(out_path))
+
     def _source_unchanged(item):
         return content_fingerprint(Path(item.path), cancel_event=cancel_event) == item.content_fingerprint
 
@@ -369,18 +402,10 @@ def render_static(
         return _fail(exc)
     except OSError as exc:
         return _fail(ExportError(f"source unreadable: {exc}"))
-    out_path = Path(out_path).resolve()
-    if any(out_path == Path(item.path).resolve() for item in sources.values()):
-        return _fail(OutputExistsError("output path must differ from the source path"))
     try:
         out_path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         return _fail(ExportError(f"output directory unavailable: {exc}"))
-    if out_path.exists():
-        if on_exists != "unique":
-            return _fail(OutputExistsError(f"output already exists: {out_path}"))
-        if all(candidate.exists() for candidate in _unique_candidates(out_path)):
-            return _fail(_no_free_name(out_path))
 
     transformed = False
     try:
@@ -593,7 +618,7 @@ def render_static(
 
         # 7. Commit the validated file without replacing another job's output.
         try:
-            final = (_commit_unique(tmp_out, out_path, cancel_event=cancel_event) if on_exists == "unique"
+            final = (_commit_unique(tmp_out, out_path, reserved, cancel_event=cancel_event) if on_exists == "unique"
                      else commit_artifact(tmp_out, out_path))
         except (OutputExistsError, ExportError) as exc:
             if cached_payload is not None:

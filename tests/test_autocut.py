@@ -132,6 +132,71 @@ def test_one_step_preview_reopens_reuses_and_reedits_without_a_model(tools, tmp_
     assert len(center_pixels(tools, edited)) == 60 and draft.read_bytes() == automatic
 
 
+@requires_ffmpeg
+def test_offline_example_avoids_missing_media_even_after_a_race(tmp_path, tools, monkeypatch, capsys):
+    import shlex
+    from dataclasses import replace
+    from pathlib import Path
+    from vibecut.render import static
+
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tools.ffmpeg))
+    monkeypatch.setenv("VIBECUT_FFPROBE", str(tools.ffprobe))
+    root = tmp_path / "trip"
+    dest = tmp_path / "draft.mp4"
+    original = make_marker_equirect(tools, tmp_path / "draft-1.mp4", yaw_deg=0, pitch_deg=0, frames=30)
+    src = make_marker_equirect(tools, tmp_path / "new.mp4", yaw_deg=-90, pitch_deg=0, frames=120)
+    assert run("init", root, "--fps", 30) == 0
+    assert run("add-source", root, original, "--projection", "equirect", "--make-proxy") == 0
+    saved = Project.load(root / PROJECT_FILENAME)
+    proxy, = saved.assets
+    # A missing asset also needs its containing directory back.
+    folder = tmp_path / "draft-3.mp4"
+    saved.assets = [replace(proxy, path=str(folder / "proxy.mp4"))]
+    saved.save()
+    away = original.rename(tmp_path / "away.mp4")
+    lm = OfflineLM().start()
+    try:
+        fill_observe_script(lm, 2)
+        recommend(lm)
+        assert run("autocut", root, src, dest, *focus_args(lm)) == 0
+        report = capsys.readouterr().out
+    finally:
+        lm.stop()
+
+    recut = next(line for line in report.splitlines() if line.startswith("重剪预览"))
+    args = shlex.split(recut.split(" vibecut ", 1)[1])
+    assert args[0] == "recut" and "--unique-suffix" in args
+    claimed = tmp_path / "draft-2.mp4"
+    commit = static.commit_artifact
+
+    def compete(tmp, path):
+        if path == claimed:
+            with path.open("xb") as file:
+                file.write(b"other job")
+        return commit(tmp, path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(static, "commit_artifact", compete)
+        assert run(*args) == 0
+    assert not original.exists() and not folder.exists()
+    assert claimed.read_bytes() == b"other job"
+    actual = tmp_path / "draft-4.mp4"
+    reopened = Project.load(saved.path)
+    assert Path(reopened.jobs[-1].artifact) == actual and len(center_pixels(tools, actual)) == 120
+
+    before = saved.path.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(static, "content_fingerprint", lambda *a, **kw: pytest.fail("read source despite conflict"))
+        for conflict in (original, original / "child.mp4", folder, folder / "proxy.mp4"):
+            assert run("recut", root, args[2], conflict, "--preview", "--cpu") == 5
+        patch.setattr(static, "_MAX_UNIQUE_SUFFIX", 3)
+        assert run(*args) == 5  # all names are occupied or reserved
+    assert not original.exists() and not folder.exists() and saved.path.read_bytes() == before
+    away.rename(original)
+    assert run("add-source", root, original, "--projection", "equirect") == 0
+    assert len(Project.load(saved.path).sources) == 2
+
+
 @pytest.mark.parametrize("command, model", [("autocut", ""), ("autocut", "  "), ("analyze", "")])
 def test_explicit_blank_model_never_uses_the_default(command, model, tmp_path, monkeypatch, capsys):
     def unexpected():
