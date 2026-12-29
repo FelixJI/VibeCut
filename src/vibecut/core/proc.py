@@ -207,6 +207,7 @@ def run_bounded(
     poll_interval_s: float = 0.05,
     pipe_join_s: float = 2.0,
     hard_kill_after_s: float = 3.0,
+    stdin_file: Optional[BinaryIO] = None,
     stdout_file: Optional[BinaryIO] = None,
     stderr_file: Optional[BinaryIO] = None,
 ) -> ProcResult:
@@ -215,6 +216,8 @@ def run_bounded(
     ``timeout_s`` bounds execution; cleanup has at most two
     ``hard_kill_after_s`` waits and one shared ``pipe_join_s`` drain budget.
     Descendants are reclaimed even if the direct child has already exited.
+    A supplied ``stdin_file`` remains caller-owned. Its position may
+    change as the child reads or seeks. The default input is DEVNULL.
     ``stdout_file`` redirects large output to a caller-owned binary file;
     its handle remains caller-owned and stdout_tail is empty in that mode.
     stderr_file works the same way for standard error.
@@ -233,7 +236,7 @@ def run_bounded(
     popen_kwargs: dict = dict(
         stdout=stdout_file if stdout_file is not None else subprocess.PIPE,
         stderr=stderr_file if stderr_file is not None else subprocess.PIPE,
-        stdin=subprocess.DEVNULL,
+        stdin=stdin_file if stdin_file is not None else subprocess.DEVNULL,
         cwd=cwd,
         env=dict(env) if env is not None else None,
         bufsize=0,

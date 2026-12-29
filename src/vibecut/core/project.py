@@ -23,6 +23,7 @@ import os
 import time
 import threading
 import uuid
+from copy import deepcopy
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -96,6 +97,9 @@ class Project:
         self.plans = dict(plans)
         self.jobs = list(jobs)
         self.sequences = dict(sequences or {})
+        # A v1 tracking report describes the original job only. Keep it out
+        # of render inputs, cache keys and any newly edited version.
+        self._tracked_versions: dict[str, tuple[SequencePlan, dict[str, Any]]] = {}
         self._loaded_revision = revision
         self._on_disk_id = project_id if self.path.is_file() else None
         self._lock_owner: Optional[int] = None
@@ -142,6 +146,10 @@ class Project:
             )
         except (KeyError, ValueError, TypeError, AttributeError) as exc:
             raise ProjectFormatError(f"invalid project content in {path}: {exc}") from exc
+        project._tracked_versions = {
+            job: (project.sequences[job], row)
+            for job, row in raw.get("sequences", {}).items() if "tracking" in row
+        }
         # Bind to the file we actually read, even if it moved during parsing.
         project._on_disk_id = raw["project_id"]
         return project
@@ -149,6 +157,10 @@ class Project:
     # -- serialisation ---------------------------------------------------
 
     def to_payload(self) -> dict[str, Any]:
+        sequences = {}
+        for job, plan in self.sequences.items():
+            original = self._tracked_versions.get(job)
+            sequences[job] = deepcopy(original[1]) if original and original[0] == plan else plan.to_json()
         return {
             "project_schema_version": PROJECT_SCHEMA_VERSION,
             "contract_schema_version": CONTRACT_VERSION,
@@ -158,7 +170,7 @@ class Project:
             "sources": [s.to_json() for s in self.sources.values()],
             "assets": [a.to_json() for a in self.assets],
             "plans": {k: p.to_json() for k, p in self.plans.items()},
-            "sequences": {k: p.to_json() for k, p in self.sequences.items()},
+            "sequences": sequences,
             "jobs": [e.to_json() for e in self.jobs[-MAX_JOB_EVENTS:]],
         }
 
@@ -205,11 +217,8 @@ class Project:
                             f"project {self.path} is locked by another writer"
                         )
                     time.sleep(min(0.05, remaining))
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                os.write(fd, uuid.uuid4().hex[:8].encode("ascii"))
-            except OSError:
-                pass
+            # The OS lock also works on an empty file. The path may
+            # already contain unrelated data, so never write a marker.
             self._lock_owner = threading.get_ident()
             self._lock_fd = fd
             yield fd
