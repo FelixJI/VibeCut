@@ -208,6 +208,33 @@ def test_observe_repairs_unpaired_surrogate_before_caching(field, value):
         lm.stop()
 
 
+def test_duplicate_service_content_cannot_replace_a_failed_batch():
+    lm = OfflineLM().start()
+    try:
+        client, meter = _client(lm)
+        reply = _escaped_reply(observe_payload(list(_observe_meta())))
+        reply["raw"] = reply["raw"].replace('"content":', '"content":"invalid","content":', 1)
+        lm.chat_script.append(reply)
+        with pytest.raises(ModelAPIError) as exc:
+            client.observe(_observe_images(), _observe_meta())
+        assert exc.value.code == "bad-json"
+        assert meter.request_count == 1 and meter.retry_count == 0
+    finally:
+        lm.stop()
+
+
+def test_contradictory_model_inventory_is_not_a_vision_confirmation(monkeypatch):
+    reply = b'{"data":[{"id":"local","type":"llm","type":"vlm","state":"loaded"}]}'
+    transport = LoopbackTransport("http://127.0.0.1:1234")
+    monkeypatch.setattr(transport, "request", lambda *args, **kwargs: (200, {}, reply))
+    meter = MeteringReport()
+    client = ModelClient(transport, "local", metering=meter)
+    with pytest.raises(ModelAPIError) as exc:
+        client.probe()
+    assert exc.value.code == "bad-json"
+    assert meter.request_count == 0 and len(meter.requests) == 1
+
+
 def test_invalid_unicode_service_envelope_is_a_metered_api_error():
     lm = OfflineLM().start()
     try:
