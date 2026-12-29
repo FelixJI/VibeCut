@@ -37,6 +37,8 @@ def _require_ffmpeg_ok(res, what: str) -> None:
         raise ModelCancelledError(f"{what} cancelled")
     if res.timed_out:
         raise ExtractionError(f"{what} timed out", code="timeout")
+    if not res.pipes_drained:
+        raise ExtractionError(f"{what}: incomplete FFmpeg diagnostics")
     tail = res.stderr_tail.decode("utf-8", "replace").strip()[-300:]
     if res.returncode != 0 or tail:
         raise ExtractionError(f"{what} failed rc={res.returncode}: {tail}")

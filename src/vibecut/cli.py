@@ -736,7 +736,8 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
 
         cancel_event = threading.Event()
         try:
-            result = analyze(source, asset, tools, cache, config, focus, cancel_event=cancel_event)
+            result = analyze(source, asset, tools, cache, config, focus, cancel_event=cancel_event,
+                             project_fps=project.fps)
         except KeyboardInterrupt:
             cancel_event.set()
             print("cancelled", file=sys.stderr)
