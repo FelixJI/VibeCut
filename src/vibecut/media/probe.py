@@ -577,7 +577,7 @@ def _check_coded_window(stream: dict[str, Any], frames: list[dict[str, Any]], *,
     width, height = stream.get("width"), stream.get("height")
     coded_w, coded_h = stream.get("coded_width"), stream.get("coded_height")
     if not all(type(n) is int and n > 0 for n in (width, height, coded_w, coded_h)):
-        raise ProbeError("cannot verify coded display dimensions")
+        raise ProbeIncompleteError("cannot verify coded display dimensions。未读全画面编码尺寸，请检查探测工具后重试")
 
     def fits(block_w: int, block_h: int) -> bool:
         return (0 <= coded_w - width <= (-width) % block_w
@@ -592,16 +592,16 @@ def _check_coded_window(stream: dict[str, Any], frames: list[dict[str, Any]], *,
             raise UnsupportedSourceError(message)
         index = stream.get("index")
         if type(index) is not int or index < 0:
-            raise ProbeError("cannot select video stream for padding check")
+            raise ProbeIncompleteError("cannot select video stream for padding check。未读全编码补齐所需的轨道信息，请检查探测工具后重试")
         block = _sps_block_size(path, tools, index, codec, deadline, cancel_event)
         if not fits(*block):
             raise UnsupportedSourceError(message)
     for frame in frames:
         if not all(type(frame.get(k)) is int and frame[k] > 0 for k in ("width", "height")):
-            raise ProbeError("cannot verify uncropped frame dimensions")
+            raise ProbeIncompleteError("cannot verify uncropped frame dimensions。未读全原始帧尺寸，请检查探测工具后重试")
         edges = [frame.get(name) for name in _CROP_FIELDS]
         if not all(type(n) is int and n >= 0 for n in edges):
-            raise ProbeError("cannot verify codec crop offsets")
+            raise ProbeIncompleteError("cannot verify codec crop offsets。未读全编码裁边信息，请检查探测工具后重试")
         left, top, right, bottom = edges
         if (left or top or (frame["width"], frame["height"]) != (coded_w, coded_h)
                 or width + right != coded_w or height + bottom != coded_h):
@@ -627,10 +627,16 @@ def _display_axes(stream: dict[str, Any]) -> tuple[int, int] | None:
     # A container clean aperture changes what v360 sees, even when both
     # the encoded and the cropped sizes have the expected aspect ratio.
     sides = stream.get("side_data_list", [])
-    if not isinstance(sides, list) or any(not isinstance(side, dict) for side in sides):
-        raise ProbeIncompleteError("incomplete display side data。请检查探测工具后重试")
+    incomplete_side = "incomplete display side data。未读全附加信息类型，请检查探测工具后重试"
+    if not isinstance(sides, list):
+        raise ProbeIncompleteError(incomplete_side)
     for side in sides:
-        if side.get("side_data_type") == "Frame Cropping" or any(key in side for key in _CROP_FIELDS):
+        # An empty record can be a display matrix with all its requested
+        # fields missing, not evidence that the frame has no transform.
+        kind = side.get("side_data_type") if isinstance(side, dict) else None
+        if not isinstance(kind, str) or not kind.strip():
+            raise ProbeIncompleteError(incomplete_side)
+        if kind == "Frame Cropping" or any(key in side for key in _CROP_FIELDS):
             if any(type(side.get(key)) is not int for key in _CROP_FIELDS):
                 raise ProbeIncompleteError("incomplete display crop。未读全裁切信息，请检查探测工具后重试")
             if any(side[key] != 0 for key in _CROP_FIELDS):
@@ -688,7 +694,7 @@ def probe_display_transform(path: Path, tools: FFmpegTools, index: int, *, timeo
     ], timeout_s=timeout_s, cancel_event=cancel_event)
     streams = report.get("streams", [])
     if len(streams) != 1 or streams[0].get("index") != index or streams[0].get("codec_type") != "video":
-        raise ProbeError("cannot verify video display transform")
+        raise ProbeIncompleteError("cannot verify video display transform。未读全视频轨道的显示信息，请检查探测工具后重试")
     axes = _display_axes(streams[0])
     frames = report.get("frames", [])
     _check_coded_window(streams[0], frames, path=path, tools=tools, deadline=deadline, cancel_event=cancel_event)

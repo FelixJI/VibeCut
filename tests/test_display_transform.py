@@ -181,40 +181,46 @@ def test_frame_only_or_repeated_orientation_stops_before_editing(tmp_path, tools
         probe_source(src, tools, declared_projection="equirect")
 
 
-def _omit_matrix_values(tools, patch, *, level="frame", keep=""):
+def _limit_display_fields(tools, patch, fields, *, level="frame", outputs_only=False):
     """Run real ffprobe, requesting only part of its display side data."""
     argv = type(tools).ffprobe_argv
 
     def limited(self, *args):
-        prefix = f"{level}_side_data=side_data_type,"
-        return argv(self, *(arg.replace(prefix + "displaymatrix,rotation,", prefix + keep)
+        if outputs_only and "-show_format" not in args:
+            return argv(self, *args)
+        prefix = f"{level}_side_data="
+        return argv(self, *(arg.replace(prefix + "side_data_type,displaymatrix,rotation,", prefix + fields)
                             for arg in args))
 
     patch.setattr(type(tools), "ffprobe_argv", limited)
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("where", ["stream", "frame", "angle-missing", "master"])
-def test_matrix_type_without_values_is_inconclusive(tools, tmp_path, monkeypatch, where):
+@pytest.mark.parametrize("where,fields", [
+    ("stream", "side_data_type,"), ("frame", "side_data_type,"), ("frame", "side_data_type,displaymatrix,"),
+    ("master", "side_data_type,"), ("stream", ""), ("frame", ""), ("master", ""),
+])
+def test_missing_display_fields_are_inconclusive(tools, tmp_path, monkeypatch, where, fields):
     from vibecut.analysis.errors import ExtractionError
     from vibecut.analysis.extract import probe_asset_timing
 
+    message = "incomplete display matrix" if fields else "incomplete display side data"
     raw = _marker(tools, tmp_path / "input.mp4", 90, 45)
     path = tmp_path / "mirror.mp4"
     if where == "stream":
         _remux(tools, raw, path, "-display_vflip:v:0")
-        _omit_matrix_values(tools, monkeypatch, level="stream")
+        _limit_display_fields(tools, monkeypatch, fields, level="stream")
     else:
         result = run_ffmpeg(tools, ["-i", str(raw), "-c", "copy", "-bsf:v",
                                     "h264_metadata=display_orientation=insert:flip=vertical", str(path)])
         assert result.returncode == 0, result.stderr
-        _omit_matrix_values(tools, monkeypatch, keep="displaymatrix," if where == "angle-missing" else "")
+        _limit_display_fields(tools, monkeypatch, fields)
     if where == "master":
-        with pytest.raises(ExtractionError, match="incomplete display matrix") as exc:
+        with pytest.raises(ExtractionError, match=message) as exc:
             probe_asset_timing(tools, path, expected_fps=F(2), expected_frames=2)
         assert exc.value.stage == "asset-geometry"
     else:
-        with pytest.raises(probe.ProbeError, match="incomplete display matrix"):
+        with pytest.raises(probe.ProbeError, match=message):
             probe_source(path, tools, declared_projection="equirect")
 
 
@@ -249,14 +255,15 @@ def test_transformed_cache_hit_fails_before_commit_and_can_retry(tools, tmp_path
     cache.put_atomic(key, meta=meta, payload_writer=lambda path: shutil.copyfile(bad, path))
     dest = tmp_path / "retry.mp4"
     if transform == "mirror":
-        # Even the type alone identifies a transform. Missing values
-        # cannot prove corruption or justify eviction of this generation.
-        with monkeypatch.context() as limited:
-            _omit_matrix_values(tools, limited, keep="rotation," if audio else "")
-            attempt = preview(dest)
-        assert attempt.status == "failed" and "incomplete display matrix" in attempt.error
-        assert "cache-hit" in dict(attempt.events) and "cache-corrupt" not in dict(attempt.events)
-        assert not dest.exists() and cache.has(key)
+        # Neither an unlabelled record nor the type alone confirms the
+        # transform. Don't publish it or evict an unverified generation.
+        for fields in ("", "side_data_type,rotation," if audio else "side_data_type,"):
+            with monkeypatch.context() as limited:
+                _limit_display_fields(tools, limited, fields, outputs_only=True)
+                attempt = preview(dest)
+            assert attempt.status == "failed" and "incomplete display" in attempt.error
+            assert "cache-hit" in dict(attempt.events) and "cache-corrupt" not in dict(attempt.events)
+            assert not dest.exists() and cache.has(key)
     hit = preview(dest)
     assert hit.status == "failed" and "display" in hit.error
     events = [name for name, _ in hit.events]
@@ -636,3 +643,35 @@ def test_incomplete_display_probe_cannot_approve_media(tools, tmp_path, monkeypa
     retry = preview(dest)
     assert retry.status == "succeeded" and "cache-hit" in dict(retry.events)
     _assert_marker(tools, dest, 160, 90, 2)
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("field,reason", [
+    ("crop_bottom", "codec crop offsets"), ("height", "uncropped frame dimensions"),
+])
+def test_missing_coded_window_explains_unverified_geometry(tools, tmp_path, monkeypatch, field, reason):
+    from vibecut.analysis.errors import ExtractionError
+    from vibecut.analysis.extract import probe_asset_timing
+
+    path = _marker(tools, tmp_path / "scene.mp4", 90, 45)
+    argv = type(tools).ffprobe_argv
+
+    def partial_frame(self, *args):
+        reduced = ",".join(name for name in probe._DISPLAY_FRAME_FIELDS.split(",") if name != field)
+        return argv(self, *(arg.replace("frame=" + probe._DISPLAY_FRAME_FIELDS, "frame=" + reduced)
+                            for arg in args))
+
+    monkeypatch.setattr(type(tools), "ffprobe_argv", partial_frame)
+    with pytest.raises(ExtractionError, match=reason) as err:
+        probe_asset_timing(tools, path, expected_fps=F(2), expected_frames=2)
+    assert err.value.stage == "asset-geometry"
+    with pytest.raises(probe.ProbeIncompleteError, match=reason):
+        probe_source(path, tools, declared_projection="equirect")
+
+
+def test_side_data_type_distinguishes_unrelated_sei_from_an_unidentified_record():
+    sei = {"side_data_type": "H.26[45] User Data Unregistered SEI message"}
+    assert probe._display_axes({"side_data_list": [sei]}) is None
+    for name in (None, "", "  ", 0):
+        with pytest.raises(probe.ProbeIncompleteError, match="incomplete display side data"):
+            probe._display_axes({"side_data_list": [sei, {"side_data_type": name}]})
