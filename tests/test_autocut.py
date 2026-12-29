@@ -406,6 +406,9 @@ def test_output_location_rules_keep_legal_names_across_platforms():
         for part in ('clip.mp4:preview.mp4', 'a|b', 'foo?', 'a\tb', 'nul.mov', 'Com¹', 'LPT3.txt'):
             assert output_name_error(normal.parent / part / "draft.mp4")
         assert not output_name_error(normal.parent / "comfort" / "auxiliary.mp4")
+    for title in ("旅:风景.mp4", "9:00.mp4", "?:标题.mp4"):
+        assert output_name_error(PureWindowsPath(title))
+    assert not output_name_error(PureWindowsPath("D:风景.mp4"))
     unix = PurePosixPath("/mnt/trip/scene. /take:2.mp4")
     assert not output_name_error(unix)
     assert location_key(unix) == unix and location_key(unix) != PurePosixPath("/mnt/trip/scene/take:2.mp4")
@@ -445,6 +448,75 @@ def test_windows_output_alias_cannot_occupy_missing_original(tmp_path, monkeypat
         else:
             assert run(command, project.path, "original", destination, "--preview", "--unique-suffix") == 5
         assert not away.exists() and project.path.read_bytes() == before
+
+
+def _dangling_directory_link(link, target):
+    target.mkdir()
+    if os.name == "nt":
+        # Exercise real junctions without requiring symbolic-link privileges.
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+    target.rename(link.with_name(link.name + ".moved"))
+    assert os.path.lexists(link) and not link.exists()
+
+
+@pytest.mark.parametrize("case", ["output", "analysis", "parent", "record", "lock"])
+def test_autocut_refuses_dangling_directory_entries_before_probe(tmp_path, monkeypatch, case):
+    src = tmp_path / "in.mp4"
+    src.write_bytes(b"input")
+    root = tmp_path / "trip"
+    root.mkdir()
+    path = root / PROJECT_FILENAME
+    target = tmp_path / "offline"
+    out = tmp_path / "out.mp4"
+    link = {"output": out, "analysis": out.with_suffix(".analysis.json"), "parent": tmp_path / "dest",
+            "record": path, "lock": Project.create(root).lock_path}[case]
+    _dangling_directory_link(link, target)
+    if case == "parent":
+        out = link / "new" / out.name
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    monkeypatch.setattr(cli, "_probe_or_exit", lambda *a: pytest.fail("probed despite an occupied path"))
+    assert run("autocut", root, src, out, "--focus", "风景") == 5
+    assert os.path.lexists(link) and not target.exists() and not path.is_file()
+
+
+@requires_ffmpeg
+def test_link_arriving_after_analysis_cannot_redirect_preview_or_its_numbered_retry(tmp_path, tools, monkeypatch):
+    from pathlib import Path
+
+    root = tmp_path / "trip"
+    src = make_marker_equirect(tools, tmp_path / "in.mp4", yaw_deg=-90, pitch_deg=0, frames=120)
+    out = tmp_path / "draft.mp4"
+    draft = out.with_suffix(".analysis.json")
+    target = tmp_path / "offline"
+    occupied = tmp_path / "draft-1.mp4"
+    publish = cli._write_result_noclobber
+
+    def compete(*args, **kwargs):
+        saved = publish(*args, **kwargs)
+        assert saved and draft.is_file()
+        _dangling_directory_link(out, target)
+        return saved
+
+    monkeypatch.setattr(cli, "_resolve_tools", lambda: tools)
+    monkeypatch.setattr(cli, "_write_result_noclobber", compete)
+    lm = OfflineLM().start()
+    try:
+        fill_observe_script(lm, 2)
+        recommend(lm)
+        assert run("autocut", root, src, out, *focus_args(lm)) == 5
+    finally:
+        lm.stop()
+    project = Project.load(root / PROJECT_FILENAME)
+    assert not project.sequences and not project.jobs and not target.exists()
+    _dangling_directory_link(occupied, target)
+    assert run("render-sequence", root, draft, out, "--from-analysis", "--preview", "--cpu", "--unique-suffix") == 0
+    actual = tmp_path / "draft-2.mp4"
+    assert Path(Project.load(project.path).jobs[-1].artifact) == actual
+    assert len(center_pixels(tools, actual)) == 120
+    assert os.path.lexists(out) and os.path.lexists(occupied) and not target.exists()
 
 
 @pytest.mark.parametrize("conflict", ["same", "child", "parent", "analysis"])

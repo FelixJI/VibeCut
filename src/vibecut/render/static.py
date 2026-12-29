@@ -31,7 +31,7 @@ from vibecut.core.cache import Cache, copy_file_checked, normalized_key, render_
 from vibecut.core.contracts import EditPlan, MediaSource
 from vibecut.core.sequence import SequencePlan
 from vibecut.core.geometry import v360_filter
-from vibecut.core.output_paths import location_key, output_name_error, temporary_label
+from vibecut.core.output_paths import blocked_parent, location_key, output_name_error, temporary_label
 from vibecut.core.proc import run_bounded
 from vibecut.media.ffmpeg import FFmpegTools
 from vibecut.media.probe import (
@@ -376,9 +376,14 @@ def render_static(
     # Reserve even inactive media before reading a potentially long source.
     # All numbered attempts stay in this same directory under the project lock.
     try:
-        if issue := output_name_error(Path(out_path)):
+        out_path = Path(out_path)
+        if issue := output_name_error(out_path):
             return _fail(OutputExistsError(issue))
-        out_path = Path(out_path).resolve()
+        if parent := blocked_parent(out_path):
+            return _fail(OutputExistsError(f"上级路径无法用作目录  {parent}"))
+        # Never follow the last component. A link can arrive during analysis,
+        # and numbered retries must stay next to the name the user supplied.
+        out_path = out_path.parent.resolve() / out_path.name
         media = set(protected_paths)
         media.update(Path(item.path) for item in (source.values() if dynamic else (source,)))
         reserved = _reserved_outputs(out_path.parent, media)
@@ -386,10 +391,10 @@ def render_static(
             return _fail(OutputExistsError("output path must differ from the source path。请避开已登记的工程素材"))
     except (OSError, RuntimeError) as exc:
         return _fail(exc)
-    if out_path.exists():
+    if os.path.lexists(out_path):
         if on_exists != "unique":
             return _fail(OutputExistsError(f"output already exists: {out_path}"))
-        if all(candidate.exists() for candidate in _unique_candidates(out_path, reserved)):
+        if all(os.path.lexists(candidate) for candidate in _unique_candidates(out_path, reserved)):
             return _fail(_no_free_name(out_path))
 
     def _source_unchanged(item):

@@ -1,7 +1,8 @@
 """Compare media and output locations before creating any directories."""
 
 import ntpath
-from pathlib import PurePath, PureWindowsPath
+import os
+from pathlib import Path, PurePath, PureWindowsPath
 
 
 def temporary_label(path: PurePath) -> str:
@@ -21,6 +22,10 @@ def _windows_reserved(name: str) -> bool:
 
 def output_name_error(path: PurePath) -> str | None:
     if isinstance(path, PureWindowsPath):
+        # Python 3.12 can parse a title such as "旅:风景.mp4" as drive-relative.
+        drive = path.drive.removeprefix("\\\\?\\")
+        if len(drive) == 2 and drive.endswith(":") and not (drive.isascii() and drive[0].isalpha()):
+            return f"请使用有效的 Windows 盘符或更换标题中的冒号  {drive!r}"
         # Win32 can trim a component when mkdir creates it, even though
         # resolve() kept the spelling while the directory did not exist.
         for part in path.parts:
@@ -30,6 +35,16 @@ def output_name_error(path: PurePath) -> str | None:
                 return f"请更换 Windows 路径中的保留名称或非法字符，避免以点、空格结尾  {part!r}"
             if len(part.encode("utf-16-le", "surrogatepass")) > 2 * 255:
                 return f"请缩短 Windows 文件或目录名称  {part!r}"
+    return None
+
+
+def blocked_parent(path: Path) -> Path | None:
+    """A dangling directory link occupies a name even when exists() is false."""
+    for parent in path.parents:
+        if parent.is_dir():
+            break
+        if os.path.lexists(parent):
+            return parent
     return None
 
 

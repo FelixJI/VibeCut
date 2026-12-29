@@ -827,7 +827,8 @@ def _cmd_cast_candidates(args: argparse.Namespace) -> int:
 
 def _autocut_project(args):
     """Reject name collisions before creating a project or starting media work."""
-    from vibecut.core.output_paths import location_key, output_name_error
+    import os
+    from vibecut.core.output_paths import blocked_parent, location_key, output_name_error
     from vibecut.core.project import PROJECT_FILENAME, Project, ProjectError
 
     if not math.isfinite(args.render_timeout) or args.render_timeout <= 0:
@@ -836,6 +837,8 @@ def _autocut_project(args):
         raise ValueError("请为预览指定新的 .mp4 文件")
     if not args.input.is_file():
         raise ValueError("找不到全景原片")
+    if parent := blocked_parent(args.output):
+        raise ProjectError(f"上级路径无法用作目录  {parent}")
     # Do not let mkdir(parents=True) create an unused directory before
     # a ".." component that was absent from the collision checks.
     if ".." in args.output.parts:
@@ -844,9 +847,9 @@ def _autocut_project(args):
     for target in (args.project, args.output, draft):
         if issue := output_name_error(target):
             raise ProjectError(issue)
-    if args.output.exists() or args.output.is_symlink():
+    if os.path.lexists(args.output):
         raise ProjectError(f"预览目标已存在，请更换文件名  {args.output}")
-    if draft.exists() or draft.is_symlink():
+    if os.path.lexists(draft):
         raise ProjectError(f"分析记录已存在，请更换预览文件名  {draft}。"
                            "如其中有有效选片，可用 render-sequence 的 --from-analysis --preview 继续。")
     location = args.project
@@ -862,16 +865,15 @@ def _autocut_project(args):
             raise ValueError(f"新建工程请指定目录或 {PROJECT_FILENAME}")
         path = location / PROJECT_FILENAME
 
+    if parent := blocked_parent(path):
+        raise ProjectError(f"上级路径无法用作目录  {parent}")
+    if path.is_symlink() or path.is_junction():
+        raise ProjectError("请直接指定工程文件所在目录，不要使用指向工程文件的链接")
     record = path.resolve()
     if location_key(record) == input_location:
         raise ProjectError("原片不能用作工程文件")
-    for item in (path, args.output):
-        for parent in item.parents:
-            if parent.is_dir():
-                break
-            if parent.exists() or parent.is_symlink():
-                raise ProjectError(f"上级路径无法用作目录  {parent}")
-    targets = (location_key(args.output.resolve()), location_key(draft.resolve()))
+    directory = args.output.parent.resolve()
+    targets = (location_key(directory / args.output.name), location_key(directory / draft.name))
 
     def conflicts(other):
         # A file cannot later be restored where we have made a directory
@@ -881,13 +883,13 @@ def _autocut_project(args):
 
     if conflicts(record):
         raise ProjectError("工程路径与预览或分析文件冲突")
-    if path.is_symlink():
-        raise ProjectError("请直接指定工程文件所在目录，不要使用工程文件的符号链接")
     new_project = not path.is_file()
-    if new_project and path.exists():
+    if new_project and os.path.lexists(path):
         raise ProjectError("工程文件位置被目录占用")
     project = Project.create(path.parent) if new_project else _load_project(path)
     lock = project.lock_path
+    if os.path.lexists(lock) and not lock.is_file():
+        raise ProjectError(f"工程锁位置不可用，请检查工程目录  {lock}")
     if conflicts(lock.resolve()):
         raise ProjectError("输出路径与工程锁冲突，请更换预览位置")
     if lock.is_file() and lock.samefile(args.input):
