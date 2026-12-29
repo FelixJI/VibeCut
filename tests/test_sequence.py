@@ -815,8 +815,56 @@ def test_output_side_failures_after_cache_hit_keep_the_good_cache(
     assert any(name == "cache-hit" for name, _ in third.events)
 
 
+def _omit_sample_count(monkeypatch, renderer, value):
+    validate = renderer.validate_output
+
+    def without_count(*args, **kwargs):
+        probe = validate(*args, **kwargs)
+        video = next(s for s in probe["streams"] if s.get("codec_type") == "video")
+        if value is None:
+            video.pop("nb_frames", None)
+        else:
+            video["nb_frames"] = value
+        return probe
+
+    monkeypatch.setattr(renderer, "validate_output", without_count)
+
+
 @requires_ffmpeg
-def test_preview_rejects_hidden_last_picture_even_if_audio_fills_the_duration(cached_preview, tools, tmp_path):
+@pytest.mark.parametrize("count", [None, "N/A"])
+def test_unknown_sample_count_requires_a_complete_decode(cached_preview, tools, tmp_path, monkeypatch, count):
+    import vibecut.render.static as renderer
+
+    _, cache, first, render = cached_preview
+    meta, payload = cache.get(first.cache_key)
+    out = tmp_path / "retry.mp4"
+    _omit_sample_count(monkeypatch, renderer, count)
+    run = type(tools).run
+
+    def incomplete(self, argv, **kwargs):
+        result = run(self, argv, **kwargs)
+        if "null" in argv:
+            return replace(result, stdout_tail=b"frame=6\nprogress=continue\n")
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(type(tools), "run", incomplete)
+        attempt = render(out)
+    assert attempt.status == "failed" and not out.exists()
+    assert "cache-corrupt" not in dict(attempt.events) and cache.get(first.cache_key) == (meta, payload)
+    retry = render(out)
+    assert retry.status == "succeeded" and "cache-hit" in dict(retry.events)
+    assert decode_gray_frames(tools, out, 320, 180) == decode_gray_frames(tools, first.artifact, 320, 180)
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("mode", ["remux", "keep-edit", "write-failure", "unknown-short"])
+def test_preview_checks_the_pictures_after_remux_even_if_audio_fills_the_duration(
+    cached_preview, tools, tmp_path, monkeypatch, mode
+):
+    from pathlib import Path
+    import vibecut.render.static as renderer
+
     _, cache, first, render = cached_preview
     meta, payload = cache.get(first.cache_key)
     data = bytearray(payload.read_bytes())
@@ -836,13 +884,52 @@ def test_preview_rejects_hidden_last_picture_even_if_audio_fills_the_duration(ca
     assert int(video["nb_frames"]) == 6 and F(audio["duration"]) == F(1, 5)
     assert len(decode_gray_frames(tools, bad, 320, 180)) == 5
 
+    # Stream copy can rebuild the edit list and recover the last picture.
+    # Observe the actual temporary movie independently. Also exercise a
+    # known short output regardless of what the installed muxer does.
+    run = type(tools).run
+    pictures = []
+
+    def remux(self, argv, **kwargs):
+        result = run(self, argv, **kwargs)
+        if "copy" in argv and str(bad) in argv:
+            assert result.returncode == 0 and not result.stderr_tail
+            if mode == "write-failure":
+                return replace(result, returncode=1, stderr_tail=b"No space left on device")
+            temp = Path(argv[-1])
+            assert temp.parent == tmp_path and temp.suffix == ".partial"
+            if mode in ("keep-edit", "unknown-short"):
+                temp.write_bytes(data)
+            pictures.extend(decode_gray_frames(tools, temp, 320, 180))
+        return result
+
     out = tmp_path / "retry.mp4"
-    short = render(out)
-    assert short.status == "failed" and "frame count" in short.error
-    assert "cache-corrupt" in dict(short.events) and not bad.exists()
-    assert not out.exists() and not list(tmp_path.glob("*.partial"))
-    assert render(out).status == "succeeded"
-    assert decode_gray_frames(tools, out, 320, 180) == decode_gray_frames(tools, first.artifact, 320, 180)
+    with monkeypatch.context() as m:
+        m.setattr(type(tools), "run", remux)
+        if mode == "unknown-short":
+            _omit_sample_count(m, renderer, None)
+        attempt = render(out)
+
+    events = dict(attempt.events)
+    assert "cache-hit" in events and not list(tmp_path.glob("*.partial"))
+    if mode == "write-failure":
+        assert attempt.status == "failed" and "No space" in attempt.error
+        assert "cache-unverified" in events and cache.get(first.cache_key)[1] == bad
+        assert bad.exists() and not out.exists()
+        return
+
+    original = decode_gray_frames(tools, first.artifact, 320, 180)
+    assert len(original) == 6
+    if mode == "remux" and pictures == original:
+        assert attempt.status == "succeeded" and cache.get(first.cache_key)[1] == bad
+    else:
+        assert len(pictures) == 5
+        assert attempt.status == "failed" and "frame count 5 != 6" in attempt.error
+        assert "frame count 5 != 6" in events["cache-corrupt"]
+        assert not bad.exists() and payload.exists()
+        assert not out.exists()
+        assert render(out).status == "succeeded"
+    assert decode_gray_frames(tools, out, 320, 180) == original
 
 
 @requires_ffmpeg

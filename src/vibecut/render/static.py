@@ -249,6 +249,15 @@ def render_config_identity(config: StaticRenderConfig, plan: EditPlan | Sequence
     }
 
 
+class FrameCountError(ArtifactValidationError):
+    def __init__(self, actual: int, expected: int):
+        super().__init__(f"sequence frame count {actual} != {expected}")
+        self.actual = actual
+
+    def matches(self, other: Exception) -> bool:
+        return isinstance(other, FrameCountError) and self.actual == other.actual
+
+
 def _decoded_frame_count(report: bytes) -> int:
     """Only the final progress record proves how many pictures reached the null muxer."""
     lines = report.splitlines()
@@ -265,13 +274,20 @@ def _decoded_frame_count(report: bytes) -> int:
     return int(counts[0])
 
 
-def _check_cached_preview(payload: Path, validate, decode_to_eof) -> tuple[str, str]:
+def _check_cached_preview(payload: Path, validate, decode_to_eof, failure: Exception) -> tuple[str, str]:
     """Probe and decode the immutable input only after its remuxed output failed."""
-    probe_note = ""
+    probe_note = count_note = ""
     try:
         validate(payload)
     except (ProbeTimeoutError, ProbeCancelledError) as exc:
         return "cache-unverified", str(exc)
+    except FrameCountError as exc:
+        # A stream copy can change which samples are displayed. A failed
+        # write says nothing about the number it would have delivered.
+        if not exc.matches(failure):
+            return "cache-unverified", str(exc)
+        # Check the pictures too before removing this generation.
+        count_note = str(exc)
     except ArtifactValidationError as exc:
         return "cache-corrupt", f"{type(exc).__name__}: {exc}"
     except ProbeError as exc:  # ambiguous: bad media or a probe that could not open it - the decode decides
@@ -280,8 +296,10 @@ def _check_cached_preview(payload: Path, validate, decode_to_eof) -> tuple[str, 
         return "cache-unverified", f"payload probe did not run: {exc}"
     try:
         decoded = decode_to_eof(payload)
-    except ArtifactValidationError as exc:
-        return "cache-corrupt", f"{type(exc).__name__}: {exc}"
+    except FrameCountError as exc:
+        if not probe_note and exc.matches(failure):
+            return "cache-corrupt", str(exc)
+        return "cache-unverified", probe_note + str(exc)
     except Exception as exc:
         return "cache-unverified", f"payload decode did not run: {exc}"
     if decoded.cancelled or decoded.timed_out:
@@ -293,6 +311,8 @@ def _check_cached_preview(payload: Path, validate, decode_to_eof) -> tuple[str, 
         media_errors = ("invalid data found when processing input", "invalid nal unit size", "moov atom not found")
         event = "cache-corrupt" if any(error in diagnostic.lower() for error in media_errors) else "cache-unverified"
         return event, probe_note + "cached payload did not completely decode: " + diagnostic[-400:]
+    if count_note:
+        return "cache-unverified", count_note + " but full decode had the expected count"
     return ("cache-kept" if not probe_note else "cache-unverified"), probe_note + f"all streams to EOF seconds={decoded.duration_s:.4f}"
 
 
@@ -391,10 +411,10 @@ def render_static(
     final = None
     try:
         # Output validation and cache diagnostics share the same job controls.
-        def _check_frame_count(actual) -> None:
+        def _check_frame_count(actual: int) -> None:
             expected = int(plan.duration_rel * plan.project_fps)
-            if str(actual) != str(expected):
-                raise ArtifactValidationError(f"sequence frame count {actual} != {expected}")
+            if actual != expected:
+                raise FrameCountError(actual, expected)
 
         def _validate(path: Path) -> None:
             probe = validate_output(
@@ -411,7 +431,13 @@ def render_static(
 
             if dynamic:
                 video = next(s for s in probe["streams"] if s.get("codec_type") == "video")
-                _check_frame_count(probe.get("displayed_frame_count", video.get("nb_frames")))
+                # A fragmented MP4 can omit the sample count. The mandatory
+                # decode still has to prove the exact number of pictures.
+                count = probe.get("displayed_frame_count", video.get("nb_frames"))
+                if count not in (None, "N/A"):
+                    if not str(count).isdecimal():
+                        raise ArtifactProcessError("invalid video sample count")
+                    _check_frame_count(int(count))
 
         def _decode_to_eof(path: Path):
             # MP4 edit lists can hide trailing samples without any preroll.
@@ -459,7 +485,7 @@ def render_static(
             if cancel_event is not None and cancel_event.is_set():
                 return _fail(err, "cancelled")
             if cached_payload is not None:
-                verdict, detail = _check_cached_preview(cached_payload, _validate, _decode_to_eof)
+                verdict, detail = _check_cached_preview(cached_payload, _validate, _decode_to_eof, err)
                 if verdict == "cache-corrupt":
                     reason = "cancellation arrived" if cancel_event is not None and cancel_event.is_set() else None
                     if reason is None:
