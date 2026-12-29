@@ -812,6 +812,10 @@ def _probe_rendered_video(
                          f":frame_side_data={_DISPLAY_SIDE_FIELDS}",
     ], timeout_s=timeout_s, cancel_event=cancel_event)
     streams = probe.get("streams", [])
+    if not video_only and probe.get("format", {}).get("nb_streams") != len(streams):
+        raise ProbeIncompleteError("cannot verify complete output stream list")
+    if any(stream.get("codec_type") in (None, "", "N/A") for stream in streams):
+        raise ProbeIncompleteError("cannot verify output stream types")
     video = [s for s in streams if s.get("codec_type") == "video"]
     if len(video) != 1:
         raise ArtifactValidationError(f"expected exactly 1 video stream, found {len(video)}")
@@ -875,18 +879,26 @@ def validate_output(
     """
     probe, v = _probe_rendered_video(path, tools, timeout_s=timeout_s, cancel_event=cancel_event)
     audio = [s for s in probe["streams"] if s.get("codec_type") == "audio"]
+    # Missing evidence blocks delivery but must not condemn a cached
+    # input when the same probe also omits fields on a second read.
+    for field in ("codec_name", "pix_fmt", "avg_frame_rate", "color_primaries",
+                  "color_transfer", "color_space", "color_range"):
+        if v.get(field) in (None, "", "N/A"):
+            raise ProbeIncompleteError(f"missing output video {field}")
     if int(v["width"]) != expected_width or int(v["height"]) != expected_height:
         raise ArtifactValidationError(f"resolution {v['width']}x{v['height']} != {expected_width}x{expected_height}")
     if str(v.get("codec_name")) != "h264":
         raise ArtifactValidationError(f"video codec {v.get('codec_name')!r} != h264")
     if v.get("pix_fmt") != "yuv420p":
         raise ArtifactValidationError(f"output pixel format {v.get('pix_fmt')!r} != yuv420p")
-    out_fps = parse_frac(v.get("avg_frame_rate") or "0", name="out fps")
+    out_fps = parse_frac(v["avg_frame_rate"], name="out fps")
     if out_fps != expected_fps:
         raise ArtifactValidationError(f"output fps {v.get('avg_frame_rate')} != {expected_fps}")
     if expect_audio:
         if len(audio) != 1:
             raise ArtifactValidationError("audio stream missing but was expected")
+        if audio[0].get("codec_name") in (None, "", "N/A"):
+            raise ProbeIncompleteError("missing output audio codec_name")
         if str(audio[0].get("codec_name")) != "aac":
             raise ArtifactValidationError(f"audio codec {audio[0].get('codec_name')!r} != aac")
     elif audio:
@@ -907,7 +919,7 @@ def validate_output(
     try:
         duration = parse_frac(raw_duration, name="output duration")
     except (ValueError, OverflowError) as exc:
-        raise ArtifactValidationError(f"invalid output duration: {raw_duration!r}") from exc
+        raise ProbeIncompleteError(f"invalid output duration: {raw_duration!r}") from exc
     if duration <= 0:
         raise ArtifactValidationError(f"output duration must be positive, got {raw_duration!r}")
     frame_tol_s = tolerance_frames / float(expected_fps) + 0.05

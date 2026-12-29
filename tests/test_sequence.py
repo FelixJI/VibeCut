@@ -658,9 +658,13 @@ def test_mixed_source_fps_and_distinct_origins_keep_av_boundaries(tools, tmp_pat
 
 @pytest.fixture
 def cached_preview(tools, tmp_path):
+    return _make_preview(tools, tmp_path, audio=True)
+
+
+def _make_preview(tools, tmp_path, *, audio):
     src = make_marker_equirect(tools, tmp_path / "source.mp4", yaw_deg=0, pitch_deg=0, frames=6)
     source = probe_source(src, tools, declared_projection="equirect")
-    plan = sequence(source)
+    plan = sequence(source, audio=audio)
     cache = Cache(tmp_path / "cache")
     config = StaticRenderConfig(out_width=320, out_height=180, preview=True)
 
@@ -857,8 +861,88 @@ def test_unknown_sample_count_requires_a_complete_decode(cached_preview, tools, 
     assert decode_gray_frames(tools, out, 320, 180) == decode_gray_frames(tools, first.artifact, 320, 180)
 
 
+def _shorten_video(payload, pictures):
+    """Shorten a six-picture MP4 edit without removing samples or shortening audio."""
+    data = bytearray(payload.read_bytes())
+    fields = [(b"tkhd", 24), (b"elst", 12)]
+    if b"soun" in data:
+        assert data.index(b"vide") < data.index(b"soun")
+    else:
+        fields.append((b"mvhd", 20))
+    for box, offset in fields:
+        start = data.index(box)
+        assert data[start + 4] == 0
+        field = slice(start + offset, start + offset + 4)
+        duration = int.from_bytes(data[field], "big")
+        data[field] = (duration * pictures // 6).to_bytes(4, "big")
+    return data
+
+
 @requires_ffmpeg
-@pytest.mark.parametrize("mode", ["remux", "keep-edit", "write-failure", "unknown-short"])
+@pytest.mark.parametrize("missing", ["duration", "color_range", "avg_frame_rate", "pix_fmt", "audio_record"])
+def test_absent_probe_fields_block_delivery_without_removing_previews(
+    cached_preview, tools, tmp_path, monkeypatch, missing
+):
+    from vibecut.media import probe
+
+    _, cache, first, render = cached_preview
+    entry = cache.get(first.cache_key)
+    inspect = probe._ffprobe_json
+
+    def incomplete(tools, path, *args, **kwargs):
+        report = inspect(tools, path, *args, **kwargs)
+        if path.suffix == ".partial" or path == entry[1]:
+            if missing == "audio_record":
+                assert report["format"]["nb_streams"] == 2
+                audio = report["streams"].pop()
+                assert audio["codec_type"] == "audio"
+            else:
+                section = report["format"] if missing == "duration" else report["streams"][0]
+                section.pop(missing)
+        return report
+
+    out = tmp_path / "retry.mp4"
+    with monkeypatch.context() as m:
+        m.setattr(probe, "_ffprobe_json", incomplete)
+        attempt = render(out)
+    assert attempt.status == "failed" and "cache-hit" in dict(attempt.events)
+    reason = "stream list" if missing == "audio_record" else missing
+    assert reason in attempt.error
+    assert not out.exists() and not list(tmp_path.glob("*.partial"))
+    assert cache.get(first.cache_key) == entry
+    retry = render(out)
+    assert retry.status == "succeeded" and "cache-hit" in dict(retry.events)
+    assert decode_gray_frames(tools, out, 320, 180) == decode_gray_frames(tools, first.artifact, 320, 180)
+
+
+@requires_ffmpeg
+def test_short_movie_duration_cannot_explain_a_write_failure(tools, tmp_path, monkeypatch):
+    _, cache, first, render = _make_preview(tools, tmp_path, audio=False)
+    meta, original = cache.get(first.cache_key)
+    data = _shorten_video(original, 3)
+    cache.put_atomic(first.cache_key, meta=meta, payload_writer=lambda p: p.write_bytes(data))
+    _, short = cache.get(first.cache_key)
+    assert F(run_ffprobe_json(tools, short)["format"]["duration"]) == F(1, 10)
+    run = type(tools).run
+
+    def write_failure(self, argv, **kwargs):
+        result = run(self, argv, **kwargs)
+        if "copy" in argv and str(short) in argv:
+            return replace(result, returncode=1, stderr_tail=b"No space left on device")
+        return result
+
+    out = tmp_path / "retry.mp4"
+    with monkeypatch.context() as m:
+        m.setattr(type(tools), "run", write_failure)
+        attempt = render(out)
+
+    assert attempt.status == "failed" and "No space" in attempt.error
+    assert "cache-unverified" in dict(attempt.events) and not out.exists()
+    assert cache.get(first.cache_key)[1] == short and original.exists()
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("mode", ["remux", "keep-edit", "write-failure", "unknown-short", "partial-recovery"])
 def test_preview_checks_the_pictures_after_remux_even_if_audio_fills_the_duration(
     cached_preview, tools, tmp_path, monkeypatch, mode
 ):
@@ -867,22 +951,13 @@ def test_preview_checks_the_pictures_after_remux_even_if_audio_fills_the_duratio
 
     _, cache, first, render = cached_preview
     meta, payload = cache.get(first.cache_key)
-    data = bytearray(payload.read_bytes())
-    # This fixture has a single video track followed by audio. Shorten
-    # only the video edit (v0 MP4) from six pictures to five. Keep the
-    # movie duration, audio, sample count and first picture unchanged.
-    assert data.index(b"vide") < data.index(b"soun")
-    for box, offset in ((b"tkhd", 24), (b"elst", 12)):
-        start = data.index(box)
-        assert data[start + 4] == 0
-        field = slice(start + offset, start + offset + 4)
-        duration = int.from_bytes(data[field], "big")
-        data[field] = (duration * 5 // 6).to_bytes(4, "big")
+    cached_count = 4 if mode == "partial-recovery" else 5
+    data = _shorten_video(payload, cached_count)
     cache.put_atomic(first.cache_key, meta=meta, payload_writer=lambda p: p.write_bytes(data))
     _, bad = cache.get(first.cache_key)
     video, audio = run_ffprobe_json(tools, bad)["streams"]
     assert int(video["nb_frames"]) == 6 and F(audio["duration"]) == F(1, 5)
-    assert len(decode_gray_frames(tools, bad, 320, 180)) == 5
+    assert len(decode_gray_frames(tools, bad, 320, 180)) == cached_count
 
     # Stream copy can rebuild the edit list and recover the last picture.
     # Observe the actual temporary movie independently. Also exercise a
@@ -898,8 +973,9 @@ def test_preview_checks_the_pictures_after_remux_even_if_audio_fills_the_duratio
                 return replace(result, returncode=1, stderr_tail=b"No space left on device")
             temp = Path(argv[-1])
             assert temp.parent == tmp_path and temp.suffix == ".partial"
-            if mode in ("keep-edit", "unknown-short"):
-                temp.write_bytes(data)
+            if mode in ("keep-edit", "unknown-short", "partial-recovery"):
+                # The last case restores only one of two missing pictures.
+                temp.write_bytes(_shorten_video(payload, 5))
             pictures.extend(decode_gray_frames(tools, temp, 320, 180))
         return result
 
@@ -925,10 +1001,11 @@ def test_preview_checks_the_pictures_after_remux_even_if_audio_fills_the_duratio
     else:
         assert len(pictures) == 5
         assert attempt.status == "failed" and "frame count 5 != 6" in attempt.error
-        assert "frame count 5 != 6" in events["cache-corrupt"]
+        assert f"frame count {cached_count} != 6" in events["cache-corrupt"]
         assert not bad.exists() and payload.exists()
         assert not out.exists()
-        assert render(out).status == "succeeded"
+        retry = render(out)
+        assert retry.status == "succeeded" and "cache-hit" not in dict(retry.events)
     assert decode_gray_frames(tools, out, 320, 180) == original
 
 

@@ -250,12 +250,7 @@ def render_config_identity(config: StaticRenderConfig, plan: EditPlan | Sequence
 
 
 class FrameCountError(ArtifactValidationError):
-    def __init__(self, actual: int, expected: int):
-        super().__init__(f"sequence frame count {actual} != {expected}")
-        self.actual = actual
-
-    def matches(self, other: Exception) -> bool:
-        return isinstance(other, FrameCountError) and self.actual == other.actual
+    """The plan and a numeric video count disagree."""
 
 
 def _decoded_frame_count(report: bytes) -> int:
@@ -276,20 +271,22 @@ def _decoded_frame_count(report: bytes) -> int:
 
 def _check_cached_preview(payload: Path, validate, decode_to_eof, failure: Exception) -> tuple[str, str]:
     """Probe and decode the immutable input only after its remuxed output failed."""
+    # Only a completed remux that failed the media contract implicates
+    # the input's timing. Rebuilding edit lists can recover some or all
+    # hidden pictures, so the two counts need not be identical.
+    invalid_output = isinstance(failure, ArtifactValidationError)
     probe_note = count_note = ""
     try:
         validate(payload)
     except (ProbeTimeoutError, ProbeCancelledError) as exc:
         return "cache-unverified", str(exc)
-    except FrameCountError as exc:
-        # A stream copy can change which samples are displayed. A failed
-        # write says nothing about the number it would have delivered.
-        if not exc.matches(failure):
-            return "cache-unverified", str(exc)
-        # Check the pictures too before removing this generation.
-        count_note = str(exc)
     except ArtifactValidationError as exc:
-        return "cache-corrupt", f"{type(exc).__name__}: {exc}"
+        if not invalid_output:
+            return "cache-unverified", str(exc)
+        if not isinstance(exc, FrameCountError):
+            return "cache-corrupt", f"{type(exc).__name__}: {exc}"
+        # A header count alone does not establish a missing picture.
+        count_note = str(exc)
     except ProbeError as exc:  # ambiguous: bad media or a probe that could not open it - the decode decides
         probe_note = f"probe: {exc}; "
     except Exception as exc:
@@ -297,7 +294,7 @@ def _check_cached_preview(payload: Path, validate, decode_to_eof, failure: Excep
     try:
         decoded = decode_to_eof(payload)
     except FrameCountError as exc:
-        if not probe_note and exc.matches(failure):
+        if not probe_note and invalid_output:
             return "cache-corrupt", str(exc)
         return "cache-unverified", probe_note + str(exc)
     except Exception as exc:
@@ -414,7 +411,7 @@ def render_static(
         def _check_frame_count(actual: int) -> None:
             expected = int(plan.duration_rel * plan.project_fps)
             if actual != expected:
-                raise FrameCountError(actual, expected)
+                raise FrameCountError(f"sequence frame count {actual} != {expected}")
 
         def _validate(path: Path) -> None:
             probe = validate_output(
