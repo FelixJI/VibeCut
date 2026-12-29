@@ -787,7 +787,7 @@ def _write_result_noclobber(out: Path, payload: dict, *, before_publish: Callabl
     import tempfile
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=".vibecut-", suffix=".tmp", dir=str(out.parent))
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -834,20 +834,22 @@ def _autocut_project(args):
         raise ValueError("请为预览指定新的 .mp4 文件")
     if not args.input.is_file():
         raise ValueError("找不到全景原片")
-    if issue := output_name_error(args.output):
-        raise ProjectError(issue)
     # Do not let mkdir(parents=True) create an unused directory before
     # a ".." component that was absent from the collision checks.
     if ".." in args.output.parts:
         args.output = args.output.parent.resolve() / args.output.name
     draft = args.output.with_suffix(".analysis.json")
+    for target in (args.project, args.output, draft):
+        if issue := output_name_error(target):
+            raise ProjectError(issue)
     if args.output.exists() or args.output.is_symlink():
         raise ProjectError(f"预览目标已存在，请更换文件名  {args.output}")
     if draft.exists() or draft.is_symlink():
         raise ProjectError(f"分析记录已存在，请更换预览文件名  {draft}。"
                            "如其中有有效选片，可用 render-sequence 的 --from-analysis --preview 继续。")
     location = args.project
-    if location.resolve() == args.input.resolve():
+    input_location = location_key(args.input.resolve())
+    if location_key(location.resolve()) == input_location:
         raise ProjectError("原片不能用作工程文件")
     if location.is_file() and location.suffix.lower() != ".json":
         raise ValueError("请指定工程目录或已有工程 JSON")
@@ -859,7 +861,7 @@ def _autocut_project(args):
         path = location / PROJECT_FILENAME
 
     record = path.resolve()
-    if record == args.input.resolve():
+    if location_key(record) == input_location:
         raise ProjectError("原片不能用作工程文件")
     for item in (path, args.output):
         for parent in item.parents:
@@ -893,11 +895,12 @@ def _autocut_project(args):
     return project, draft, new_project
 
 
-def _register_autocut_source(project, source, new_project):
+def _register_autocut_source(project, source, new_project, output_dir):
     if new_project:
         project.fps = source.video.fps
     previous = project.sources.get(source.source_id)
     project.add_source(source)
+    output_dir.mkdir(parents=True, exist_ok=True)
     registered = project.sources[source.source_id]
     if registered != previous:
         project.save()
@@ -994,15 +997,11 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         source, code = _probe_or_exit(args.input, tools, args.projection)
         if source is None:
             return code
-        for existing in project.sources.values():
-            if Path(existing.path).resolve() == Path(source.path).resolve() \
-                    and existing.content_fingerprint != source.content_fingerprint:
-                print("error: source content changed since ingest", file=sys.stderr)
-                return EXIT_CONFLICT
         if autocut:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            source = _register_autocut_source(project, source, new_project)
+            source = _register_autocut_source(project, source, new_project, args.output.parent)
             print(f"工程  {project.path}  分析重点与候选镜头", flush=True)
+        else:
+            project.check_source_content(source)
         asset = next((a for a in _project_assets(project)
                       if a.source_id == source.source_id and a.kind == "proxy"), None)
 

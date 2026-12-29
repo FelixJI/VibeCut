@@ -91,7 +91,8 @@ def test_one_step_preview_reopens_reuses_and_reedits_without_a_model(tools, tmp_
         assert run(*args) == 5
         assert saved.path.read_bytes() == before and draft.read_bytes() == automatic
 
-        repeat = tmp_path / "另一版.mp4"
+        # Both final names fit a directory entry. Temp suffixes must still fit.
+        repeat = tmp_path / ("另一版" + "x" * 226 + ".mp4")
         assert run("autocut", saved.path, src, repeat, *focus_args(lm)) == 0
         assert len(lm.chat_calls) == 5
         meter = json.loads(repeat.with_suffix(".analysis.json").read_text(encoding="utf-8"))["metering"]
@@ -334,6 +335,62 @@ def test_project_lock_conflicts_do_not_start_media_work(tmp_path, monkeypatch, c
         assert not saved.lock_path.exists()
 
 
+@pytest.mark.parametrize("spelling", ["hardlink", "long"])
+def test_replaced_source_cannot_be_registered_again_by_another_name(tmp_path, monkeypatch, capsys, spelling):
+    from dataclasses import replace
+    from pathlib import Path
+    from test_contracts import make_source
+    from vibecut.core.project import ProjectError
+
+    original = tmp_path / "active.mp4"
+    original.write_bytes(b"new picture")
+    if spelling == "long":
+        if os.name != "nt":
+            pytest.skip("Windows long path prefix")
+        alias = Path("\\\\?\\" + str(original))
+    else:
+        alias = tmp_path / "other.mp4"
+        os.link(original, alias)
+    assert original.samefile(alias)
+    saved = Project.create(tmp_path / "project")
+    registered = replace(make_source(), path=str(original))
+    saved.add_source(registered)
+    saved.save()
+    before = saved.path.read_bytes()
+    replacement = replace(registered, path=str(alias), source_id="v1:" + "cd" * 8, content_fingerprint="cd" * 32)
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    monkeypatch.setattr(cli, "_probe_or_exit", lambda *args: (replacement, 0))
+    monkeypatch.setattr("vibecut.analysis.service.analyze", lambda *a, **k: pytest.fail("analyzed a changed source"))
+    out = tmp_path / "edits" / "new.mp4"
+    for command in (["autocut", saved.path, alias, out, "--focus", "风景"],
+                    ["analyze", saved.path, alias, "--focus", "风景"],
+                    ["add-source", saved.path, alias]):
+        assert run(*command) == 5
+        assert "changed since ingest" in capsys.readouterr().err
+        assert saved.path.read_bytes() == before and not out.parent.exists()
+
+    # An alternate spelling of one location is not a move to a different filename.
+    unchanged = replace(registered, path=str(alias))
+    if spelling == "long":
+        saved.add_source(unchanged)
+    else:
+        with pytest.raises(ProjectError, match="relocation"):
+            saved.add_source(unchanged)
+    assert saved.sources == {registered.source_id: registered}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows filename rules")
+def test_invalid_windows_names_stop_before_opening_the_project(tmp_path, monkeypatch):
+    src = tmp_path / "in.mp4"
+    src.write_bytes(b"source")
+    root = tmp_path / "project"
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    monkeypatch.setattr(cli, "_probe_or_exit", lambda *args: pytest.fail("probed before checking filenames"))
+    for name in ("湖边 | 骑行.mp4", "日落?.mp4", "NUL.mp4", "x" * 242 + ".mp4"):
+        assert run("autocut", root, src, tmp_path / name, "--focus", "风景") == 5
+        assert not root.exists()
+
+
 def test_output_location_rules_keep_legal_names_across_platforms():
     from pathlib import PurePosixPath, PureWindowsPath
 
@@ -346,7 +403,9 @@ def test_output_location_rules_keep_legal_names_across_platforms():
         assert not output_name_error(alias)
         assert location_key(alias) == location_key(normal)
         assert not output_name_error(normal.parent / ".." / "备选 v2.1" / ".draft.mp4")
-        assert output_name_error(normal / "clip.mp4:preview.mp4")
+        for part in ('clip.mp4:preview.mp4', 'a|b', 'foo?', 'a\tb', 'nul.mov', 'Com¹', 'LPT3.txt'):
+            assert output_name_error(normal.parent / part / "draft.mp4")
+        assert not output_name_error(normal.parent / "comfort" / "auxiliary.mp4")
     unix = PurePosixPath("/mnt/trip/scene. /take:2.mp4")
     assert not output_name_error(unix)
     assert location_key(unix) == unix and location_key(unix) != PurePosixPath("/mnt/trip/scene/take:2.mp4")

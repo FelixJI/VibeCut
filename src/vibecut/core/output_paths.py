@@ -1,6 +1,15 @@
 """Compare media and output locations before creating any directories."""
 
+import ntpath
 from pathlib import PurePath, PureWindowsPath
+
+
+def _windows_reserved(name: str) -> bool:
+    if hasattr(ntpath, "isreserved"):
+        return ntpath.isreserved(name)
+    # Python 3.12 only checks device names in is_reserved().
+    return (name.endswith((" ", ".")) or PureWindowsPath(name).is_reserved()
+            or any(c in '<>:"|?*' or ord(c) < 32 for c in name))
 
 
 def output_name_error(path: PurePath) -> str | None:
@@ -10,8 +19,10 @@ def output_name_error(path: PurePath) -> str | None:
         for part in path.parts:
             if part in (path.anchor, ".."):
                 continue
-            if part.endswith((" ", ".")) or ":" in part:
-                return f"请更换 Windows 输出路径，名称不能含冒号或以点、空格结尾  {part!r}"
+            if _windows_reserved(part):
+                return f"请更换 Windows 路径中的保留名称或非法字符，避免以点、空格结尾  {part!r}"
+            if len(part.encode("utf-16-le", "surrogatepass")) > 2 * 255:
+                return f"请缩短 Windows 文件或目录名称  {part!r}"
     return None
 
 
