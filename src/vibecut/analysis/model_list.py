@@ -28,6 +28,12 @@ def _name(value) -> str:
 
 def _vision(row: dict, api: str) -> bool | None:
     caps = row.get("capabilities", {})
+    if api == "/api/v0/models" and isinstance(caps, list):
+        # Legacy tags such as "tool_use" are not a vision declaration.
+        # Validate their shape, then use the explicit flag or the model type.
+        for tag in caps:
+            _name(tag)
+        caps = {}
     if not isinstance(caps, dict):
         raise _invalid()
     flags = [item["vision"] for item in (caps, row) if "vision" in item]

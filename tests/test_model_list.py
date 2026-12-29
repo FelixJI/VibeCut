@@ -51,6 +51,37 @@ def test_authorized_jit_needs_both_an_explicit_model_and_permission(api, data):
     assert info["jit_load"] and info["id"] == "m"
 
 
+def test_legacy_tool_tags_do_not_override_loaded_vision_or_an_explicit_denial():
+    ready = {"id": "active", "type": "vlm", "state": "loaded", "capabilities": ["tool_use"]}
+    idle = dict(ready, id="idle", state="not-loaded")
+    listing = {"data": [idle, ready, {"id": "index", "type": "embeddings"}]}
+    for requested in (None, "active"):
+        info = choose_model(LEGACY, listing, requested)
+        assert info["id"] == "active" and info["vision"] is True
+    with pytest.raises(AIUnavailableError) as error:
+        choose_model(LEGACY, listing, "idle")
+    assert error.value.code == "model-not-loaded"
+    for denied in (dict(ready, vision=False), dict(ready, type="llm")):
+        with pytest.raises(NoVisionError):
+            choose_model(LEGACY, {"data": [denied]}, "active")
+
+
+def test_legacy_accepts_empty_tag_list_but_never_uses_tags_to_guess_vision():
+    row = {"id": "demo", "state": "loaded", "capabilities": []}
+    assert choose_model(LEGACY, {"data": [dict(row, type="vlm")]}, None)["id"] == "demo"
+    with pytest.raises(AIUnavailableError) as error:
+        choose_model(LEGACY, {"data": [dict(row, capabilities=["tool_use"])]}, None)
+    assert error.value.code == "model-choice-required"
+
+
+@pytest.mark.parametrize("tags", [[None], [" "], ["tool_use", {"vision": True}]])
+def test_malformed_legacy_tags_are_rejected(tags):
+    row = {"id": "active", "type": "vlm", "state": "loaded", "capabilities": tags}
+    with pytest.raises(AIUnavailableError) as error:
+        choose_model(LEGACY, {"data": [row]}, "active")
+    assert error.value.code == "invalid-model-list"
+
+
 def test_legacy_vision_beats_alphabetical_guess_or_unknown_capability():
     a = {"id": "a", "state": "loaded"}
     b = {"id": "b", "state": "loaded", "type": "vlm", "quantization": "Q4"}
