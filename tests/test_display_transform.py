@@ -712,3 +712,122 @@ def test_no_picture_cannot_prove_a_coded_margin_is_padding(tools, tmp_path, monk
     monkeypatch.setattr(probe, "_ffprobe_json", no_picture)
     with pytest.raises(probe.ProbeIncompleteError, match="source frame"):
         probe_source(path, tools, declared_projection="equirect")
+
+
+def _edited_gops(tools, tmp_path, orientations):
+    """Skip one whole GOP and decode the next keyframe only as preroll."""
+    import struct
+
+    raw = make_marker_equirect(tools, tmp_path / "raw.mp4", width=960, height=480,
+                               yaw_deg=90, pitch_deg=-55, span_deg=14, fps=F(8), frames=8)
+    # P = plain, M = a vertical display mirror on that GOP's keyframe.
+    gops = {}
+    for name in set(orientations):
+        extra = ["-bsf:v", "h264_metadata=display_orientation=insert:flip=vertical"] if name == "M" else []
+        res = run_ffmpeg(tools, [
+            "-i", str(raw), "-c:v", "libx264", "-g", "8", "-bf", "0", *extra, "-f", "h264", "-",
+        ])
+        assert res.returncode == 0 and res.stdout, res.stderr
+        gops[name] = res.stdout
+
+    src = tmp_path / (orientations + ".mp4")
+    res = run_ffmpeg(tools, [
+        "-framerate", "8", "-f", "h264", "-i", "-", "-c", "copy", str(src),
+    ], stdin_data=b"".join(gops[name] for name in orientations))
+    assert res.returncode == 0, res.stderr
+
+    # Change only the version-0 edit and its durations. Re-encoding or
+    # remuxing a cut would remove the very first GOP from the file.
+    movie = bytearray(src.read_bytes())
+    mvhd, mdhd, tkhd, elst = (movie.index(name) for name in (b"mvhd", b"mdhd", b"tkhd", b"elst"))
+    assert all(movie[pos + 4] == 0 for pos in (mvhd, mdhd, tkhd, elst))
+    movie_scale, = struct.unpack_from(">I", movie, mvhd + 16)
+    media_scale, = struct.unpack_from(">I", movie, mdhd + 16)
+    assert movie_scale % 8 == media_scale % 8 == 0
+    duration = (8 * len(orientations) - 9) * movie_scale // 8
+    struct.pack_into(">I", movie, mvhd + 20, duration)
+    struct.pack_into(">I", movie, tkhd + 24, duration)
+    struct.pack_into(">Ii", movie, elst + 12, duration, 9 * media_scale // 8)
+    src.write_bytes(movie)
+    return src
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("orientations", ["MPPPP", "PMMMM"])
+def test_source_uses_the_edited_preroll_not_the_first_gop(tools, tmp_path, orientations):
+    src = _edited_gops(tools, tmp_path, orientations)
+    if orientations == "PMMMM":
+        with pytest.raises(UnsupportedSourceError, match="frame-level display"):
+            probe_source(src, tools, declared_projection="equirect")
+        return
+
+    source = probe_source(src, tools, declared_projection="equirect")
+    assert (source.video.first_frame_seconds(), source.video.nb_frames) == (0, 31)
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("orientations", ["MPPPP", "PMMMM"])
+def test_normalized_video_checks_preroll_even_with_visible_frames(tools, tmp_path, orientations):
+    from vibecut.analysis.errors import ExtractionError
+    from vibecut.analysis.extract import probe_asset_timing
+
+    src = _edited_gops(tools, tmp_path, orientations)
+    if orientations == "PMMMM":
+        with pytest.raises(ExtractionError, match="display transform") as err:
+            probe_asset_timing(tools, src, expected_fps=F(8), expected_frames=31)
+        assert err.value.stage == "asset-geometry"
+        return
+
+    timing = probe_asset_timing(tools, src, expected_fps=F(8), expected_frames=31)
+    assert timing.first_pts == timing.timeline_origin == 0
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("mirror,reason", [(True, "display"), (False, "frame count")])
+def test_preroll_in_cached_preview_is_not_published(tools, tmp_path, monkeypatch, mirror, reason):
+    src = make_marker_equirect(tools, tmp_path / "panorama.mp4", yaw_deg=90, pitch_deg=35,
+                               fps=F(8), frames=8)
+    source = probe_source(src, tools, declared_projection="equirect")
+    plan = SequencePlan((_shot(source),), F(8), audio=False)
+    cfg = StaticRenderConfig(out_width=160, out_height=90, preview=True, backend="cpu")
+    cache = Cache(tmp_path / "cache")
+
+    def preview(name):
+        return render_sequence(plan, {source.source_id: source}, tools, name, cfg, cache=cache)
+
+    original = tmp_path / "first.mp4"
+    first = preview(original)
+    assert first.status == "succeeded", first.error
+    # A copy cut still has eight encoded packets, but only seven pictures.
+    bad = tmp_path / "bad.mp4"
+    bsf = ["-bsf:v", "h264_metadata=display_orientation=insert:flip=vertical"] if mirror else []
+    result = run_ffmpeg(tools, ["-ss", "0.125", "-i", str(original), "-c", "copy", *bsf, str(bad)])
+    assert result.returncode == 0, result.stderr
+    meta, _ = cache.get(first.cache_key)
+    cache.put_atomic(first.cache_key, meta=meta, payload_writer=lambda p: shutil.copyfile(bad, p))
+    dest = tmp_path / "retry.mp4"
+    if mirror:
+        from dataclasses import replace
+
+        run = type(tools).run
+        packets = []
+
+        def incomplete(self, argv, **kwargs):
+            res = run(self, argv, **kwargs)
+            if "h264_mp4toannexb" in argv:
+                packets.append(Path(argv[-1]))
+                return replace(res, pipes_drained=False)
+            return res
+
+        with monkeypatch.context() as limited:
+            limited.setattr(type(tools), "run", incomplete)
+            attempt = preview(dest)
+        assert attempt.status == "failed" and "cache-corrupt" not in dict(attempt.events)
+        assert packets and all(not path.exists() for path in packets)
+        assert cache.has(first.cache_key) and not dest.exists()
+
+    hit = preview(dest)
+    assert hit.status == "failed" and reason in hit.error
+    assert "cache-corrupt" in dict(hit.events) and not dest.exists()
+    assert preview(dest).status == "succeeded"
+    assert decode_gray_frames(tools, dest, 160, 90) == decode_gray_frames(tools, original, 160, 90)

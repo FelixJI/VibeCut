@@ -210,6 +210,8 @@ def _run_ffprobe_to_tempfile(
             raise ProbeCancelledError("ffprobe packet process cancelled")
         if result.timed_out:
             raise ProbeTimeoutError("ffprobe packet process timed out")
+        if not result.pipes_drained:
+            raise ProbeIncompleteError("ffprobe packet scan incomplete。未读全视频包信息，请重试")
         if result.returncode != 0:
             tail = result.stderr_tail.decode("utf-8", "replace")[-500:].strip()
             raise ProbeError(
@@ -675,6 +677,63 @@ def _display_axes(stream: dict[str, Any]) -> tuple[int, int] | None:
     return x, y
 
 
+def _preroll_frame(path: Path, tools: FFmpegTools, stream: dict[str, Any], *,
+                   deadline: float, cancel_event: Optional[threading.Event]) -> dict[str, Any]:
+    """Decode the actual initial packet, independently of its discard flag.
+
+    Ignoring the edit list could pick a completely different GOP. Stream-copy
+    only the packet the demuxer selected, with its parameter sets, then read
+    its geometry as raw AVC or HEVC. Never use the raw stream for timing.
+    """
+    import tempfile
+
+    error = "cannot verify source frame geometry。未能从视频起始包确认画面，请使用开头可解码的文件"
+    index, codec = stream.get("index"), stream.get("codec_name")
+    if type(index) is not int or index < 0 or codec not in _ALLOWED_VIDEO_CODECS:
+        raise ProbeIncompleteError(error)
+
+    def remaining() -> float:
+        _check_probe_cancel(cancel_event)
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise ProbeTimeoutError("preroll probe timed out")
+        return seconds
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="vibecut-preroll-") as tmp:
+            packet = Path(tmp) / f"packet.{codec}"
+            argv = tools.ffmpeg_argv(
+                "-xerror", "-i", str(path), "-map", f"0:{index}", "-frames:v", "1",
+                "-c:v", "copy", "-copyinkf", "-bsf:v", f"{codec}_mp4toannexb",
+                "-f", codec, "-n", str(packet),
+            )
+            res = tools.run(argv, timeout_s=remaining(), cancel_event=cancel_event)
+            _check_probe_cancel(cancel_event)
+            if res.cancelled:
+                raise ProbeCancelledError("preroll probe cancelled")
+            if res.timed_out:
+                raise ProbeTimeoutError("preroll probe timed out")
+            if res.returncode != 0 or res.stderr_tail.strip() or not res.pipes_drained:
+                raise ProbeIncompleteError(error)
+            report = _ffprobe_json(tools, packet, [
+                "-f", codec, "-apply_cropping", "0", "-read_intervals", "%+#1", "-show_frames",
+                "-show_entries", f"frame={_DISPLAY_FRAME_FIELDS}:frame_side_data={_DISPLAY_SIDE_FIELDS}",
+            ], timeout_s=remaining(), cancel_event=cancel_event)
+    except subprocess.TimeoutExpired as exc:
+        _check_probe_cancel(cancel_event)
+        raise ProbeTimeoutError("preroll probe timed out") from exc
+    except (ProbeTimeoutError, ProbeCancelledError):
+        raise
+    except (ProcessError, OSError, ProbeError) as exc:
+        _check_probe_cancel(cancel_event)
+        raise ProbeIncompleteError(error) from exc
+    remaining()
+    frames = report.get("frames", [])
+    if len(frames) != 1 or frames[0].get("stream_index") != 0:
+        raise ProbeIncompleteError(error)
+    return frames[0]
+
+
 def probe_display_transform(path: Path, tools: FFmpegTools, index: int, *, timeout_s: float,
                             cancel_event: Optional[threading.Event]) -> bool:
     """Check the selected stream and its initial packet, including older projects.
@@ -685,12 +744,9 @@ def probe_display_transform(path: Path, tools: FFmpegTools, index: int, *, timeo
     """
     deadline = time.monotonic() + timeout_s
     frame_fields = f"frame={_DISPLAY_FRAME_FIELDS}:frame_side_data={_DISPLAY_SIDE_FIELDS}"
-    first_packet = [
-        "-apply_cropping", "0", "-select_streams", str(index),
-        "-read_intervals", "%+#1", "-show_frames",
-    ]
     report = _ffprobe_json(tools, path, [
-        *first_packet, "-show_streams",
+        "-apply_cropping", "0", "-select_streams", str(index),
+        "-read_intervals", "%+#1", "-show_frames", "-show_streams",
         "-show_entries", "stream=index,codec_type,codec_name,width,height,coded_width,coded_height,"
                          "sample_aspect_ratio:stream_tags=rotate"
                          f":stream_side_data={_DISPLAY_SIDE_FIELDS}:{frame_fields}",
@@ -701,18 +757,8 @@ def probe_display_transform(path: Path, tools: FFmpegTools, index: int, *, timeo
     axes = _display_axes(streams[0])
     frames = report.get("frames", [])
     if not frames:
-        # An MP4 edit can hide the initial keyframe as decoder preroll.
-        # Recover only its geometry, never its timestamps. The visible
-        # stream above and the packet scan still follow the edit list.
-        _check_probe_cancel(cancel_event)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise ProbeTimeoutError("source geometry probe timed out")
-        coded = _ffprobe_json(tools, path, [
-            "-ignore_editlist", "1", *first_packet, "-show_entries", frame_fields,
-        ], timeout_s=remaining, cancel_event=cancel_event)
-        frames = coded.get("frames", [])
-    if not frames or any(frame.get("stream_index") != index for frame in frames):
+        frames = [_preroll_frame(path, tools, streams[0], deadline=deadline, cancel_event=cancel_event)]
+    elif any(frame.get("stream_index") != index for frame in frames):
         raise ProbeIncompleteError(
             "cannot verify source frame geometry。未能从视频起始包确认画面，请使用开头可解码的全景"
         )
@@ -754,8 +800,9 @@ def _probe_rendered_video(
     deadline = time.monotonic() + timeout_s
     selection = ["-select_streams", "v"] if video_only else []
     probe = _ffprobe_json(tools, path, [
-        "-apply_cropping", "0", *selection, "-show_format", "-show_streams", "-read_intervals", "%+#4", "-show_frames",
-        "-show_entries", f"format:stream:frame={_DISPLAY_FRAME_FIELDS}"
+        "-apply_cropping", "0", *selection, "-show_format", "-show_streams",
+        "-read_intervals", "%+#4", "-show_packets", "-show_frames",
+        "-show_entries", f"format:stream:packet=stream_index,flags:frame={_DISPLAY_FRAME_FIELDS}"
                          f":frame_side_data={_DISPLAY_SIDE_FIELDS}",
     ], timeout_s=timeout_s, cancel_event=cancel_event)
     streams = probe.get("streams", [])
@@ -763,18 +810,38 @@ def _probe_rendered_video(
     if len(video) != 1:
         raise ArtifactValidationError(f"expected exactly 1 video stream, found {len(video)}")
     v = video[0]
-    frames = [f for f in probe.get("frames", []) if f.get("stream_index") == v.get("index")]
+    records = [item for item in probe.get("packets_and_frames", [])
+               if item.get("stream_index") == v.get("index")]
+    frames = [item for item in records if item.get("type") == "frame"]
     if not frames:
         # An inconclusive probe is not proof of a corrupt cache entry.
         raise ProbeIncompleteError(
             "cannot verify output frame display geometry。起始包未得到视频画面，请使用开头可解码的文件"
         )
+    # A discarded keyframe may be followed immediately by visible frames
+    # with no orientation of their own. Audio priming is unrelated.
+    flags = next((item.get("flags") for item in records if item.get("type") == "packet"), None)
+    if not isinstance(flags, str) or not flags:
+        raise ProbeIncompleteError("cannot verify video preroll。未读全视频起始包标记，请检查探测工具后重试")
+    if "D" in flags:
+        frames.append(_preroll_frame(path, tools, v, deadline=deadline, cancel_event=cancel_event))
     try:
         if any(_display_axes(item) not in (None, (65536, 65536)) for item in [v, *frames]):
             raise ArtifactValidationError("output carries an unapplied display transform")
         _check_coded_window(v, frames, path=path, tools=tools, deadline=deadline, cancel_event=cancel_event)
     except UnsupportedSourceError as exc:
         raise ArtifactValidationError(f"invalid output display transform: {exc}") from exc
+    if not video_only and "D" in flags:
+        # MP4 nb_frames includes decoder-only samples. Only artifacts
+        # with video preroll need this extra scan. Analysis already
+        # verifies the displayed PTS independently on every asset.
+        _check_probe_cancel(cancel_event)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProbeTimeoutError("output packet count timed out")
+        probe["displayed_frame_count"] = len(_video_packet_pts(
+            tools, path, v["index"], timeout_s=remaining, cancel_event=cancel_event,
+        ))
     return probe, v
 
 
@@ -837,7 +904,7 @@ def validate_output(
         raise ArtifactValidationError(
             f"duration {duration:.4f}s deviates from expected {expected_duration_s:.4f}s by more than {frame_tol_s:.4f}s"
         )
-    nb = v.get("nb_frames")
+    nb = probe.get("displayed_frame_count", v.get("nb_frames"))
     if nb not in (None, "N/A"):
         expected_frames = round(expected_duration_s * float(expected_fps))
         if abs(int(nb) - expected_frames) > max(1, int(tolerance_frames)):

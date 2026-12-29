@@ -390,7 +390,7 @@ def render_static(
                 # Every shot is capped before concatenation. With the
                 # joined clock rebuilt, a missing picture shortens the total.
                 video = next(s for s in probe["streams"] if s.get("codec_type") == "video")
-                actual = video.get("nb_frames")
+                actual = probe.get("displayed_frame_count", video.get("nb_frames"))
                 expected = int(plan.duration_rel * plan.project_fps)
                 if str(actual) != str(expected):
                     raise ArtifactValidationError(f"sequence frame count {actual} != {expected}")
