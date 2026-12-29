@@ -135,6 +135,7 @@ def analyze(
     transport=None,
     selection_params: SelectionParams | None = None,
     sampling_plan: SamplingPlan | None = None,
+    project_fps: Fraction | None = None,
 ) -> AnalysisResult:
     """Run the full bounded analysis; returns a result object, never raises.
 
@@ -146,6 +147,9 @@ def analyze(
     the effective request/view/size budgets, and runs through exactly the
     same asset, probe and source-content checks. ``None`` keeps the default
     uniform sampling flow. Changed candidates invalidate only the selection.
+
+    When provided, project_fps is the exact display rate for checking
+    adjusted shot boundaries. It does not change how images are sampled.
     """
     cancel_event = cancel_event or threading.Event()
     metering = MeteringReport(budget=config.budget_json())
@@ -157,10 +161,15 @@ def analyze(
     model_info: Optional[dict] = None
     candidates: tuple[CandidateWindow, ...] = ()
     asset_id = ""
+    pending_source_checks = {}
+    edge_inputs = None
     partial_reason: Optional[str] = None
 
     try:
         validate_endpoint(config.endpoint)
+        if project_fps is not None and (not isinstance(project_fps, Fraction) or project_fps <= 0):
+            raise AnalysisError("project_fps must be a positive Fraction", stage="validation",
+                                code="invalid-project-fps")
 
         with _StageTimer(metering, "asset"):
             if asset is None:
@@ -177,6 +186,14 @@ def analyze(
                     raise ExtractionError(f"proxy unavailable: {exc}") from exc
             if cancel_event.is_set():
                 raise ModelCancelledError("cancelled while preparing asset")
+            if sampling_plan is None and focus.priority != "person":
+                from vibecut.analysis.edge_inputs import EdgeInputs
+
+                # Protect the asset as soon as we get it, before the
+                # potentially long source check. Local edges use only
+                # the original, acquired on the first uncached interval.
+                edge_inputs = EdgeInputs()
+                edge_inputs.rewind(asset.path)
             from vibecut.media.probe import content_fingerprint
             if content_fingerprint(Path(source.path)) != source.content_fingerprint:
                 raise SourceUnavailableError("source content changed since ingest", code="source-changed")
@@ -256,9 +273,23 @@ def analyze(
         if focus.priority == "person":
             candidates = person_candidates(candidates, observations, max_candidates=config.max_candidates)
         elif sampling_plan is None:
+            base_count = len(candidates)
             candidates = observed_candidates(candidates, observations, sampling,
                                              verified_fps=asset_timing.fps, max_candidates=config.max_candidates,
                                              min_take_s=selection_params.min_take_s)
+            if len(candidates) > base_count:
+                from vibecut.analysis.edges import refine_edges, signal_reader
+
+                with _StageTimer(metering, "shot-edges"):
+                    read = signal_reader(
+                        source, tools, cache, lambda: _tool_identity(tools, config, cancel_event),
+                        metering, cancel_event, time.monotonic() + config.ffmpeg_timeout_s,
+                        pending=pending_source_checks, inputs=edge_inputs,
+                    )
+                    candidates = candidates[:base_count] + refine_edges(
+                        candidates[base_count:], observations, sampling, asset_timing.fps, selection_params.min_take_s,
+                        read, project_fps=project_fps,
+                    )
 
         with _StageTimer(metering, "select"):
             plan, select_diagnostics = _select(
@@ -267,9 +298,28 @@ def analyze(
             )
         if cancel_event.is_set():
             raise ModelCancelledError("cancelled before result validation")
-        if content_fingerprint(Path(source.path)) != source.content_fingerprint:
+        if pending_source_checks:
+            from vibecut.media.probe import stream_fingerprint
+
+            def check_cancel():
+                if cancel_event.is_set():
+                    raise ModelCancelledError("cancelled during result validation")
+
+            # Use the same final content check, on the file actually
+            # decoded. No extra full-source pass or new cache identity.
+            current = stream_fingerprint(edge_inputs.rewind(source.path), check=check_cancel)
+        else:
+            current = content_fingerprint(Path(source.path))
+        if current != source.content_fingerprint:
             plan = None
             raise SourceUnavailableError("source content changed during analysis", code="source-changed")
+        if cancel_event.is_set():
+            raise ModelCancelledError("cancelled during result validation")
+        if pending_source_checks:
+            from vibecut.analysis.edges import publish_source_checks
+            publish_source_checks(pending_source_checks, edge_inputs, cache, cancel_event)
+            if cancel_event.is_set():
+                raise ModelCancelledError("cancelled while publishing local source checks", stage="shot-edges")
         diagnostics.extend(select_diagnostics)
         plan_status = plan.status if plan is not None else None
         status = "partial" if partial_reason or any(d["code"] == "budget-exceeded" for d in select_diagnostics) else "succeeded"
@@ -298,6 +348,9 @@ def analyze(
         plan_status = None
         status = "failed"
         diagnostics.append({"stage": "io", "code": "os-error", "message": str(exc)[:200]})
+    finally:
+        if edge_inputs is not None:
+            edge_inputs.close()
 
     return AnalysisResult(
         status=status, plan_status=plan_status, source_id=source.source_id, asset_id=asset_id,

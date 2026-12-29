@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import signal
 import sys
 import threading
 from fractions import Fraction
@@ -219,6 +220,14 @@ def _probe_or_exit(input_path: Path, tools, projection: Optional[str]):
         return None, EXIT_RENDER
 
 
+def _stdout_json(payload: dict, *, indent: Optional[int] = None) -> str:
+    # Console replacement escapes for human messages (e.g. \\x or \\U)
+    # would break JSON. Let the serializer escape for narrower streams.
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    ascii_only = encoding.lower() not in ("utf-8", "utf8")
+    return json.dumps(payload, ensure_ascii=ascii_only, indent=indent, sort_keys=True)
+
+
 def _cmd_inspect(args: argparse.Namespace) -> int:
     tools = _resolve_tools()
     if tools is None:
@@ -227,7 +236,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     if source is None:
         return code
     payload = source.to_json()
-    print(json.dumps(payload, ensure_ascii=False, indent=1, sort_keys=True) if args.json else _summarize(payload))
+    print(_stdout_json(payload, indent=1) if args.json else _summarize(payload))
     return EXIT_OK
 
 
@@ -393,8 +402,34 @@ def _cmd_add_x6(args: argparse.Namespace) -> int:
             return EXIT_RENDER
 
     print(f"added {source.source_id} (project revision {revision})")
-    print(json.dumps(receipt, ensure_ascii=False, sort_keys=True))
+    print(_stdout_json(receipt))
     return EXIT_OK
+
+
+class _RenderInterrupt:
+    """Cooperate with the renderer from registration through the terminal save.
+
+    Only the CLI's normal Ctrl+C handler is ours to replace. A signal can
+    arrive inside a lock, including Event.set(), so only set a plain flag.
+    """
+
+    def __enter__(self):
+        self._requested = False
+        self._installed = (threading.current_thread() is threading.main_thread()
+                           and signal.getsignal(signal.SIGINT) is signal.default_int_handler)
+        if self._installed:
+            signal.signal(signal.SIGINT, self._request)
+        return self
+
+    def _request(self, signum, frame):
+        self._requested = True
+
+    def is_set(self):
+        return self._requested
+
+    def __exit__(self, *exc):
+        if self._installed and signal.getsignal(signal.SIGINT) == self._request:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
@@ -441,20 +476,20 @@ def _export_locked(args, project, tools) -> int:
         audio=not args.no_audio,
     )
 
-    job_id = jobs.new_job_id()
-    project.plans[job_id] = plan
-    project.save()
-    project.add_job_event(jobs.make_event(job_id, project.revision, "queued"))
-    project.add_job_event(jobs.make_event(job_id, project.revision, "running"))
-    cancel_event = threading.Event()
-    config = StaticRenderConfig(timeout_s=args.timeout)
-    cache = Cache(project.path.parent / ".vibecut-cache")
-    result = render_static(
-        plan, source, tools, args.output, config,
-        on_exists="unique" if args.unique_suffix else "fail",
-        cache=cache, cancel_event=cancel_event, job_id=job_id,
-    )
-    return _record_result(project, result, job_id)
+    with _RenderInterrupt() as cancel_event:
+        job_id = jobs.new_job_id()
+        project.plans[job_id] = plan
+        project.save()
+        project.add_job_event(jobs.make_event(job_id, project.revision, "queued"))
+        project.add_job_event(jobs.make_event(job_id, project.revision, "running"))
+        config = StaticRenderConfig(timeout_s=args.timeout)
+        cache = Cache(project.path.parent / ".vibecut-cache")
+        result = render_static(
+            plan, source, tools, args.output, config,
+            on_exists="unique" if args.unique_suffix else "fail",
+            cache=cache, cancel_event=cancel_event, job_id=job_id,
+        )
+        return _record_result(project, result, job_id)
 
 
 def _sequence_seconds(value: Fraction) -> str:
@@ -515,9 +550,16 @@ def _sequence_input(args, project):
 
         _, original = resolve_sequence(project.sequences, args.job)
         edited = recut_sequence(original, keep=args.keep, trims=args.trim)
-        print(f"重剪计划  {len(original.clips)} 段 → {len(edited.clips)} 段  "
-              f"{_sequence_seconds(original.duration_rel)} → {_sequence_seconds(edited.duration_rel)}  "
-              f"{int(edited.duration_rel * edited.project_fps)} 帧  {edited.project_fps} fps  {edited.aspect}")
+        summary = (
+            f"重剪计划  {len(original.clips)} 段 → {len(edited.clips)} 段  "
+            f"{_sequence_seconds(original.duration_rel)} → {_sequence_seconds(edited.duration_rel)}  "
+            f"{int(edited.duration_rel * edited.project_fps)} 帧  {edited.project_fps} fps  {edited.aspect}"
+        )
+        try:
+            print(summary)
+        except ValueError as exc:
+            # A closed text stream fails before this command registers a job.
+            raise OSError(str(exc)) from exc
         return edited
 
     data = json.loads(args.sequence.read_text(encoding="utf-8"))
@@ -572,26 +614,32 @@ def _cmd_sequence(args):
 
         # Check the media before saving a new draft or revision. Reuse the
         # renderer's source check without another full read of the panorama.
-        defer_registration = args.command == "recut" or args.from_analysis
-        if not defer_registration:
-            register()
-        width, height = (640, 360) if args.preview else (1920, 1080)
-        if plan.aspect == "9:16":
-            width, height = height, width
-        config = StaticRenderConfig(out_width=width, out_height=height, crf=26 if args.preview else 18,
-                                    timeout_s=args.timeout, backend="cpu" if args.cpu else "auto", preview=args.preview)
-        result = render_sequence(plan, project.sources, tools, args.output, config,
-                                 on_exists="unique" if args.unique_suffix else "fail",
-                                 cache=Cache(project.path.parent / ".vibecut-cache"), job_id=job_id,
-                                 accept_derived=args.accept_derived, on_ready=register if defer_registration else None)
-        for status, note in result.events:
-            print(f"{status}: {note}")
-        if job_id not in project.sequences:
-            return _render_failure(result)
-        return _record_result(project, result, job_id)
+        with _RenderInterrupt() as cancel_event:
+            defer_registration = args.command == "recut" or args.from_analysis
+            if not defer_registration:
+                register()
+            width, height = (640, 360) if args.preview else (1920, 1080)
+            if plan.aspect == "9:16":
+                width, height = height, width
+            config = StaticRenderConfig(out_width=width, out_height=height, crf=26 if args.preview else 18,
+                                        timeout_s=args.timeout, backend="cpu" if args.cpu else "auto", preview=args.preview)
+            result = render_sequence(plan, project.sources, tools, args.output, config,
+                                     on_exists="unique" if args.unique_suffix else "fail",
+                                     cache=Cache(project.path.parent / ".vibecut-cache"), job_id=job_id,
+                                     cancel_event=cancel_event,
+                                     accept_derived=args.accept_derived, on_ready=register if defer_registration else None)
+            if job_id not in project.sequences:
+                _report_render_events(result)
+                return _render_failure(result)
+            return _record_result(project, result, job_id, show_events=True)
 
 
-def _record_result(project, result, job_id):
+def _report_render_events(result):
+    for status, note in result.events:
+        print(f"{status}: {note}")
+
+
+def _record_result(project, result, job_id, *, show_events=False):
     import vibecut.core.jobs as jobs
     from vibecut.core.project import ProjectError
 
@@ -607,16 +655,26 @@ def _record_result(project, result, job_id):
             print(f"output committed: {result.artifact}", file=sys.stderr)
             return EXIT_RENDER
     else:
-        if succeeded:
-            print(f"succeeded: {result.artifact} (job {job_id[:8]})")
-            return EXIT_OK
+        try:
+            if show_events:
+                _report_render_events(result)
+            if succeeded:
+                print(f"succeeded: {result.artifact} (job {job_id[:8]})", flush=True)
+                return EXIT_OK
+        except (OSError, ValueError) as exc:
+            # An embedded caller can supply a closed or strictly encoded
+            # text stream. Never reconfigure or close the caller's stream.
+            print(f"I/O failed: {exc}", file=sys.stderr)
+            if succeeded:
+                print(f"output committed: {result.artifact}", file=sys.stderr)
+                return EXIT_RENDER
 
     return _render_failure(result)
 
 
 def _render_failure(result):
     if result.status == "cancelled":
-        print("cancelled", file=sys.stderr)
+        print("cancelled　渲染已取消，本次未提交视频。可重试，已有同名文件会保留。", file=sys.stderr)
         return EXIT_RENDER
     err = result.error or "unknown failure"
     print(f"render failed: {err}", file=sys.stderr)
@@ -736,7 +794,8 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
 
         cancel_event = threading.Event()
         try:
-            result = analyze(source, asset, tools, cache, config, focus, cancel_event=cancel_event)
+            result = analyze(source, asset, tools, cache, config, focus, cancel_event=cancel_event,
+                             project_fps=project.fps)
         except KeyboardInterrupt:
             cancel_event.set()
             print("cancelled", file=sys.stderr)
@@ -749,9 +808,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
             return EXIT_CONFLICT
 
         if args.json:
-            import json as _json
-
-            print(_json.dumps(payload, ensure_ascii=False, indent=1, sort_keys=True))
+            print(_stdout_json(payload, indent=1))
         else:
             _print_analysis_summary(result)
 
@@ -916,5 +973,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return EXIT_RENDER
 
 
+def console_main() -> int:
+    """Finish the CLI's own stream while we still control the exit code."""
+    # Keep the caller's encoding. Redirected consoles may be unable to
+    # represent a path even though the OS and project can store it.
+    if (sys.stdout is sys.__stdout__ and sys.stdout is not None
+            and sys.stdout.errors in ("strict", "surrogateescape")):
+        sys.stdout.reconfigure(errors="backslashreplace")
+    try:
+        status = main()
+    except OSError:
+        # The diagnostic itself can fail when stderr shares a closed pipe.
+        status = EXIT_RENDER
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.flush()
+        except OSError:
+            # A second flush during interpreter shutdown would exit 120.
+            # Never close an embedding application's stream in main(argv).
+            try:
+                stream.close()
+            except OSError:
+                pass
+            if status == EXIT_OK:
+                status = EXIT_RENDER
+    return status
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(console_main())

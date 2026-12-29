@@ -21,14 +21,13 @@ import logging
 import os
 import threading
 import tempfile
-import shutil
 import uuid
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from vibecut.core.cache import Cache, normalized_key, render_key
+from vibecut.core.cache import Cache, copy_file_checked, normalized_key, render_key
 from vibecut.core.contracts import EditPlan, MediaSource
 from vibecut.core.sequence import SequencePlan
 from vibecut.core.geometry import v360_filter
@@ -356,11 +355,16 @@ def render_static(
     if not dynamic and plan.camera.provenance != "user":
         return _fail(ExportError("static render requires explicit manual ('user') camera locks"))
 
+    def _source_unchanged(item):
+        return content_fingerprint(Path(item.path), cancel_event=cancel_event) == item.content_fingerprint
+
     # 1. source immutability (pre) - also the anchor for cache identity
     try:
         for item in sources.values():
-            if content_fingerprint(Path(item.path)) != item.content_fingerprint:
+            if not _source_unchanged(item):
                 raise SourceChangedError(f"source content changed on disk since ingest: {item.path}")
+    except ProbeCancelledError as exc:
+        return _fail(exc, "cancelled")
     except SourceChangedError as exc:
         return _fail(exc)
     except OSError as exc:
@@ -387,6 +391,8 @@ def render_static(
     except (OSError, ProbeError, UnsupportedSourceError) as exc:
         return _fail(exc)
 
+    if cancel_event is not None and cancel_event.is_set():
+        return _fail(ExportError("cancelled before registration"), "cancelled")
     if on_ready is not None:
         on_ready()
 
@@ -454,7 +460,7 @@ def render_static(
         # The tool identity (one -version run per executable) is read exactly once per render.
         cached_payload: Optional[Path] = None
         if cache is not None:
-            tool_identity = tools.identity()
+            tool_identity = tools.identity(cancel_event=cancel_event)
             nkeys = [normalized_key(
                 source_fingerprint=item.content_fingerprint,
                 source_projection=item.projection,
@@ -577,7 +583,7 @@ def render_static(
 
         # 6. source immutability (post)
         for item in sources.values():
-            if content_fingerprint(Path(item.path)) != item.content_fingerprint:
+            if not _source_unchanged(item):
                 return _fail(SourceChangedError(f"source changed during render: {item.path}"))
 
         # cancellation between validation and commit must not publish success
@@ -600,19 +606,27 @@ def render_static(
             events.append(("unique-output", str(final)))
         events.append(("committed", str(final)))
 
-        # 8. Fresh renders publish a cache generation; hits retain the immutable manifest/payload.
-        if cache is not None and cache_key is not None and cached_payload is None:
+        # 8. Cache generation is optional. Once published, the artifact and
+        # its exact name survive cancellation of the remaining cache work.
+        if (cache is not None and cache_key is not None and cached_payload is None
+                and not (cancel_event is not None and cancel_event.is_set())):
+            def check_copy():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("cancelled preview cache copy")
+
             try:
                 cache.put_atomic(
                     cache_key,
                     meta={"kind": "render-manifest", "artifact": str(final), "job_id": job_id},
-                    payload_writer=(lambda target: shutil.copyfile(final, target)) if dynamic and config.preview else None,
+                    payload_writer=(lambda target: copy_file_checked(final, target, check_copy))
+                    if dynamic and config.preview else None,
                 )
             except OSError:
                 pass  # cache bookkeeping is best-effort; artifact is already committed
 
-        return RenderResult(job_id=job_id, status="succeeded", artifact=final, cache_key=cache_key, events=tuple(events))
-
+    except KeyboardInterrupt:
+        if final is None:
+            return _fail(ExportError("render interrupted"), "cancelled")
     except Exception as exc:
         return _fail(exc)
     finally:
@@ -623,3 +637,4 @@ def render_static(
                 command_dir.cleanup()
             except OSError as exc:
                 logging.getLogger(__name__).warning("Could not remove camera directory %s: %s", command_dir.name, exc)
+    return RenderResult(job_id=job_id, status="succeeded", artifact=final, cache_key=cache_key, events=tuple(events))
