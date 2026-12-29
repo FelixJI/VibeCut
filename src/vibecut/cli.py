@@ -866,6 +866,8 @@ def _autocut_project(args):
     # Do not let mkdir(parents=True) create an unused directory before
     # a ".." component that was absent from the collision checks.
     if ".." in args.output.parts:
+        if issue := output_name_error(args.output):
+            raise ProjectError(issue)
         args.output = args.output.parent.resolve() / args.output.name
     draft = args.output.with_suffix(".analysis.json")
     for target in (args.project, args.output, draft):
@@ -895,6 +897,10 @@ def _autocut_project(args):
 
     if parent := blocked_parent(path):
         raise ProjectError(f"上级路径无法用作目录  {parent}")
+    # The lock creates missing ancestors. Resolve parent steps before
+    # that mkdir, keeping the final symlink check intact.
+    if ".." in path.parts:
+        path = path.parent.resolve() / path.name
     if path.is_symlink() or path.is_junction():
         raise ProjectError("请直接指定工程文件所在目录，不要使用指向工程文件的链接")
     record = path.resolve()

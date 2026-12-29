@@ -22,6 +22,10 @@ def _windows_reserved(name: str) -> bool:
 
 def output_name_error(path: PurePath) -> str | None:
     if isinstance(path, PureWindowsPath):
+        # Extended paths do not collapse "..". A recursive mkdir can
+        # reserve a filename before failing on the parent component.
+        if ".." in path.parts and path.drive.startswith(("\\\\?\\", "\\\\.\\")):
+            return "Windows 扩展路径不能包含 ..，请直接指定完整目录"
         # Python 3.12 can parse a title such as "旅:风景.mp4" as drive-relative.
         drive = path.drive.removeprefix("\\\\?\\")
         if len(drive) == 2 and drive.endswith(":") and not (drive.isascii() and drive[0].isalpha()):

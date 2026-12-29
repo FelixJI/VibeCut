@@ -391,6 +391,50 @@ def test_invalid_windows_names_stop_before_opening_the_project(tmp_path, monkeyp
         assert not root.exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended paths")
+@pytest.mark.parametrize("entry", ["preview", "analysis", "record", "output"])
+def test_extended_parent_steps_leave_both_names_free_for_retry(tmp_path, monkeypatch, entry):
+    from pathlib import Path
+
+    src = tmp_path / "in.mp4"
+    src.write_bytes(b"source")
+    out = tmp_path / "draft.mp4"
+    draft = out.with_suffix(".analysis.json")
+    project = tmp_path / "saved"
+    root = draft if entry == "analysis" else out
+    bad = Path("\\\\?\\" + str(root)) / ".." / "saved"
+    if entry == "record":
+        bad /= PROJECT_FILENAME
+    if entry == "output":
+        bad = project
+        out_arg = Path("\\\\?\\" + str(draft)) / ".." / out.name
+    else:
+        out_arg = out
+    probes = []
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    monkeypatch.setattr(cli, "_probe_or_exit", lambda path, *_: (probes.append(path), 4))
+
+    assert run("autocut", bad, src, out_arg, "--focus", "风景") == 5
+    assert not probes and list(tmp_path.iterdir()) == [src]
+    assert run("autocut", project, src, out, "--focus", "风景") == 4
+    assert probes == [src] and not out.exists() and not draft.exists()
+
+
+@pytest.mark.parametrize("name", ["draft.mp4", "draft.analysis.json"])
+def test_project_parent_steps_do_not_create_unused_output_directories(tmp_path, monkeypatch, name):
+    src = tmp_path / "in.mp4"
+    src.write_bytes(b"source")
+    out = tmp_path / "draft.mp4"
+    project = tmp_path / name / ".." / "saved"
+    probes = []
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    monkeypatch.setattr(cli, "_probe_or_exit", lambda path, *_: (probes.append(path), 4))
+
+    assert run("autocut", project, src, out, "--focus", "风景") == 4
+    assert probes == [src]
+    assert {p.name for p in tmp_path.iterdir()} == {src.name, "saved"}
+
+
 def test_output_location_rules_keep_legal_names_across_platforms():
     from pathlib import PurePosixPath, PureWindowsPath
 
@@ -401,6 +445,7 @@ def test_output_location_rules_keep_legal_names_across_platforms():
         normal = PureWindowsPath(plain, "原片.mp4")
         alias = PureWindowsPath(extended, "原片.mp4")
         assert not output_name_error(alias)
+        assert output_name_error(alias / ".." / "saved")
         assert location_key(alias) == location_key(normal)
         assert not output_name_error(normal.parent / ".." / "备选 v2.1" / ".draft.mp4")
         for part in ('clip.mp4:preview.mp4', 'a|b', 'foo?', 'a\tb', 'nul.mov', 'Com¹', 'LPT3.txt'):
