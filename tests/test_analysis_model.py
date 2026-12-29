@@ -147,6 +147,44 @@ def test_scene_repair_describes_the_same_images_without_selection_instructions(m
         lm.stop()
 
 
+@pytest.mark.parametrize("extra", [
+    '"img_id": "s00.eq-030",',
+    r'"sc\u0065ne": "' + "山" * 61 + '",',
+    '"time_rel": "27/1",',
+], ids=["other-image", "overlong-scene", "invented-time"])
+def test_observe_retries_ambiguous_or_misplaced_fields(extra):
+    lm = OfflineLM().start()
+    try:
+        client, meter = _client(lm)
+        meta = _observe_meta()
+        raw = json.dumps(observe_payload(list(meta), scene="错误首答"))
+        ambiguous = raw.replace('{"img_id"', "{" + extra + '"img_id"', 1)
+        lm.chat_script.extend([
+            {"raw": json.dumps({"choices": [{"message": {"content": ambiguous}}]})},
+            {"content": observe_payload(list(reversed(meta)), scene="湖边")},
+        ])
+        obs, repairs = client.observe(_observe_images(), meta)
+        assert len(repairs) == meter.retry_count == 1
+        assert {o.img_id: (o.time_rel, o.view_id) for o in obs} == meta
+        assert all(o.scene == "湖边" for o in obs)
+    finally:
+        lm.stop()
+
+
+def test_repeated_selection_list_cannot_turn_a_bad_result_into_no_matches():
+    windows, candidates = _three_candidates()
+    lm = OfflineLM().start()
+    try:
+        client, meter = _client(lm)
+        content = '{"selections":[{"candidate_id":"unknown"}],"selections":[]}'
+        lm.chat_script.extend([{"raw": json.dumps({"choices": [{"message": {"content": content}}]})}] * 2)
+        with pytest.raises(StructuredOutputError):
+            client.select({}, candidates, windows)
+        assert meter.request_count == 2 and meter.retry_count == 1
+    finally:
+        lm.stop()
+
+
 def _escaped_reply(payload):
     # Round-trip both JSON layers exactly as a service returning \u escapes.
     return {"raw": json.dumps({"choices": [{"message": {"content": json.dumps(payload)}}]})}

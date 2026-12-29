@@ -41,12 +41,13 @@ from vibecut.analysis.errors import (
     ModelOOMError,
     NoVisionError,
     StructuredOutputError,
+    ValidationFailureError,
 )
 from vibecut.analysis.plan import MeteringReport, ModelSelection, Observation
 
 OBSERVE_PROMPT_VERSION = "observe-v4-brief-scenes"
 SELECT_PROMPT_VERSION = "select-v9-stable-moments"
-SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v10"
+SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v11"
 
 _CHAT_PATH = "/v1/chat/completions"
 _OOM_MESSAGE = re.compile(r"\b(?:oom|out of memory|not enough memory)\b")
@@ -324,7 +325,7 @@ class ModelClient:
         try:
             raw = self._chat(base_messages, schema, schema_name, kind=kind, images=images, max_tokens=max_tokens, cancel_event=cancel_event)
             return validator(raw), []
-        except (validate.ValidationFailureError, StructuredOutputError) as first_error:
+        except (ValidationFailureError, StructuredOutputError) as first_error:
             if self.max_repair_retries == 0:
                 raise
             if cancel_event is not None and cancel_event.is_set():
@@ -382,6 +383,15 @@ class ModelClient:
         ]
 
         def to_observations(raw):
+            # Only the application may add source time and view metadata.
+            # The cache reader shares the validator but reads enriched rows.
+            rows = raw.get("observations") if isinstance(raw, dict) else None
+            if isinstance(rows, list):
+                fields = OBSERVE_RESPONSE_SCHEMA["properties"]["observations"]["items"]["properties"]
+                if raw.keys() != {"observations"} or any(
+                    isinstance(row, dict) and not row.keys() <= fields.keys() for row in rows
+                ):
+                    raise ValidationFailureError("unexpected fields in observation response")
             return validate.observations_for_batch(raw, {img_id: meta[img_id] for img_id in img_ids})
 
         return self._chat_with_repair(
@@ -460,8 +470,6 @@ class ModelClient:
                 # every returned item was invalid -> bounded repair retry;
                 # a well-formed EMPTY list is a legitimate "no matches"
                 # answer (zero-match policy, AC4) and is never retried.
-                from vibecut.analysis.errors import ValidationFailureError
-
                 rejected_attempts.extend(dropped)
                 raise ValidationFailureError("no valid selections after validation: " + "; ".join(dropped[:3]))
             return valid, dropped

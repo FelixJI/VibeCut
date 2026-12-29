@@ -39,14 +39,21 @@ _WIN_PATH_RE = __import__("re").compile(r"[A-Za-z]:[\\\\/]")
 
 
 def parse_json_strict(text: str) -> Any:
-    """json.loads that rejects NaN/Infinity/-Infinity constants."""
+    """Reject non-finite constants and ambiguous fields before validation."""
 
     def _reject(value: str) -> float:
         raise ValueError(f"non-finite JSON constant {value!r}")
 
+    def _unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            # Never echo an unvalidated key in repair instructions.
+            raise ValueError("duplicate JSON field")
+        return fields
+
     try:
-        return json.loads(text, parse_constant=_reject)
-    except (json.JSONDecodeError, ValueError) as exc:
+        return json.loads(text, parse_constant=_reject, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError) as exc:
         raise StructuredOutputError(f"model content is not strict JSON: {exc}") from exc
 
 
