@@ -44,7 +44,7 @@ from vibecut.analysis.errors import (
 )
 from vibecut.analysis.plan import MeteringReport, ModelSelection, Observation
 
-OBSERVE_PROMPT_VERSION = "observe-v3-person-framing"
+OBSERVE_PROMPT_VERSION = "observe-v4-brief-scenes"
 SELECT_PROMPT_VERSION = "select-v9-stable-moments"
 SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v10"
 
@@ -326,7 +326,15 @@ class ModelClient:
                 raise
             if cancel_event is not None and cancel_event.is_set():
                 raise ModelCancelledError("cancelled before repair retry") from first_error
-            feedback = f"上一次输出未通过业务验证：{first_error}。请严格修正：只使用已提供的 ID，仅引用本候选提供的 img_ids，禁止框/位置/时间字段；仅输出简短 JSON。"
+            if kind == "observe":
+                feedback = (
+                    f"上一次观察未通过验证：{first_error}。请重新逐图填写 observations，"
+                    "每个已给的 img_id 恰好一次。scene 只写一个简短中文场景词组，"
+                    "尽量在 12 字以内。用 subjects 列出图中可见的主体，"
+                    "每项一个短语，不要写完整句子。只输出符合 schema 的 JSON。"
+                )
+            else:
+                feedback = f"上一次输出未通过业务验证：{first_error}。请严格修正：只使用已提供的 ID，仅引用本候选提供的 img_ids，禁止框/位置/时间字段；仅输出简短 JSON。"
             retry_messages = list(base_messages) + [
                 {"role": "user", "content": [{"type": "text", "text": feedback}]},
             ]
@@ -356,8 +364,10 @@ class ModelClient:
               "primary 表示人物为清晰主体且关键面部或动作完整入镜，清晰背影也可；"
               "partial 表示边缘裁掉主体关键部分或仅见人体局部；secondary 表示人物仅在背景或次要位置；"
               "absent 表示未见人物；证据不足为 unknown。不要借用其他图中的内容。只能使用上面列出的 img_id，不得虚构；"
-              f"subjects 最多 {validate.MAX_SUBJECTS} 项，每项用不超过 {validate.MAX_SUBJECT_LEN} 个字符的短语，"
-              f"没有可见主体时用空列表。scene 用不超过 {validate.MAX_SCENE_LEN} 个字符的非空短句。"
+              "描述用中文短语。subjects 保留可辨认的主体、颜色或动作，局部入镜时请注明，"
+              f"最多 {validate.MAX_SUBJECTS} 项，每项不超过 {validate.MAX_SUBJECT_LEN} 个字符，没有主体用空列表。"
+              "scene 只概括环境，用一个非空中文词组，尽量在 12 字以内，不重复列出主体，"
+              f"最多 {validate.MAX_SCENE_LEN} 个字符。"
               "文本中不要出现 URL、路径或命令。仅输出 JSON。"
         )
         content: list[dict] = [{"type": "text", "text": text}]

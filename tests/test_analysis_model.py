@@ -115,6 +115,38 @@ def test_observe_happy_path_meters_images():
         lm.stop()
 
 
+@pytest.mark.parametrize("scene", ["x" * 61, "湖" * 61, "   "], ids=["english", "chinese", "blank"])
+def test_scene_repair_describes_the_same_images_without_selection_instructions(monkeypatch, scene):
+    lm = OfflineLM().start()
+    try:
+        client, meter = _client(lm)
+        sent = []
+        send = client.transport.post_json
+
+        def inspect(path, payload, **kwargs):
+            sent.append(payload["messages"])
+            return send(path, payload, **kwargs)
+
+        monkeypatch.setattr(client.transport, "post_json", inspect)
+        meta = _observe_meta()
+        bad = observe_payload(list(meta), scene=scene, subjects=["invalid-batch-only"])
+        valid = observe_payload(list(reversed(meta)), scene="湖" * 60, subjects=["红色气球"])
+        lm.chat_script.extend([{"content": bad}, {"content": valid}])
+        obs, repairs = client.observe(_observe_images(), meta)
+        assert len(repairs) == meter.retry_count == 1
+        assert [r["images"] for r in meter.requests] == [2, 2]
+        assert {o.img_id: (o.time_rel, o.view_id) for o in obs} == meta
+        assert all(o.scene == "湖" * 60 and o.subjects == ("红色气球",) for o in obs)
+        first, retry = sent
+        assert retry[:-1] == first
+        assert "invalid-batch-only" not in json.dumps(retry)
+        correction = retry[-1]["content"][0]["text"]
+        assert "scene" in correction and "subjects" in correction
+        assert "候选" not in correction and "img_ids" not in correction
+    finally:
+        lm.stop()
+
+
 def test_observe_repair_retry_once_then_fail():
     lm = OfflineLM().start()
     try:
