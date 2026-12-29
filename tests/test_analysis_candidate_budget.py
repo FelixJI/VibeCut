@@ -76,11 +76,32 @@ def test_keep_the_action_at_its_camera_when_two_gaps_compete(first):
     assert any(c.view_id == "eq-90" and c.start_rel <= 10 and c.end_rel >= 14 for c in result)
 
 
-def test_full_long_panorama_keeps_each_camera_and_every_unique_motion():
+def _crowded_panorama():
     plan = plan_sampling(F(312), samples=12, verified_fps=F(4))
     base = discover_candidates((), plan, source_id="pano")
     motion = tuple(_window(i + 15, "eq-150", t - 2, t + 2, "motion")
                    for i, t in enumerate(plan.times[2:]))
+    return plan, base, motion
+
+
+def test_tied_camera_can_free_the_last_witness_for_a_later_unique_shot():
+    plan, base, motion = _crowded_panorama()
+    # The two left polar cameras are the only witnesses at 39s. Spending
+    # the upper one on 143s would strand the only useful view at 299s.
+    clear = {(143, "p+090L"), (143, "p+090"), (299, "p-090L")}
+    obs = _scene(plan, clear)
+    initial = _offered(base + motion, obs)
+    assert {v for t, v in initial if t == 39} == {"p+090L", "p-090L"}
+    assert initial.isdisjoint(clear)
+    result = _choose(base + motion, obs, plan)
+    assert _offered(result, obs) & clear == {(143, "p+090"), (299, "p-090L")}
+    assert set(motion) <= set(result)
+    assert _choose(base + motion, list(reversed(obs)), plan) == result
+    assert _choose(result, obs, plan) == result
+
+
+def test_full_long_panorama_keeps_each_camera_and_every_unique_motion():
+    plan, base, motion = _crowded_panorama()
     wanted = (F(143), "p+180")
     obs = _scene(plan, {wanted})
     assert _offered(base, obs).isdisjoint(_offered(motion, obs))

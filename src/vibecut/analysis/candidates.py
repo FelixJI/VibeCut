@@ -154,6 +154,11 @@ def _shift_coverage(base, additions, alternatives, slots, shown, weak, retired):
     """Fit tied best views to weak coverage slots without losing a sample time."""
     assigned = {}
 
+    def can_spare(camera):
+        return all(any(other not in retired and other not in assigned
+                       and other.view_id != camera.view_id and t in shown[other]
+                       for other in base) for t in shown[camera])
+
     def move(offer, tried):
         # Give a tied earlier offer another camera if a later one has
         # no such choice. Only the newly freed slot changes time coverage.
@@ -164,10 +169,19 @@ def _shift_coverage(base, additions, alternatives, slots, shown, weak, retired):
             if c in assigned:
                 if not move(assigned[c], tried):
                     continue
-            elif not all(any(other not in retired and other not in assigned
-                             and other.view_id != c.view_id and t in shown[other]
-                             for other in base) for t in shown[c]):
-                continue
+            elif not can_spare(c):
+                # A different camera may already have spent this time's
+                # last spare slot. Reassign its offer first, so it can
+                # witness exactly the same instants in place of c.
+                for previous in weak:
+                    if previous in tried or previous not in assigned or shown[previous] != shown[c]:
+                        continue
+                    tried.add(previous)
+                    if move(assigned[previous], tried):
+                        del assigned[previous]
+                        break
+                else:
+                    continue
             assigned[c] = offer
             return True
         return False
