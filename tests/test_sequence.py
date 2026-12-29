@@ -749,6 +749,8 @@ def test_preview_cache_hit_skips_cold_path_work_and_reads_tool_identity_once(too
         ("disk-full", "cache-kept"),
         ("remux-disk-full", "cache-kept"),
         ("remux-timeout", None),
+        ("decode-undrained", None),
+        ("incomplete-count", None),
     ],
 )  # a deadline is no evidence: no attribution at all
 def test_output_side_failures_after_cache_hit_keep_the_good_cache(
@@ -781,6 +783,13 @@ def test_output_side_failures_after_cache_hit_keep_the_good_cache(
 
         def interrupted(self, argv, **kwargs):
             res = real_run(self, argv, **kwargs)
+            if failure in ("decode-undrained", "incomplete-count"):
+                if "null" not in argv:
+                    return res
+                if failure == "decode-undrained":
+                    return replace(res, pipes_drained=False)
+                # An earlier count is not evidence for the final report.
+                return replace(res, stdout_tail=b"frame=6\nprogress=continue\nfps=0.00\nprogress=end\n")
             if "copy" not in argv:  # the cached-preview remux only
                 return res
             return (
@@ -804,6 +813,36 @@ def test_output_side_failures_after_cache_hit_keep_the_good_cache(
     third = render(tmp_path / "preview2.mp4")
     assert third.status == "succeeded", third.error
     assert any(name == "cache-hit" for name, _ in third.events)
+
+
+@requires_ffmpeg
+def test_preview_rejects_hidden_last_picture_even_if_audio_fills_the_duration(cached_preview, tools, tmp_path):
+    _, cache, first, render = cached_preview
+    meta, payload = cache.get(first.cache_key)
+    data = bytearray(payload.read_bytes())
+    # This fixture has a single video track followed by audio. Shorten
+    # only the video edit (v0 MP4) from six pictures to five. Keep the
+    # movie duration, audio, sample count and first picture unchanged.
+    assert data.index(b"vide") < data.index(b"soun")
+    for box, offset in ((b"tkhd", 24), (b"elst", 12)):
+        start = data.index(box)
+        assert data[start + 4] == 0
+        field = slice(start + offset, start + offset + 4)
+        duration = int.from_bytes(data[field], "big")
+        data[field] = (duration * 5 // 6).to_bytes(4, "big")
+    cache.put_atomic(first.cache_key, meta=meta, payload_writer=lambda p: p.write_bytes(data))
+    _, bad = cache.get(first.cache_key)
+    video, audio = run_ffprobe_json(tools, bad)["streams"]
+    assert int(video["nb_frames"]) == 6 and F(audio["duration"]) == F(1, 5)
+    assert len(decode_gray_frames(tools, bad, 320, 180)) == 5
+
+    out = tmp_path / "retry.mp4"
+    short = render(out)
+    assert short.status == "failed" and "frame count" in short.error
+    assert "cache-corrupt" in dict(short.events) and not bad.exists()
+    assert not out.exists() and not list(tmp_path.glob("*.partial"))
+    assert render(out).status == "succeeded"
+    assert decode_gray_frames(tools, out, 320, 180) == decode_gray_frames(tools, first.artifact, 320, 180)
 
 
 @requires_ffmpeg
@@ -884,7 +923,7 @@ def test_removing_a_defective_payload_keeps_a_newer_generation_published_under_t
 
 @requires_ffmpeg
 @pytest.mark.parametrize("check", ["probe-cannot-run", "probe-timeout", "decode-cancelled", "cancel-during-probe",
-                                   "read-io-error"])
+                                   "read-io-error", "incomplete-count"])
 def test_inconclusive_cached_payload_check_keeps_entry_without_a_verdict(
     cached_preview, tmp_path, monkeypatch, check
 ):
@@ -914,6 +953,8 @@ def test_inconclusive_cached_payload_check_keeps_entry_without_a_verdict(
         if str(payload) in argv:
             if check == "read-io-error":
                 return replace(res, returncode=1, stderr_tail=b"Input/output error")
+            if "null" in argv and check == "incomplete-count":
+                return replace(res, stdout_tail=b"frame=5\nprogress=continue\n")
             if "null" in argv and check == "decode-cancelled":
                 return replace(res, cancelled=True)
             if argv[0] == str(self.ffprobe):

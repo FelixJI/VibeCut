@@ -249,6 +249,22 @@ def render_config_identity(config: StaticRenderConfig, plan: EditPlan | Sequence
     }
 
 
+def _decoded_frame_count(report: bytes) -> int:
+    """Only the final progress record proves how many pictures reached the null muxer."""
+    lines = report.splitlines()
+    if not lines or lines.pop() != b"progress=end":
+        raise ArtifactProcessError("missing final video decode report")
+    counts = []
+    for line in reversed(lines):
+        if line.startswith(b"progress="):
+            break
+        if line.startswith(b"frame="):
+            counts.append(line[6:])
+    if len(counts) != 1 or not counts[0].isdigit():
+        raise ArtifactProcessError("incomplete video decode frame count")
+    return int(counts[0])
+
+
 def _check_cached_preview(payload: Path, validate, decode_to_eof) -> tuple[str, str]:
     """Probe and decode the immutable input only after its remuxed output failed."""
     probe_note = ""
@@ -264,6 +280,8 @@ def _check_cached_preview(payload: Path, validate, decode_to_eof) -> tuple[str, 
         return "cache-unverified", f"payload probe did not run: {exc}"
     try:
         decoded = decode_to_eof(payload)
+    except ArtifactValidationError as exc:
+        return "cache-corrupt", f"{type(exc).__name__}: {exc}"
     except Exception as exc:
         return "cache-unverified", f"payload decode did not run: {exc}"
     if decoded.cancelled or decoded.timed_out:
@@ -373,6 +391,11 @@ def render_static(
     final = None
     try:
         # Output validation and cache diagnostics share the same job controls.
+        def _check_frame_count(actual) -> None:
+            expected = int(plan.duration_rel * plan.project_fps)
+            if str(actual) != str(expected):
+                raise ArtifactValidationError(f"sequence frame count {actual} != {expected}")
+
         def _validate(path: Path) -> None:
             probe = validate_output(
                 path,
@@ -387,19 +410,25 @@ def render_static(
             )
 
             if dynamic:
-                # Every shot is capped before concatenation. With the
-                # joined clock rebuilt, a missing picture shortens the total.
                 video = next(s for s in probe["streams"] if s.get("codec_type") == "video")
-                actual = probe.get("displayed_frame_count", video.get("nb_frames"))
-                expected = int(plan.duration_rel * plan.project_fps)
-                if str(actual) != str(expected):
-                    raise ArtifactValidationError(f"sequence frame count {actual} != {expected}")
+                _check_frame_count(probe.get("displayed_frame_count", video.get("nb_frames")))
 
         def _decode_to_eof(path: Path):
-            # ffmpeg_argv pins -loglevel error, so any stderr line is error-level evidence
-            return tools.run(tools.ffmpeg_argv("-xerror", "-err_detect", "explode", "-i", str(path),
-                                               "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"),
-                             timeout_s=config.timeout_s, cancel_event=cancel_event)
+            # MP4 edit lists can hide trailing samples without any preroll.
+            # Count pictures in this existing decode; never duplicate or drop
+            # frames to match the nominal rate. Audio may outlast the video.
+            report = ("-fps_mode:v", "passthrough", "-progress", "pipe:1") if dynamic else ()
+            argv = tools.ffmpeg_argv("-xerror", "-err_detect", "explode", "-i", str(path),
+                                     "-map", "0:v:0", "-map", "0:a?", *report, "-f", "null", "-")
+            res = tools.run(argv, timeout_s=config.timeout_s, cancel_event=cancel_event)
+            if res.cancelled or res.timed_out:
+                return res
+            if not res.pipes_drained:
+                raise ArtifactProcessError("incomplete output decode diagnostics")
+            # ffmpeg_argv pins -loglevel error. Preserve actual decode errors.
+            if dynamic and res.returncode == 0 and not res.stderr_tail.strip():
+                _check_frame_count(_decoded_frame_count(res.stdout_tail))
+            return res
 
         # cache key: source content + tool + render config + colour contract (never edit revision).
         # The tool identity (one -version run per executable) is read exactly once per render.
@@ -503,7 +532,10 @@ def render_static(
             return _fail(ExportError(f"validation did not run cleanly: {exc}"))
         events.append(("validated", "probe contract ok"))
 
-        decoded = _decode_to_eof(tmp_out)
+        try:
+            decoded = _decode_to_eof(tmp_out)
+        except ArtifactValidationError as exc:
+            return _fail_hot(exc)
         if decoded.cancelled:
             return _fail(ExportError("cancelled during complete output decode"), "cancelled")
         if decoded.timed_out:  # a deadline is no evidence about the cache: no attribution
