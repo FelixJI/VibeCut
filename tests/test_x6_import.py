@@ -511,12 +511,17 @@ def test_probe_default_gives_every_step_its_own_30s_but_an_explicit_deadline_is_
     monkeypatch.setattr(probe, "_video_packet_pts", slow_step(real_packets))
     source = probe.probe_source(src, tools, declared_projection="equirect")  # the plain CLI call: no explicit timeout
     assert completed == [source.content_fingerprint] * 2  # both hashes ran to the end
-    assert budgets == [30.0, 30.0]  # each ffprobe keeps its own 30 s: no shared window, nothing counted
+    # Container, initial display geometry, then the actual packet clock.
+    assert budgets == [30.0, 30.0, 30.0]
     monkeypatch.setattr(probe, "content_fingerprint", real_fingerprint)
     completed.clear()
     budgets.clear()
     source = probe.probe_source(src, tools, declared_projection="equirect", timeout_s=100.0)  # the X6 deadline
-    assert budgets == [100.0, 82.0]  # one total budget for the whole probe
+    assert budgets == [100.0, 82.0, 64.0]  # one total budget for all three stages
+    budgets.clear()
+    with pytest.raises(probe.ProbeTimeoutError, match="source probe timed out"):
+        probe.probe_source(src, tools, declared_projection="equirect", timeout_s=30.0)
+    assert budgets == [30.0, 12.0]  # no packet scan starts after the deadline
     completed.clear()
     budgets.clear()
     monkeypatch.setattr(probe, "content_fingerprint", slow_fingerprint)
