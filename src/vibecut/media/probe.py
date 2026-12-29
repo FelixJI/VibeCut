@@ -26,7 +26,7 @@ import threading
 import time
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Literal, Optional, Union
 
 from vibecut.core.contracts import (
     CONTRACT_VERSION,
@@ -78,6 +78,20 @@ class VFRDetectedError(UnsupportedSourceError):
 
 class ArtifactValidationError(RuntimeError):
     pass
+
+
+class ArtifactTimingError(ArtifactValidationError):
+    """A playback property that rebuilding an MP4 edit list can change."""
+
+    def __init__(self, message: str, *, metric: Literal["fps", "duration", "frames"], below: bool):
+        super().__init__(message)
+        self.metric = metric
+        self.below = below
+
+    def confirms(self, other: Exception) -> bool:
+        """Both deviate from the same plan in the same way, possibly by different amounts."""
+        return (isinstance(other, ArtifactTimingError)
+                and self.metric == other.metric and self.below == other.below)
 
 
 def content_fingerprint(
@@ -881,19 +895,17 @@ def validate_output(
     audio = [s for s in probe["streams"] if s.get("codec_type") == "audio"]
     # Missing evidence blocks delivery but must not condemn a cached
     # input when the same probe also omits fields on a second read.
-    for field in ("codec_name", "pix_fmt", "avg_frame_rate", "color_primaries",
-                  "color_transfer", "color_space", "color_range"):
+    if v.get("codec_name") in (None, "", "N/A"):
+        raise ProbeIncompleteError("missing output video codec_name")
+    if v["codec_name"] != "h264":
+        raise ArtifactValidationError(f"video codec {v['codec_name']!r} != h264")
+    for field in ("pix_fmt", "avg_frame_rate", "color_primaries", "color_transfer", "color_space", "color_range"):
         if v.get(field) in (None, "", "N/A"):
             raise ProbeIncompleteError(f"missing output video {field}")
     if int(v["width"]) != expected_width or int(v["height"]) != expected_height:
         raise ArtifactValidationError(f"resolution {v['width']}x{v['height']} != {expected_width}x{expected_height}")
-    if str(v.get("codec_name")) != "h264":
-        raise ArtifactValidationError(f"video codec {v.get('codec_name')!r} != h264")
     if v.get("pix_fmt") != "yuv420p":
         raise ArtifactValidationError(f"output pixel format {v.get('pix_fmt')!r} != yuv420p")
-    out_fps = parse_frac(v["avg_frame_rate"], name="out fps")
-    if out_fps != expected_fps:
-        raise ArtifactValidationError(f"output fps {v.get('avg_frame_rate')} != {expected_fps}")
     if expect_audio:
         if len(audio) != 1:
             raise ArtifactValidationError("audio stream missing but was expected")
@@ -915,21 +927,31 @@ def validate_output(
     if markers:
         raise ArtifactValidationError(f"output still carries spherical markers: {markers}")
 
+    out_fps = parse_frac(v["avg_frame_rate"], name="out fps")
+    if out_fps != expected_fps:
+        raise ArtifactTimingError(
+            f"output fps {v['avg_frame_rate']} != {expected_fps}", metric="fps", below=out_fps < expected_fps,
+        )
     raw_duration = probe.get("format", {}).get("duration")
     try:
         duration = parse_frac(raw_duration, name="output duration")
     except (ValueError, OverflowError) as exc:
         raise ProbeIncompleteError(f"invalid output duration: {raw_duration!r}") from exc
     if duration <= 0:
-        raise ArtifactValidationError(f"output duration must be positive, got {raw_duration!r}")
+        raise ArtifactTimingError(
+            f"output duration must be positive, got {raw_duration!r}", metric="duration", below=True,
+        )
     frame_tol_s = tolerance_frames / float(expected_fps) + 0.05
     if abs(duration - expected_duration_s) > frame_tol_s:
-        raise ArtifactValidationError(
-            f"duration {duration:.4f}s deviates from expected {expected_duration_s:.4f}s by more than {frame_tol_s:.4f}s"
+        raise ArtifactTimingError(
+            f"duration {duration:.4f}s deviates from expected {expected_duration_s:.4f}s by more than {frame_tol_s:.4f}s",
+            metric="duration", below=duration < expected_duration_s,
         )
     nb = probe.get("displayed_frame_count", v.get("nb_frames"))
     if nb not in (None, "N/A"):
         expected_frames = round(expected_duration_s * float(expected_fps))
         if abs(int(nb) - expected_frames) > max(1, int(tolerance_frames)):
-            raise ArtifactValidationError(f"frame count {nb} != expected ~{expected_frames}")
+            raise ArtifactTimingError(
+                f"frame count {nb} != expected ~{expected_frames}", metric="frames", below=int(nb) < expected_frames,
+            )
     return probe

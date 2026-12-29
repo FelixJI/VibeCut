@@ -916,27 +916,62 @@ def test_absent_probe_fields_block_delivery_without_removing_previews(
 
 
 @requires_ffmpeg
-def test_short_movie_duration_cannot_explain_a_write_failure(tools, tmp_path, monkeypatch):
-    _, cache, first, render = _make_preview(tools, tmp_path, audio=False)
+@pytest.mark.parametrize("audio, fault, reason", [
+    (False, "write", "No space"),
+    (False, "mirror", "display transform"),
+    (True, "mirror", "display transform"),
+    (True, "mute", "audio stream missing"),
+    (True, "rate", "output fps"),
+    (False, "duration", "duration"),
+    (True, "header", "frame count"),
+])
+def test_short_edit_cannot_explain_an_unrelated_failure(tools, tmp_path, monkeypatch, audio, fault, reason):
+    from vibecut.media import probe
+
+    _, cache, first, render = _make_preview(tools, tmp_path, audio=audio)
     meta, original = cache.get(first.cache_key)
     data = _shorten_video(original, 3)
     cache.put_atomic(first.cache_key, meta=meta, payload_writer=lambda p: p.write_bytes(data))
     _, short = cache.get(first.cache_key)
-    assert F(run_ffprobe_json(tools, short)["format"]["duration"]) == F(1, 10)
+    assert len(decode_gray_frames(tools, short, 320, 180)) == 3
+    assert F(run_ffprobe_json(tools, short)["format"]["duration"]) == (F(1, 5) if audio else F(1, 10))
     run = type(tools).run
+    inspect = probe._ffprobe_json
 
-    def write_failure(self, argv, **kwargs):
-        result = run(self, argv, **kwargs)
-        if "copy" in argv and str(short) in argv:
-            return replace(result, returncode=1, stderr_tail=b"No space left on device")
+    def reported(self, path, *args, **kwargs):
+        result = inspect(self, path, *args, **kwargs)
+        if path.suffix == ".partial":
+            if fault == "duration":
+                result["format"]["duration"] = "0.400000"
+            if fault == "header":
+                result["streams"][0]["nb_frames"] = "5"
         return result
+
+    def faulty_remux(self, argv, **kwargs):
+        if "copy" not in argv or str(short) not in argv:
+            return run(self, argv, **kwargs)
+        if fault == "write":
+            return replace(run(self, argv, **kwargs), returncode=1, stderr_tail=b"No space left on device")
+        # Simulate recovery of all pictures followed by an unrelated
+        # output defect, independent of the installed muxer's edit policy.
+        args = list(argv)
+        args[args.index(str(short))] = str(original)
+        if fault == "mirror":
+            args.insert(args.index("-i"), "-display_vflip:v:0")
+        elif fault == "mute":
+            args.insert(-1, "-an")
+        elif fault == "rate":
+            i = args.index("-i")
+            args[i:i] = ["-itsscale:v:0", "2"]
+        return run(self, args, **kwargs)
 
     out = tmp_path / "retry.mp4"
     with monkeypatch.context() as m:
-        m.setattr(type(tools), "run", write_failure)
+        m.setattr(type(tools), "run", faulty_remux)
+        m.setattr(probe, "_ffprobe_json", reported)
         attempt = render(out)
 
-    assert attempt.status == "failed" and "No space" in attempt.error
+    assert attempt.status == "failed" and reason in attempt.error
     assert "cache-unverified" in dict(attempt.events) and not out.exists()
     assert cache.get(first.cache_key)[1] == short and original.exists()
 
@@ -1015,11 +1050,12 @@ def test_preview_checks_the_pictures_after_remux_even_if_audio_fills_the_duratio
     [
         ("garbage", 1),  # unreadable container: the probe is ambiguous, the independent decode decides
         ("wrong-media", 0),  # explicit contract failure: no decode needed
+        ("wrong-codec", 0),  # stream copy may fail before an MP4 exists
         ("bitstream", 1),
     ],
 )  # intact container header: only the complete decode exposes the damage
 def test_defective_cached_preview_payload_is_removed_and_the_next_request_renders_cold(
-    cached_preview, tmp_path, monkeypatch, corruption, payload_decodes
+    cached_preview, tools, tmp_path, monkeypatch, corruption, payload_decodes
 ):
     from vibecut.media.ffmpeg import FFmpegTools
 
@@ -1029,6 +1065,13 @@ def test_defective_cached_preview_payload_is_removed_and_the_next_request_render
         payload.write_bytes(b"not an mp4")
     elif corruption == "wrong-media":
         payload.write_bytes(src.read_bytes())
+    elif corruption == "wrong-codec":
+        wrong = tmp_path / "wrong.mov"
+        result = run_ffmpeg(tools, ["-i", str(first.artifact), "-map", "0", "-c:v", "prores_ks",
+                                    "-pix_fmt", "yuv422p10le", "-color_range", "tv", "-color_primaries", "bt709",
+                                    "-color_trc", "bt709", "-colorspace", "bt709", "-c:a", "copy", str(wrong)])
+        assert result.returncode == 0, result.stderr
+        payload.write_bytes(wrong.read_bytes())
     else:
         data = bytearray(payload.read_bytes())
         start = data.rfind(b"mdat") + 4
@@ -1049,7 +1092,9 @@ def test_defective_cached_preview_payload_is_removed_and_the_next_request_render
     assert second.status == "failed" and second.artifact is None
     notes = [e for e in second.events if e[0] in _VERDICTS]
     assert [n for n, _ in notes] == ["cache-corrupt"], second.events
-    assert ("completely decode" in notes[0][1]) == (corruption != "wrong-media")
+    assert ("completely decode" in notes[0][1]) == bool(payload_decodes)
+    if corruption == "wrong-codec":
+        assert "prores" in notes[0][1]
     assert not payload.exists() and not cache.has(first.cache_key)  # a leftover manifest is a miss
     assert len(decodes) == payload_decodes
     assert not out.exists() and not list(tmp_path.glob("*.partial"))

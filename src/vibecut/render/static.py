@@ -35,7 +35,8 @@ from vibecut.core.geometry import v360_filter
 from vibecut.core.proc import run_bounded
 from vibecut.media.ffmpeg import FFmpegTools
 from vibecut.media.probe import (
-    ArtifactValidationError, ProbeCancelledError, ProbeError, ProbeTimeoutError, UnsupportedSourceError,
+    ArtifactTimingError, ArtifactValidationError, ProbeCancelledError, ProbeError,
+    ProbeTimeoutError, UnsupportedSourceError,
     content_fingerprint, probe_display_transform, validate_output,
 )
 
@@ -249,10 +250,6 @@ def render_config_identity(config: StaticRenderConfig, plan: EditPlan | Sequence
     }
 
 
-class FrameCountError(ArtifactValidationError):
-    """The plan and a numeric video count disagree."""
-
-
 def _decoded_frame_count(report: bytes) -> int:
     """Only the final progress record proves how many pictures reached the null muxer."""
     lines = report.splitlines()
@@ -271,30 +268,28 @@ def _decoded_frame_count(report: bytes) -> int:
 
 def _check_cached_preview(payload: Path, validate, decode_to_eof, failure: Exception) -> tuple[str, str]:
     """Probe and decode the immutable input only after its remuxed output failed."""
-    # Only a completed remux that failed the media contract implicates
-    # the input's timing. Rebuilding edit lists can recover some or all
-    # hidden pictures, so the two counts need not be identical.
-    invalid_output = isinstance(failure, ArtifactValidationError)
     probe_note = count_note = ""
     try:
         validate(payload)
     except (ProbeTimeoutError, ProbeCancelledError) as exc:
         return "cache-unverified", str(exc)
-    except ArtifactValidationError as exc:
-        if not invalid_output:
-            return "cache-unverified", str(exc)
-        if not isinstance(exc, FrameCountError):
-            return "cache-corrupt", f"{type(exc).__name__}: {exc}"
-        # A header count alone does not establish a missing picture.
+    except ArtifactTimingError as exc:
+        # A remux can restore hidden pictures. Compare the same playback
+        # property, using decoded frames for counts even if the probe
+        # stopped first at a duration mismatch.
+        if not isinstance(failure, ArtifactTimingError) or failure.metric != "frames":
+            return ("cache-corrupt" if exc.confirms(failure) else "cache-unverified"), str(exc)
         count_note = str(exc)
+    except ArtifactValidationError as exc:
+        return "cache-corrupt", f"{type(exc).__name__}: {exc}"
     except ProbeError as exc:  # ambiguous: bad media or a probe that could not open it - the decode decides
         probe_note = f"probe: {exc}; "
     except Exception as exc:
         return "cache-unverified", f"payload probe did not run: {exc}"
     try:
         decoded = decode_to_eof(payload)
-    except FrameCountError as exc:
-        if not probe_note and invalid_output:
+    except ArtifactTimingError as exc:
+        if not probe_note and exc.confirms(failure):
             return "cache-corrupt", str(exc)
         return "cache-unverified", probe_note + str(exc)
     except Exception as exc:
@@ -411,7 +406,9 @@ def render_static(
         def _check_frame_count(actual: int) -> None:
             expected = int(plan.duration_rel * plan.project_fps)
             if actual != expected:
-                raise FrameCountError(f"sequence frame count {actual} != {expected}")
+                raise ArtifactTimingError(
+                    f"sequence frame count {actual} != {expected}", metric="frames", below=actual < expected,
+                )
 
         def _validate(path: Path) -> None:
             probe = validate_output(
@@ -543,17 +540,25 @@ def render_static(
             return RenderResult(job_id=job_id, status="cancelled", cache_key=cache_key, events=tuple(events))
 
         # 5. probe-validate BEFORE any commit
+        header_error = None
         try:
             _validate(tmp_out)
         except ProbeCancelledError as exc:
             return _fail(ExportError(f"cancelled during output validation: {exc}"), "cancelled")
+        except ArtifactTimingError as exc:
+            if cached_payload is None or exc.metric != "frames":
+                return _fail_hot(exc)
+            # A bad header blocks publication. Only an actual count
+            # mismatch in the decode below warrants checking the cache.
+            header_error = exc
         except ArtifactValidationError as exc:
             return _fail_hot(exc)
         except ProbeTimeoutError as exc:  # a deadline is no evidence about the cache: no attribution
             return _fail(ArtifactProcessError(f"output validation timed out after {config.timeout_s}s ({exc})"))
         except Exception as exc:  # probe infrastructure failure - still a clean abort
             return _fail(ExportError(f"validation did not run cleanly: {exc}"))
-        events.append(("validated", "probe contract ok"))
+        else:
+            events.append(("validated", "probe contract ok"))
 
         try:
             decoded = _decode_to_eof(tmp_out)
@@ -565,6 +570,9 @@ def render_static(
             return _fail(ArtifactProcessError(f"output decode timed out after {config.timeout_s}s"))
         if decoded.returncode != 0 or decoded.stderr_tail.strip():
             return _fail_hot(ArtifactProcessError("output did not completely decode: " + decoded.stderr_tail.decode("utf-8", "replace")[-800:]))
+        if header_error is not None:
+            events.append(("cache-unverified", "output header count disagrees with complete decode"))
+            return _fail(header_error)
         events.append(("decoded", f"all streams to EOF seconds={decoded.duration_s:.4f}"))
 
         # 6. source immutability (post)
