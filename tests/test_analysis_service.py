@@ -415,7 +415,7 @@ def test_zero_request_budget_reuses_complete_and_sparse_cache(luma_source, lm, t
     def unexpected_extract(*args, **kwargs):
         pytest.fail("exhausted budget should not extract a model input")
 
-    monkeypatch.setattr(extract, "extract_perspective_jpeg", unexpected_extract)
+    monkeypatch.setattr(extract, "extract_perspective_batch", unexpected_extract)
     config = _config(samples=1, max_model_requests=0)
     hot = analyze(luma_source, asset, tools, cache, config, focus, transport=transport)
     assert hot.status == "succeeded" and hot.plan == cold.plan
@@ -809,3 +809,47 @@ def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monke
     assert (retry.candidates[-1].start_rel, retry.candidates[-1].end_rel) == (11, 15)
     hot = analyze(*args, transport=transport)
     assert hot.candidates == retry.candidates and hot.metering.cache["edge_frames_decoded"] == 0
+
+
+@requires_ffmpeg
+def test_failed_view_batch_never_reaches_model_and_retry_reuses_prior_batch(
+        luma_source, lm, tools, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(luma_source, tools, cache)
+    fill_observe_script(lm, 2)
+    lm.chat_script.append({"content": {"selections": []}})
+    produced = []
+    run = type(tools).run
+
+    def delay_diagnostics(self, argv, **options):
+        result = run(self, argv, **options)
+        paths = [Path(arg) for arg in argv if str(arg).endswith(".jpg")]
+        if paths:
+            assert result.returncode == 0 and all(path.is_file() for path in paths)
+            produced.append(paths)
+            if len(produced) == 2:
+                return replace(result, pipes_drained=False)
+        return result
+
+    def observe():
+        return analyze(luma_source, asset, tools, cache, _config(samples=2), parse_focus("人物优先"),
+                       transport=LoopbackTransport(lm.base_url, request_timeout_s=10.0))
+
+    monkeypatch.setattr(type(tools), "run", delay_diagnostics)
+    report = observe()
+    assert report.status == "failed" and report.plan is None
+    assert len(report.observations) == 8
+    assert [len(group) for group in produced] == [8, 6]
+    assert [r["images"] for r in lm.chat_calls] == [8]
+    assert all(not path.parent.exists() for group in produced for path in group)
+
+    resumed = observe()
+    assert resumed.status in ("succeeded", "partial")
+    assert len(resumed.observations) == 28 and resumed.observations[:8] == report.observations
+    assert resumed.metering.cache["observation_batches_hit"] == 1
+    assert [len(group) for group in produced] == [8, 6, 6, 8, 6]
+    assert [r["images"] for r in lm.chat_calls] == [8, 6, 8, 6, 0]
+    assert all(not path.parent.exists() for group in produced for path in group)

@@ -69,7 +69,8 @@ VIEWS = (ViewSpec("east", 90, 0), ViewSpec("west", -90, 0))
 
 
 @pytest.mark.parametrize("failure", [
-    "missing", "empty", "truncated", "exit", "stderr", "timeout", "cancel", "late", "late-failure", "process", "io", "expired",
+    "missing", "empty", "truncated", "exit", "stderr", "undrained", "timeout", "cancel",
+    "late", "late-failure", "process", "io", "expired",
 ])
 def test_incomplete_batch_never_returns_files(failure):
     event = threading.Event()
@@ -96,6 +97,7 @@ def test_incomplete_batch_never_returns_files(failure):
                 raise TimeoutExpired("ffmpeg", timeout_s)
             return SimpleNamespace(cancelled=failure == "cancel", timed_out=failure == "timeout",
                                    returncode=1 if failure in ("exit", "late-failure") else 0,
+                                   pipes_drained=failure != "undrained",
                                    stderr_tail=b"error" if failure == "stderr" else b"")
 
     with pytest.raises(ModelCancelledError if failure in ("cancel", "late", "late-failure") else ExtractionError):
@@ -116,7 +118,8 @@ def test_large_views_never_start_the_next_process_after_exhaustion():
             calls.append(paths)
             for p in paths:
                 p.write_bytes(b"\xff\xd8\xff" + bytes(60) + b"\xff\xd9")
-            return SimpleNamespace(cancelled=False, timed_out=False, returncode=0, stderr_tail=b"")
+            return SimpleNamespace(cancelled=False, timed_out=False, returncode=0,
+                                   stderr_tail=b"", pipes_drained=True)
 
     views = tuple(ViewSpec(str(i), 0, 0, width=4096, height=4096) for i in range(8))
     event = threading.Event()
