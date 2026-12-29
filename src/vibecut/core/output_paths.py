@@ -48,6 +48,40 @@ def blocked_parent(path: Path) -> Path | None:
     return None
 
 
+class StagedFile:
+    """Follow our exclusive creation, even if its name is later reused."""
+
+    def __init__(self, fd: int):
+        self._written = os.fstat(fd)
+        # Keep the inode allocated across unlink/recreate on POSIX. A CRT
+        # handle on Windows would prevent renaming the containing folder.
+        self._pin = os.dup(fd) if os.name == "posix" else None
+
+    def close(self) -> None:
+        if self._pin is not None:
+            os.close(self._pin)
+            self._pin = None
+
+    def record_write(self, path: Path) -> None:
+        """Only the writer may advance size/mtime, never adopt another file."""
+        try:
+            current = path.lstat()
+        except OSError:
+            return
+        if os.path.samestat(self._written, current):
+            self._written = current
+
+    def unchanged(self, path: Path, *, exclusive: bool = False) -> bool:
+        try:
+            current = path.lstat()
+        except OSError:
+            return False
+        return (os.path.samestat(self._written, current)
+                and (not exclusive or current.st_nlink == 1)
+                and self._written.st_size == current.st_size
+                and self._written.st_mtime_ns == current.st_mtime_ns)
+
+
 class OutputDirectory:
     """Remember where the requested folder led before long media operations."""
 

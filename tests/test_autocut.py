@@ -607,12 +607,37 @@ def test_autocut_keeps_analysis_and_preview_in_the_same_folder(tmp_path, tools, 
     assert out.is_file()
 
 
-@requires_ffmpeg
-@pytest.mark.parametrize("stage", ["source", "encode", "commit", "linked", "cache"])
-def test_recut_rechecks_output_directory_before_registration_and_commit(tmp_path, tools, monkeypatch, stage):
+@pytest.mark.parametrize("after_link", [False, True])
+def test_analysis_never_publishes_or_removes_a_replaced_temporary(tmp_path, after_link):
+    from vibecut.core.project import ProjectError
+
+    out = tmp_path / "preview.analysis.json"
+    archive = tmp_path / "original"
+    payload = {"status": "complete"}
+
+    def replace_entry():
+        if out.exists() == after_link and not archive.exists() and (entries := list(tmp_path.glob("*.tmp"))):
+            temporary, = entries
+            temporary.rename(archive)
+            temporary.write_bytes(b"other work")
+
+    def save():
+        return cli._write_result_noclobber(out, payload, before_publish=replace_entry, check_output=replace_entry)
+
+    if after_link:
+        assert save()
+        assert json.loads(out.read_bytes()) == payload
+    else:
+        with pytest.raises(ProjectError):
+            save()
+        assert not out.exists()
+    assert json.loads(archive.read_bytes()) == payload
+    assert [p.read_bytes() for p in tmp_path.glob("*.tmp")] == [b"other work"]
+
+
+def _preview_project(tmp_path, tools):
     from test_sequence import sequence
     from vibecut.media.probe import probe_source
-    from vibecut.render import dynamic, static
 
     src = make_marker_equirect(tools, tmp_path / "in.mp4", yaw_deg=0, pitch_deg=0, frames=15)
     active = probe_source(src, tools, declared_projection="equirect")
@@ -620,6 +645,89 @@ def test_recut_rechecks_output_directory_before_registration_and_commit(tmp_path
     project.add_source(active)
     project.sequences["original"] = sequence(active, audio=False)
     project.save()
+    return project
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("stage", ["encode", "commit", "rewrite", "numbered", "cache", "final"])
+def test_recut_keeps_replaced_temporary_out_of_encode_commit_and_cache(tmp_path, tools, monkeypatch, stage):
+    from vibecut.render import dynamic, static
+
+    project = _preview_project(tmp_path, tools)
+    out = tmp_path / "preview.mp4"
+    other = tmp_path / "other"
+    other.write_bytes(b"other work")
+    archived = tmp_path / "archived"
+
+    def swap(when):
+        if when != stage or archived.exists():
+            return
+        temporary, = tmp_path.glob("*.partial")
+        if stage == "rewrite":
+            temporary.write_bytes(b"other work")
+            return
+        path = out if stage == "final" else temporary
+        path.rename(archived)
+        os.link(other, path)
+
+    build = dynamic.build_sequence_argv
+    reserve = static._reserved_outputs
+    publish = static.commit_artifact
+    put = static.Cache.put_atomic
+
+    def prepare(*args, **kwargs):
+        result = build(*args, **kwargs)
+        swap("encode")
+        return result
+
+    def before_commit(*args, **kwargs):
+        if list(tmp_path.glob("*.partial")):
+            swap("commit")
+            swap("rewrite")
+        return reserve(*args, **kwargs)
+
+    def collide(tmp, final):
+        if stage == "numbered" and final == out:
+            out.write_bytes(b"older preview")
+            swap("numbered")
+        return publish(tmp, final)
+
+    def cache(*args, **kwargs):
+        swap("cache")
+        swap("final")
+        return put(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "_resolve_tools", lambda: tools)
+    with monkeypatch.context() as patch:
+        patch.setattr(dynamic, "build_sequence_argv", prepare)
+        patch.setattr(static, "_reserved_outputs", before_commit)
+        patch.setattr(static, "commit_artifact", collide)
+        patch.setattr(static.Cache, "put_atomic", cache)
+        rc = run("recut", project.path, "original", out, "--preview", "--cpu", "--unique-suffix")
+    assert rc == (0 if stage == "cache" else 5)
+    assert other.read_bytes() == b"other work"
+    assert not list((project.path.parent / ".vibecut-cache").glob("*.json"))
+    if stage == "final":
+        assert out.samefile(other)
+    else:
+        assert [p.read_bytes() for p in tmp_path.glob("*.partial")] == [b"other work"]
+        if stage == "cache":
+            assert int(run_ffprobe_json(tools, out)["streams"][0]["nb_frames"]) == 15
+        elif stage == "numbered":
+            assert out.read_bytes() == b"older preview" and not (tmp_path / "preview-1.mp4").exists()
+        else:
+            assert not out.exists()
+    assert Project.load(project.path).jobs[-1].status == ("succeeded" if stage == "cache" else "failed")
+    if stage == "cache":
+        assert run("recut", project.path, "original", tmp_path / "retry.mp4", "--preview", "--cpu") == 0
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("stage", ["source", "encode", "commit", "linked", "cache"])
+def test_recut_rechecks_output_directory_before_registration_and_commit(tmp_path, tools, monkeypatch, stage):
+    from vibecut.render import dynamic, static
+
+    project = _preview_project(tmp_path, tools)
     dest = tmp_path / "export"
     dest.mkdir()
     other = tmp_path / "other"

@@ -31,7 +31,9 @@ from vibecut.core.cache import Cache, copy_file_checked, normalized_key, render_
 from vibecut.core.contracts import EditPlan, MediaSource
 from vibecut.core.sequence import SequencePlan
 from vibecut.core.geometry import v360_filter
-from vibecut.core.output_paths import OutputDirectory, blocked_parent, location_key, output_name_error, temporary_label
+from vibecut.core.output_paths import (
+    OutputDirectory, StagedFile, blocked_parent, location_key, output_name_error, temporary_label,
+)
 from vibecut.core.proc import run_bounded
 from vibecut.media.ffmpeg import FFmpegTools
 from vibecut.media.probe import (
@@ -167,12 +169,18 @@ def _check_output_folder(folder: OutputDirectory) -> None:
         raise OutputExistsError(f"输出目录已变动，请检查后重试  {folder.requested}")
 
 
-def _commit_checked(tmp: Path, requested: Path, reserved: set[Path], *, folder: OutputDirectory,
+def _check_staged(staged: StagedFile, path: Path) -> None:
+    if not staged.unchanged(path, exclusive=True):
+        raise OutputExistsError(f"视频临时文件已变动，请检查输出目录后重试  {path}")
+
+
+def _commit_checked(staged: StagedFile, tmp: Path, requested: Path, reserved: set[Path], *, folder: OutputDirectory,
                     unique: bool, cancel_event: Optional[threading.Event]) -> Optional[Path]:
     """Check every name, including the first, immediately before publication."""
     candidates = _unique_candidates(requested, reserved) if unique else (requested,)
     for cand in candidates:
         _check_output_folder(folder)
+        _check_staged(staged, tmp)
         # Even the final folder and media checks may have taken time.
         if cancel_event is not None and cancel_event.is_set():
             return None
@@ -463,7 +471,10 @@ def render_static(
     try:
         _check_output_folder(folder)
         fd = os.open(tmp_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        os.close(fd)
+        try:
+            staged = StagedFile(fd)
+        finally:
+            os.close(fd)
     except RuntimeError as exc:
         return _fail(exc)
     except OSError as exc:
@@ -591,8 +602,13 @@ def render_static(
             _check_output_folder(folder)
             if camera_folder is not None:
                 _check_output_folder(camera_folder)
-            result = tools.run(command, timeout_s=config.timeout_s, cancel_event=cancel_event)
+            _check_staged(staged, tmp_out)
+            try:
+                result = tools.run(command, timeout_s=config.timeout_s, cancel_event=cancel_event)
+            finally:
+                staged.record_write(tmp_out)
             _check_output_folder(folder)
+            _check_staged(staged, tmp_out)
             return result
 
         res = run_encoder(argv)
@@ -670,7 +686,7 @@ def render_static(
         # 7. Commit the validated file without replacing another job's output.
         try:
             reserved.update(check_destination())
-            final = _commit_checked(tmp_out, out_path, reserved, folder=folder,
+            final = _commit_checked(staged, tmp_out, out_path, reserved, folder=folder,
                                     unique=on_exists == "unique", cancel_event=cancel_event)
         except (OutputExistsError, ExportError) as exc:
             if cached_payload is not None:
@@ -690,17 +706,19 @@ def render_static(
             def check_copy():
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("cancelled preview cache copy")
-                if not folder.unchanged():
-                    raise InterruptedError("output directory changed during preview cache copy")
+                if (not folder.unchanged() or not staged.unchanged(tmp_out)
+                        or not staged.unchanged(final)):
+                    raise InterruptedError("output changed during preview cache copy")
+
+            def copy_preview(target):
+                check_copy()
+                return copy_file_checked(tmp_out, target, check_copy)
 
             try:
                 cache.put_atomic(
                     cache_key,
                     meta={"kind": "render-manifest", "artifact": str(final), "job_id": job_id},
-                    # Read the validated temporary link so replacing the
-                    # published name cannot substitute a different file.
-                    payload_writer=(lambda target: copy_file_checked(tmp_out, target, check_copy))
-                    if dynamic and config.preview else None,
+                    payload_writer=copy_preview if dynamic and config.preview else None,
                 )
             except OSError:
                 pass  # cache bookkeeping is best-effort; artifact is already committed
@@ -711,8 +729,11 @@ def render_static(
     except Exception as exc:
         return _fail(exc)
     finally:
-        if folder.unchanged():
-            _remove_temp_artifact(tmp_out)
+        try:
+            if folder.unchanged() and staged.unchanged(tmp_out):
+                _remove_temp_artifact(tmp_out)
+        finally:
+            staged.close()
         if (command_dir is not None and camera_folder is not None
                 and folder.unchanged() and camera_folder.unchanged()):
             try:
@@ -721,4 +742,6 @@ def render_static(
                 logging.getLogger(__name__).warning("Could not remove camera directory %s: %s", command_dir.name, exc)
     if not folder.unchanged():
         return _fail(OutputExistsError(f"视频已提交，但输出目录已变动。请在原目录查找  {final.name}"))
+    if not staged.unchanged(final):
+        return _fail(OutputExistsError(f"已提交的视频已变动，请检查原位置  {final}"))
     return RenderResult(job_id=job_id, status="succeeded", artifact=final, cache_key=cache_key, events=tuple(events))

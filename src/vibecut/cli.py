@@ -787,7 +787,7 @@ def _write_result_noclobber(out: Path, payload: dict, *, before_publish: Callabl
     import os
     import tempfile
 
-    from vibecut.core.output_paths import temporary_label
+    from vibecut.core.output_paths import StagedFile, temporary_label
     from vibecut.core.project import ProjectError
 
     if check_output is None:
@@ -797,29 +797,41 @@ def _write_result_noclobber(out: Path, payload: dict, *, before_publish: Callabl
         check_output()
     fd, tmp_name = tempfile.mkstemp(prefix=f".{temporary_label(out)}.", suffix=".tmp", dir=str(out.parent))
     tmp = Path(tmp_name)
+    staged = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=1, sort_keys=True)
-            fh.flush()
-            os.fsync(fh.fileno())
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                staged = StagedFile(fh.fileno())
+                json.dump(payload, fh, ensure_ascii=False, indent=1, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            if staged is not None:
+                staged.record_write(tmp)
         if before_publish is not None:
             before_publish()
         if check_output is not None:
             check_output()
+        if not staged.unchanged(tmp, exclusive=True):
+            raise ProjectError(f"分析临时文件已变动，请检查输出目录后重试  {tmp}")
         try:
             os.link(tmp, out)
-            return True
         except FileExistsError:
             return False
     finally:
         try:
-            # The same spelling may refer to somebody else's temporary file
-            # after the directory was moved. Leave the old one for recovery.
             if check_output is not None:
                 check_output()
-            tmp.unlink(missing_ok=True)
+            if staged is not None and staged.unchanged(tmp):
+                tmp.unlink(missing_ok=True)
         except (OSError, ProjectError) as exc:
             print(f"warning: could not remove temporary file {tmp}: {exc}", file=sys.stderr)
+        finally:
+            if staged is not None:
+                staged.close()
+    if not staged.unchanged(out):
+        raise ProjectError(f"已提交的分析文件已变动，请检查原位置  {out}")
+    return True
 
 
 def _cmd_cast_candidates(args: argparse.Namespace) -> int:
