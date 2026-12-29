@@ -136,3 +136,84 @@ def test_veto_a_single_ten_bit_code_or_a_different_background():
 
     assert decide((64, 512, 512), (64, 512, 513)) is None
     assert decide((220, 512, 512), (220, 512, 512)) is None
+
+
+def _drift(i, *, side=1, channel=0, value=224):
+    # A static detail near the top of the portrait and motion near one side.
+    x = 110 + i
+    return image((x if side > 0 else 160 - x - 12, 62, 12, 12, channel, value),
+                 (77, 13, 5, 5, 0, 108))
+
+
+@pytest.mark.parametrize("direction,pitch,channel", [(1, 0, 0), (-1, 0, 1), (1, 30, 2), (-1, -30, 0)])
+def test_edge_motion_can_widen_without_losing_the_original_view(direction, pitch, channel):
+    from dataclasses import replace
+    from vibecut.analysis.portrait import motion_proposal
+
+    view = ViewSpec("seam", 177 * direction, pitch)
+    frames = [_drift(i, side=direction, channel=channel) for i in range(17)]
+    assert side_proposal(view, b"".join(frames), frames=len(frames)) is None
+    proposed = motion_proposal(view, b"".join(frames), frames=len(frames))
+    assert proposed is not None
+    assert motion_proposal(view, b"".join(reversed(frames)), frames=len(frames)) == proposed
+    assert view.vfov_deg() < proposed.h_fov_deg < view.h_fov_deg
+    assert direction * proposed.yaw_deg < 0  # crossed the panorama seam
+    old = replace(view, width=360, height=640, h_fov_deg=view.vfov_deg())
+    new = replace(old, yaw_deg=proposed.yaw_deg, pitch_deg=proposed.pitch_deg, h_fov_deg=proposed.h_fov_deg)
+    for i in range(11):
+        for j in range(11):
+            x, y = i / 10, j / 10
+            px, py = new.project_px(*old.direction_at_px(x * old.width, y * old.height))
+            margin = .1 if .1 <= x <= .9 and .1 <= y <= .9 else 0
+            assert margin <= px / new.width <= 1 - margin
+            assert margin <= py / new.height <= 1 - margin
+
+            ray = view.direction_at_px((.5 + x * direction / 2) * view.width, y * view.height)
+            px, py = new.project_px(*ray)
+            assert .05 <= px / new.width <= .95 and .05 <= py / new.height <= .95
+
+
+def test_motion_is_not_a_license_to_follow_flashes_or_guess_a_subject():
+    from vibecut.analysis.portrait import motion_proposal
+
+    drift = [_drift(i) for i in range(16)]
+    for frames in (
+        [image(RIGHT)] * 16,
+        [image(RIGHT), image()] * 8,
+        [image()] * 15 + [image(RIGHT)],
+        [_drift(i, value=44) for i in range(16)],
+        [image((54 + i, 60, 12, 12, 0, 200)) for i in range(16)],
+        [image((110 + i, 60, 12, 12, 0, 200), (29 - i, 60, 12, 12, 1, 200)) for i in range(16)],
+        [image((110 + i, 45, 12, 12, 0, 200), (110 + i, 102, 12, 12, 1, 200)) for i in range(16)],
+        drift[:8] + [_drift(i, side=-1) for i in range(8, 16)],
+        drift[:8] + drift[:1] * 8,
+        drift[:8] + list(reversed(drift[:8])),
+        drift[:8] + [image((76, 2, 12, 12, 0, 224))] + drift[9:],
+    ):
+        assert motion_proposal(WEST, b"".join(frames), frames=16) is None
+
+
+def test_side_motion_needs_persistent_evidence_inside_the_selected_landscape():
+    from vibecut.analysis.portrait import motion_proposal
+
+    # The top/bottom strips of the square were never in the landscape.
+    for frames in (
+        [image((116, 3 + i, 8, 9, 0, 218)) for i in range(16)],
+        [image((36, 128 + i, 8, 9, 2, 218)) for i in range(16)],
+        [image((112 + i // 4, 64, 16, 10, 0, 220)) if i % 4 == 2 else image() for i in range(16)],
+        [image((114 + i // 15, 64, 12, 12, 0, 220)) if i % 15 == 1 else image() for i in range(60)],
+    ):
+        assert motion_proposal(WEST, b"".join(frames), frames=len(frames)) is None
+    edge = b"".join(image((116, 45 + i, 8, 9, 0, 218)) for i in range(16))
+    assert motion_proposal(WEST, edge, frames=16) is not None
+
+
+def test_motion_holds_on_short_incomplete_or_unsupported_views():
+    from vibecut.analysis.portrait import motion_proposal
+
+    data = b"".join(_drift(i) for i in range(16))
+    assert motion_proposal(WEST, data[:-1], frames=16) is None
+    assert motion_proposal(WEST, data[:len(data) // 2], frames=8) is None
+    for view in (ViewSpec("square", 0, 0, width=80, height=80), ViewSpec("rolled", 0, 0, 10),
+                 ViewSpec("sky", 0, 55, h_fov_deg=120), ViewSpec("ground", 180, -55, h_fov_deg=120)):
+        assert motion_proposal(view, data, frames=16) is None

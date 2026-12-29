@@ -1,12 +1,13 @@
 """Conservative side-region proposals for 16:9 observations cropped to 9:16.
 
 A small square projection covers the union of both views at equal focal
-length. A proposal is *not* evidence that the old crop was empty. Before
-using one, check the source at both actual output sizes over the entire shot.
+length. A side proposal needs both actual sizes checked over the entire
+shot. Motion can suggest a wider view only if explicitly requested.
 """
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable
 from dataclasses import replace
@@ -138,3 +139,118 @@ def checked_side_proposal(view: ViewSpec, data: bytes, *, frames: int, depth: in
     if _uniform_field(read(1080, 1920), frames) != color:
         return None
     return proposal
+
+
+def _activity(frames: list[memoryview]) -> tuple[int, float, float] | None:
+    """Find a single moving area near one edge in a quarter of the shot."""
+    # Use all three planes. Ignore only corners absent from both crops.
+    changed = set()
+    edge = set()
+    early, late = set(), set()
+    half = len(frames) // 2
+    for i, levels in enumerate(zip(*frames)):
+        if max(levels) - min(levels) < 40:
+            continue
+        y, x = divmod(i % _PLANE, SIDE)
+        if _MARGIN <= x < SIDE - _MARGIN or _MARGIN <= y < SIDE - _MARGIN:
+            changed.add((x, y))
+            if len(changed) > _PLANE // 7:
+                return None  # widespread change, e.g. a pan
+        if _MARGIN <= y < SIDE - _MARGIN and abs(x + .5 - SIDE // 2) >= 36:
+            edge.add((x, y))
+            # Separate half-windows prevent one flash per quarter from
+            # appearing to be continuous motion in the selected landscape.
+            if max(levels[:half]) - min(levels[:half]) >= 40:
+                early.add((x, y))
+            if max(levels[-half:]) - min(levels[-half:]) >= 40:
+                late.add((x, y))
+    if len(changed) < 36 or len(edge) < max(20, len(changed) // 5) or min(len(early), len(late)) < 6:
+        return None
+    xs, ys = zip(*changed)
+    mid = SIDE // 2
+    if min(xs) < mid + 6 and max(xs) >= mid - 6:
+        return None  # movement at the centre or on both sides
+
+    # Two moving edges of one object can have a static interior. Bridge
+    # short gaps in an 8-pixel grid, but reject separate groups.
+    cells = {(x // 8, y // 8) for x, y in changed}
+    todo = [cells.pop()]
+    while todo:
+        x, y = todo.pop()
+        neighbours = {(a, b) for a, b in cells if abs(x - a) <= 2 and abs(y - b) <= 2}
+        cells.difference_update(neighbours)
+        todo.extend(neighbours)
+    if cells:
+        return None
+    return (1 if min(xs) >= mid else -1), (min(xs) + max(xs) + 1) / 2, (min(ys) + max(ys) + 1) / 2
+
+
+def _wider_portrait(view: ViewSpec, side: int) -> CameraView | None:
+    """Fit the old portrait plus the active half of the landscape."""
+    portrait = replace(view, width=9, height=16, h_fov_deg=view.vfov_deg())
+    # Each perspective rectangle is a cone bounded by its four corner
+    # rays. Keep the old central 80% inside the same safe area, and leave
+    # at least 5% around the newly included side, with room for rounding.
+    rays = []
+    for source, left, right, top, bottom, span in (
+        (portrait, 0, 1, 0, 1, .985),
+        (portrait, .1, .9, .1, .9, .79),
+        (view, .5, .5 + .5 * side, 0, 1, .875),
+    ):
+        for x in (left, right):
+            for y in (top, bottom):
+                rays.append((source.direction_at_px(x * source.width, y * source.height), span))
+
+    # Try fixed directions up to half the difference in horizontal FOV.
+    # At a reference FOV of 90°, normalized coordinates give the required
+    # tangent of the half angle. Prefer the least zoom-out that fits.
+    best = None
+    limit = view.h_fov_deg - 2
+    reach = math.radians(view.h_fov_deg - portrait.h_fov_deg) / 2
+    focal = view.width / (2 * math.tan(math.radians(view.h_fov_deg) / 2))
+    for step in range(1, 9):
+        offset = side * focal * math.tan(reach * step / 8)
+        yaw, pitch = view.direction_at_px(view.width / 2 + offset, view.height / 2)
+        sample = replace(portrait, yaw_deg=yaw, pitch_deg=pitch, h_fov_deg=90)
+        slope = 0.0
+        for direction, span in rays:
+            point = sample.project_px(*direction)
+            if point is None:
+                break
+            dx = abs(2 * point[0] / sample.width - 1)
+            dy = abs(2 * point[1] / sample.height - 1)
+            slope = max(slope, dx / span, dy / span)
+        else:
+            needed = 2 * math.degrees(math.atan(slope))
+            if needed < limit:
+                best = CameraView(yaw, pitch, 0, needed)
+                limit = needed
+    return best
+
+
+def motion_proposal(view: ViewSpec, data: bytes, *, frames: int) -> CameraView | None:
+    """Opt-in held view with extra room for sustained motion, not a subject track.
+
+    Preserving the original directions cannot preserve every pixel when
+    zooming out. Use only on request, never to override the default crop.
+    """
+    if (view.width * 9 != view.height * 16 or view.roll_deg or frames < 16
+            or len(data) != frames * _FRAME or len(data) > 64 * 1024**2):
+        return None
+    raw = memoryview(data)
+    side = None
+    centres = []
+    for i in range(4):
+        # Share a boundary frame when the division is inexact, so playing
+        # the same shot backwards does not change the evidence required.
+        ticks = range(i * frames // 4, frames - (3 - i) * frames // 4)
+        region = _activity([raw[t * _FRAME:(t + 1) * _FRAME] for t in ticks])
+        if region is None or (side is not None and region[0] != side):
+            return None
+        side, x, y = region
+        if centres and math.dist(centres[-1], (x, y)) > 18:
+            return None
+        centres.append((x, y))
+    if math.dist(centres[0], centres[-1]) < 3:
+        return None  # stationary flash or oscillation
+    return _wider_portrait(view, side)
