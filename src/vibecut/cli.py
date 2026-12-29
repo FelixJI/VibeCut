@@ -217,7 +217,8 @@ def _build_parser() -> argparse.ArgumentParser:
 def _load_project(project_path: Path):
     from vibecut.core.project import PROJECT_FILENAME, Project, ProjectError
 
-    path = Path(project_path)
+    # Anchor cache hits before their paths are saved for later CLI sessions.
+    path = Path(project_path).absolute()
     if path.is_dir():
         path = path / PROJECT_FILENAME
     try:
@@ -491,9 +492,23 @@ def _cmd_export(args: argparse.Namespace) -> int:
         return _export_locked(args, project, tools)
 
 
+def _project_assets(project):
+    from dataclasses import replace
+
+    for asset in project.assets:
+        saved = Path(asset.path)
+        # Older cache hits recorded e.g. trip/.vibecut-cache/name.bin.
+        # Keep that exact generation in this project's cache. Never search
+        # the caller's directory or rewrite a legacy record on unrelated saves.
+        if asset.kind == "proxy" and not saved.is_absolute() and saved.parent.name == ".vibecut-cache":
+            path = project.path.absolute().parent / ".vibecut-cache" / saved.name
+            asset = replace(asset, path=str(path))
+        yield asset
+
+
 def _project_media_paths(project) -> tuple[Path, ...]:
     # An unplugged drive must not make a registered path available for reuse.
-    return tuple(Path(item.path) for item in (*project.sources.values(), *project.assets))
+    return tuple(Path(item.path) for item in (*project.sources.values(), *_project_assets(project)))
 
 
 def _export_locked(args, project, tools) -> int:
@@ -980,7 +995,8 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             source = _register_autocut_source(project, source, new_project)
             print(f"工程  {project.path}  分析重点与候选镜头", flush=True)
-        asset = next((a for a in project.assets if a.source_id == source.source_id and a.kind == "proxy"), None)
+        asset = next((a for a in _project_assets(project)
+                      if a.source_id == source.source_id and a.kind == "proxy"), None)
 
         cache = Cache(Path(project.path).parent / ".vibecut-cache")
 

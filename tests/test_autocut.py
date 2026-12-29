@@ -133,6 +133,54 @@ def test_one_step_preview_reopens_reuses_and_reedits_without_a_model(tools, tmp_
 
 
 @requires_ffmpeg
+def test_reopen_registered_proxy_in_another_working_directory(tmp_path, tools, monkeypatch):
+    import shutil
+    from dataclasses import replace
+    from pathlib import Path
+
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tools.ffmpeg))
+    monkeypatch.setenv("VIBECUT_FFPROBE", str(tools.ffprobe))
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "旅行 工程"
+    src = make_marker_equirect(tools, tmp_path / "原片.mp4", yaw_deg=-90, pitch_deg=0,
+                               span_deg=9, fps=F(5), frames=20)
+    assert run("init", root.name, "--fps", 5) == 0
+    register = ("add-source", root.name, src, "--projection", "equirect", "--make-proxy")
+    assert run(*register) == 0
+    proxy, = Project.load(root / PROJECT_FILENAME).assets
+    actual = Path(proxy.path).absolute()
+    assert run(*register) == 0
+    project = Project.load(root / PROJECT_FILENAME)
+    warm, = project.assets
+
+    # Earlier CLI versions saved the caller's relative path on cache hits.
+    relative = actual.relative_to(tmp_path)
+    project.assets = [replace(proxy, path=str(relative))]
+    project.save()
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    lm = OfflineLM().start()
+    try:
+        fill_observe_script(lm, 2)
+        recommend(lm)
+        dest = other / "preview.mp4"
+        assert run("autocut", root, src, dest, *focus_args(lm)) == 0
+        assert len(center_pixels(tools, dest)) == 20 and len(lm.chat_calls) == 5
+        assert Project.load(project.path).assets == project.assets
+        assert Path(warm.path).samefile(actual) and warm.asset_id == proxy.asset_id
+
+        # Even a full cache copy here must not substitute for the project's missing proxy.
+        shutil.copytree(actual.parent, relative.parent)
+        actual.rename(tmp_path / "offline.bin")
+        failed = other / "missing.mp4"
+        assert run("autocut", project.path, src, failed, *focus_args(lm)) == 4
+        assert not failed.exists() and len(lm.chat_calls) == 5
+    finally:
+        lm.stop()
+
+
+@requires_ffmpeg
 def test_offline_example_avoids_missing_media_even_after_a_race(tmp_path, tools, monkeypatch, capsys):
     import shlex
     from dataclasses import replace
