@@ -21,20 +21,23 @@ import logging
 import os
 import threading
 import tempfile
-import shutil
 import uuid
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from vibecut.core.cache import Cache, normalized_key, render_key
+from vibecut.core.cache import Cache, copy_file_checked, normalized_key, render_key
 from vibecut.core.contracts import EditPlan, MediaSource
 from vibecut.core.sequence import SequencePlan
 from vibecut.core.geometry import v360_filter
 from vibecut.core.proc import run_bounded
 from vibecut.media.ffmpeg import FFmpegTools
-from vibecut.media.probe import ArtifactValidationError, ProbeCancelledError, ProbeError, ProbeTimeoutError, content_fingerprint, validate_output
+from vibecut.media.probe import (
+    ArtifactTimingError, ArtifactValidationError, ProbeCancelledError, ProbeError,
+    ProbeTimeoutError, UnsupportedSourceError,
+    content_fingerprint, probe_display_transform, validate_output,
+)
 
 
 class ExportError(RuntimeError):
@@ -246,13 +249,36 @@ def render_config_identity(config: StaticRenderConfig, plan: EditPlan | Sequence
     }
 
 
-def _check_cached_preview(payload: Path, validate, decode_to_eof) -> tuple[str, str]:
+def _decoded_frame_count(report: bytes) -> int:
+    """Only the final progress record proves how many pictures reached the null muxer."""
+    lines = report.splitlines()
+    if not lines or lines.pop() != b"progress=end":
+        raise ArtifactProcessError("missing final video decode report")
+    counts = []
+    for line in reversed(lines):
+        if line.startswith(b"progress="):
+            break
+        if line.startswith(b"frame="):
+            counts.append(line[6:])
+    if len(counts) != 1 or not counts[0].isdigit():
+        raise ArtifactProcessError("incomplete video decode frame count")
+    return int(counts[0])
+
+
+def _check_cached_preview(payload: Path, validate, decode_to_eof, failure: Exception) -> tuple[str, str]:
     """Probe and decode the immutable input only after its remuxed output failed."""
-    probe_note = ""
+    probe_note = count_note = ""
     try:
         validate(payload)
     except (ProbeTimeoutError, ProbeCancelledError) as exc:
         return "cache-unverified", str(exc)
+    except ArtifactTimingError as exc:
+        # A remux can restore hidden pictures. Compare the same playback
+        # property, using decoded frames for counts even if the probe
+        # stopped first at a duration mismatch.
+        if not isinstance(failure, ArtifactTimingError) or failure.metric != "frames":
+            return ("cache-corrupt" if exc.confirms(failure) else "cache-unverified"), str(exc)
+        count_note = str(exc)
     except ArtifactValidationError as exc:
         return "cache-corrupt", f"{type(exc).__name__}: {exc}"
     except ProbeError as exc:  # ambiguous: bad media or a probe that could not open it - the decode decides
@@ -261,6 +287,10 @@ def _check_cached_preview(payload: Path, validate, decode_to_eof) -> tuple[str, 
         return "cache-unverified", f"payload probe did not run: {exc}"
     try:
         decoded = decode_to_eof(payload)
+    except ArtifactTimingError as exc:
+        if not probe_note and exc.confirms(failure):
+            return "cache-corrupt", str(exc)
+        return "cache-unverified", probe_note + str(exc)
     except Exception as exc:
         return "cache-unverified", f"payload decode did not run: {exc}"
     if decoded.cancelled or decoded.timed_out:
@@ -272,6 +302,8 @@ def _check_cached_preview(payload: Path, validate, decode_to_eof) -> tuple[str, 
         media_errors = ("invalid data found when processing input", "invalid nal unit size", "moov atom not found")
         event = "cache-corrupt" if any(error in diagnostic.lower() for error in media_errors) else "cache-unverified"
         return event, probe_note + "cached payload did not completely decode: " + diagnostic[-400:]
+    if count_note:
+        return "cache-unverified", count_note + " but full decode had the expected count"
     return ("cache-kept" if not probe_note else "cache-unverified"), probe_note + f"all streams to EOF seconds={decoded.duration_s:.4f}"
 
 
@@ -323,11 +355,16 @@ def render_static(
     if not dynamic and plan.camera.provenance != "user":
         return _fail(ExportError("static render requires explicit manual ('user') camera locks"))
 
+    def _source_unchanged(item):
+        return content_fingerprint(Path(item.path), cancel_event=cancel_event) == item.content_fingerprint
+
     # 1. source immutability (pre) - also the anchor for cache identity
     try:
         for item in sources.values():
-            if content_fingerprint(Path(item.path)) != item.content_fingerprint:
+            if not _source_unchanged(item):
                 raise SourceChangedError(f"source content changed on disk since ingest: {item.path}")
+    except ProbeCancelledError as exc:
+        return _fail(exc, "cancelled")
     except SourceChangedError as exc:
         return _fail(exc)
     except OSError as exc:
@@ -345,6 +382,17 @@ def render_static(
         if all(candidate.exists() for candidate in _unique_candidates(out_path)):
             return _fail(_no_free_name(out_path))
 
+    transformed = False
+    try:
+        for item in sources.values():
+            if probe_display_transform(Path(item.path), tools, item.video.index,
+                                       timeout_s=config.timeout_s, cancel_event=cancel_event):
+                transformed = True
+    except (OSError, ProbeError, UnsupportedSourceError) as exc:
+        return _fail(exc)
+
+    if cancel_event is not None and cancel_event.is_set():
+        return _fail(ExportError("cancelled before registration"), "cancelled")
     if on_ready is not None:
         on_ready()
 
@@ -361,6 +409,13 @@ def render_static(
     final = None
     try:
         # Output validation and cache diagnostics share the same job controls.
+        def _check_frame_count(actual: int) -> None:
+            expected = int(plan.duration_rel * plan.project_fps)
+            if actual != expected:
+                raise ArtifactTimingError(
+                    f"sequence frame count {actual} != {expected}", metric="frames", below=actual < expected,
+                )
+
         def _validate(path: Path) -> None:
             probe = validate_output(
                 path,
@@ -375,25 +430,37 @@ def render_static(
             )
 
             if dynamic:
-                # Every shot is capped before concatenation. With the
-                # joined clock rebuilt, a missing picture shortens the total.
                 video = next(s for s in probe["streams"] if s.get("codec_type") == "video")
-                actual = video.get("nb_frames")
-                expected = int(plan.duration_rel * plan.project_fps)
-                if str(actual) != str(expected):
-                    raise ArtifactValidationError(f"sequence frame count {actual} != {expected}")
+                # A fragmented MP4 can omit the sample count. The mandatory
+                # decode still has to prove the exact number of pictures.
+                count = probe.get("displayed_frame_count", video.get("nb_frames"))
+                if count not in (None, "N/A"):
+                    if not str(count).isdecimal():
+                        raise ArtifactProcessError("invalid video sample count")
+                    _check_frame_count(int(count))
 
         def _decode_to_eof(path: Path):
-            # ffmpeg_argv pins -loglevel error, so any stderr line is error-level evidence
-            return tools.run(tools.ffmpeg_argv("-xerror", "-err_detect", "explode", "-i", str(path),
-                                               "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"),
-                             timeout_s=config.timeout_s, cancel_event=cancel_event)
+            # MP4 edit lists can hide trailing samples without any preroll.
+            # Count pictures in this existing decode; never duplicate or drop
+            # frames to match the nominal rate. Audio may outlast the video.
+            report = ("-fps_mode:v", "passthrough", "-progress", "pipe:1") if dynamic else ()
+            argv = tools.ffmpeg_argv("-xerror", "-err_detect", "explode", "-i", str(path),
+                                     "-map", "0:v:0", "-map", "0:a?", *report, "-f", "null", "-")
+            res = tools.run(argv, timeout_s=config.timeout_s, cancel_event=cancel_event)
+            if res.cancelled or res.timed_out:
+                return res
+            if not res.pipes_drained:
+                raise ArtifactProcessError("incomplete output decode diagnostics")
+            # ffmpeg_argv pins -loglevel error. Preserve actual decode errors.
+            if dynamic and res.returncode == 0 and not res.stderr_tail.strip():
+                _check_frame_count(_decoded_frame_count(res.stdout_tail))
+            return res
 
         # cache key: source content + tool + render config + colour contract (never edit revision).
         # The tool identity (one -version run per executable) is read exactly once per render.
         cached_payload: Optional[Path] = None
         if cache is not None:
-            tool_identity = tools.identity()
+            tool_identity = tools.identity(cancel_event=cancel_event)
             nkeys = [normalized_key(
                 source_fingerprint=item.content_fingerprint,
                 source_projection=item.projection,
@@ -402,7 +469,12 @@ def render_static(
                 config={"space": "canonical-equirect-mono", "stabilization_provenance": item.stabilization_provenance},
                 color=item.color.to_json(),
             ) for item in sources.values()]
-            cache_key = render_key(normalized="|".join(nkeys), config_identity=render_config_identity(config, plan))
+            identity = render_config_identity(config, plan)
+            if dynamic and transformed:
+                # A later mirrored input could leave a wrong picture even
+                # in a valid legacy preview with no output display matrix.
+                identity["display_transform"] = "before-projection"
+            cache_key = render_key(normalized="|".join(nkeys), config_identity=identity)
             if dynamic and config.preview:
                 hit = cache.get(cache_key)
                 if hit is not None and hit[1] is not None:
@@ -413,7 +485,7 @@ def render_static(
             if cancel_event is not None and cancel_event.is_set():
                 return _fail(err, "cancelled")
             if cached_payload is not None:
-                verdict, detail = _check_cached_preview(cached_payload, _validate, _decode_to_eof)
+                verdict, detail = _check_cached_preview(cached_payload, _validate, _decode_to_eof, err)
                 if verdict == "cache-corrupt":
                     reason = "cancellation arrived" if cancel_event is not None and cancel_event.is_set() else None
                     if reason is None:
@@ -474,30 +546,44 @@ def render_static(
             return RenderResult(job_id=job_id, status="cancelled", cache_key=cache_key, events=tuple(events))
 
         # 5. probe-validate BEFORE any commit
+        header_error = None
         try:
             _validate(tmp_out)
         except ProbeCancelledError as exc:
             return _fail(ExportError(f"cancelled during output validation: {exc}"), "cancelled")
+        except ArtifactTimingError as exc:
+            if cached_payload is None or exc.metric != "frames":
+                return _fail_hot(exc)
+            # A bad header blocks publication. Only an actual count
+            # mismatch in the decode below warrants checking the cache.
+            header_error = exc
         except ArtifactValidationError as exc:
             return _fail_hot(exc)
         except ProbeTimeoutError as exc:  # a deadline is no evidence about the cache: no attribution
             return _fail(ArtifactProcessError(f"output validation timed out after {config.timeout_s}s ({exc})"))
         except Exception as exc:  # probe infrastructure failure - still a clean abort
             return _fail(ExportError(f"validation did not run cleanly: {exc}"))
-        events.append(("validated", "probe contract ok"))
+        else:
+            events.append(("validated", "probe contract ok"))
 
-        decoded = _decode_to_eof(tmp_out)
+        try:
+            decoded = _decode_to_eof(tmp_out)
+        except ArtifactValidationError as exc:
+            return _fail_hot(exc)
         if decoded.cancelled:
             return _fail(ExportError("cancelled during complete output decode"), "cancelled")
         if decoded.timed_out:  # a deadline is no evidence about the cache: no attribution
             return _fail(ArtifactProcessError(f"output decode timed out after {config.timeout_s}s"))
         if decoded.returncode != 0 or decoded.stderr_tail.strip():
             return _fail_hot(ArtifactProcessError("output did not completely decode: " + decoded.stderr_tail.decode("utf-8", "replace")[-800:]))
+        if header_error is not None:
+            events.append(("cache-unverified", "output header count disagrees with complete decode"))
+            return _fail(header_error)
         events.append(("decoded", f"all streams to EOF seconds={decoded.duration_s:.4f}"))
 
         # 6. source immutability (post)
         for item in sources.values():
-            if content_fingerprint(Path(item.path)) != item.content_fingerprint:
+            if not _source_unchanged(item):
                 return _fail(SourceChangedError(f"source changed during render: {item.path}"))
 
         # cancellation between validation and commit must not publish success
@@ -520,19 +606,27 @@ def render_static(
             events.append(("unique-output", str(final)))
         events.append(("committed", str(final)))
 
-        # 8. Fresh renders publish a cache generation; hits retain the immutable manifest/payload.
-        if cache is not None and cache_key is not None and cached_payload is None:
+        # 8. Cache generation is optional. Once published, the artifact and
+        # its exact name survive cancellation of the remaining cache work.
+        if (cache is not None and cache_key is not None and cached_payload is None
+                and not (cancel_event is not None and cancel_event.is_set())):
+            def check_copy():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("cancelled preview cache copy")
+
             try:
                 cache.put_atomic(
                     cache_key,
                     meta={"kind": "render-manifest", "artifact": str(final), "job_id": job_id},
-                    payload_writer=(lambda target: shutil.copyfile(final, target)) if dynamic and config.preview else None,
+                    payload_writer=(lambda target: copy_file_checked(final, target, check_copy))
+                    if dynamic and config.preview else None,
                 )
             except OSError:
                 pass  # cache bookkeeping is best-effort; artifact is already committed
 
-        return RenderResult(job_id=job_id, status="succeeded", artifact=final, cache_key=cache_key, events=tuple(events))
-
+    except KeyboardInterrupt:
+        if final is None:
+            return _fail(ExportError("render interrupted"), "cancelled")
     except Exception as exc:
         return _fail(exc)
     finally:
@@ -543,3 +637,4 @@ def render_static(
                 command_dir.cleanup()
             except OSError as exc:
                 logging.getLogger(__name__).warning("Could not remove camera directory %s: %s", command_dir.name, exc)
+    return RenderResult(job_id=job_id, status="succeeded", artifact=final, cache_key=cache_key, events=tuple(events))
