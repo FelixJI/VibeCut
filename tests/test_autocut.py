@@ -489,7 +489,7 @@ def _dangling_directory_link(link, target):
     assert os.path.lexists(link) and not link.exists()
 
 
-@pytest.mark.parametrize("stage", ["probe", "analysis", "publish", "temporary", "preview"])
+@pytest.mark.parametrize("stage", ["probe", "analysis", "publish", "temporary", "resolve", "cleanup", "preview"])
 def test_redirected_output_folder_cannot_block_restoring_a_source(tmp_path, monkeypatch, stage):
     from dataclasses import replace
     from test_contracts import make_source
@@ -544,6 +544,17 @@ def test_redirected_output_folder_cannot_block_restoring_a_source(tmp_path, monk
             redirect("temporary")
             (archive / files[0].name).write_bytes(b"other work")
 
+    media = cli._project_media_paths
+
+    def offline_paths(current):
+        paths = media(current)
+        if stage in ("resolve", "cleanup") and not moved.exists() and (files := list(dest.glob("*.tmp"))):
+            if (dest / "draft.analysis.json").exists() == (stage == "cleanup"):
+                redirect(stage)
+                (archive / files[0].name).write_bytes(b"other work")
+        return paths
+
+    monkeypatch.setattr(cli, "_project_media_paths", offline_paths)
     monkeypatch.setattr(Project, "check_revision", before_commit)
     monkeypatch.setattr(cli, "_resolve_tools", object)
     monkeypatch.setattr(cli, "_probe_or_exit", probe)
@@ -551,18 +562,53 @@ def test_redirected_output_folder_cannot_block_restoring_a_source(tmp_path, monk
     monkeypatch.setattr(cli, "_write_result_noclobber", race)
     assert run("autocut", project.path, src, out, "--focus", "风景") == 5
     assert dest.samefile(archive)
-    if stage == "temporary":
+    if stage in ("temporary", "resolve", "cleanup"):
         assert [p.read_bytes() for p in archive.iterdir()] == [b"other work"]
     else:
         assert not list(archive.iterdir())
     assert not Project.load(project.path).jobs
-    assert (moved / "draft.analysis.json").exists() == (stage == "preview")
+    assert (moved / "draft.analysis.json").exists() == (stage in ("preview", "cleanup"))
     reserved.mkdir()
     (reserved / "original.mp4").write_bytes(b"restored")
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("stage", ["source", "encode", "commit"])
+def test_autocut_keeps_analysis_and_preview_in_the_same_folder(tmp_path, tools, monkeypatch):
+    from vibecut.render import dynamic
+
+    src = make_marker_equirect(tools, tmp_path / "in.mp4", yaw_deg=-90, pitch_deg=0, frames=120)
+    root = tmp_path / "project"
+    folder = tmp_path / "previews"
+    moved = tmp_path / "original"
+    out = folder / "draft.mp4"
+    draft = out.with_suffix(".analysis.json")
+    render = dynamic.render_sequence
+
+    def switch(*args, **kwargs):
+        assert draft.is_file() and not out.exists()
+        folder.rename(moved)
+        folder.mkdir()
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "_resolve_tools", lambda: tools)
+    lm = OfflineLM().start()
+    try:
+        fill_observe_script(lm, 2)
+        recommend(lm)
+        with monkeypatch.context() as patch:
+            patch.setattr(dynamic, "render_sequence", switch)
+            assert run("autocut", root, src, out, *focus_args(lm)) == 5
+    finally:
+        lm.stop()
+    assert not list(folder.iterdir()) and not Project.load(root / PROJECT_FILENAME).jobs
+    original = moved / draft.name
+    assert original.is_file()
+    assert run("render-sequence", root, original, out, "--from-analysis", "--preview", "--cpu") == 0
+    assert out.is_file()
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("stage", ["source", "encode", "commit", "linked", "cache"])
 def test_recut_rechecks_output_directory_before_registration_and_commit(tmp_path, tools, monkeypatch, stage):
     from test_sequence import sequence
     from vibecut.media.probe import probe_source
@@ -589,11 +635,13 @@ def test_recut_rechecks_output_directory_before_registration_and_commit(tmp_path
             _directory_link(dest, other)
             return
         # A replacement folder at the same path is not ours either.
-        temporary, = dest.glob("*.partial")
+        temporary = next(dest.glob("*.partial"), dest / ".other.partial")
         camera, = dest.glob(".vibecut-camera-*")
         dest.rename(tmp_path / "moved")
         dest.mkdir()
         temporary.write_bytes(b"other work")
+        if when == "cache":
+            out.write_bytes(b"unrelated backup")
         camera.mkdir()
         (camera / "keep").write_bytes(b"other settings")
 
@@ -609,16 +657,39 @@ def test_recut_rechecks_output_directory_before_registration_and_commit(tmp_path
         swap("encode")
         return result
 
+    link = os.link
+
+    def publish(tmp, final):
+        link(tmp, final)
+        if final == out:
+            swap("linked")
+
+    cache = static.Cache.put_atomic
+
+    def save_preview(*args, **kwargs):
+        swap("cache")
+        return cache(*args, **kwargs)
+
+    monkeypatch.setattr(static.Cache, "put_atomic", save_preview)
+    monkeypatch.setattr(os, "link", publish)
     monkeypatch.setattr(dynamic, "build_sequence_argv", prepare)
     monkeypatch.setattr(static, "content_fingerprint", move)
     monkeypatch.setattr(cli, "_resolve_tools", lambda: tools)
     assert run("recut", project.path, "original", out, "--preview", "--cpu", "--unique-suffix") == 5
-    assert not out.exists() and not list(other.iterdir())
+    if stage == "cache":
+        assert out.read_bytes() == b"unrelated backup"
+    else:
+        assert not out.exists()
+    assert not list(other.iterdir())
     saved = Project.load(project.path)
     if stage != "source":
         assert saved.jobs[-1].status == "failed"
         assert [p.read_bytes() for p in dest.glob("*.partial")] == [b"other work"]
         assert [p.read_bytes() for p in dest.glob("*/keep")] == [b"other settings"]
+        if stage in ("linked", "cache"):
+            assert (tmp_path / "moved" / out.name).is_file()
+            assert "已提交" in saved.jobs[-1].error
+            assert not list((project.path.parent / ".vibecut-cache").glob("*.json"))
     else:
         assert not saved.jobs and list(saved.sequences) == ["original"]
 

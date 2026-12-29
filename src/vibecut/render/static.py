@@ -158,8 +158,7 @@ def commit_artifact(tmp: Path, final: Path) -> Path:
             f"atomic no-clobber commit unavailable on this filesystem ({exc}); "
             "refusing to risk overwriting an existing artifact"
         ) from exc
-    # The final name is already published. A busy temporary link is only a cleanup error.
-    _remove_temp_artifact(tmp)
+    # The caller cleans up the temporary link in the verified directory.
     return final
 
 
@@ -168,17 +167,20 @@ def _check_output_folder(folder: OutputDirectory) -> None:
         raise OutputExistsError(f"输出目录已变动，请检查后重试  {folder.requested}")
 
 
-def _commit_unique(tmp: Path, requested: Path, reserved: set[Path], *, folder: OutputDirectory,
-                   cancel_event: Optional[threading.Event] = None) -> Optional[Path]:
-    """Claim the first available name atomically. Return None on cancellation."""
-    for cand in _unique_candidates(requested, reserved):
+def _commit_checked(tmp: Path, requested: Path, reserved: set[Path], *, folder: OutputDirectory,
+                    unique: bool, cancel_event: Optional[threading.Event]) -> Optional[Path]:
+    """Check every name, including the first, immediately before publication."""
+    candidates = _unique_candidates(requested, reserved) if unique else (requested,)
+    for cand in candidates:
+        _check_output_folder(folder)
+        # Even the final folder and media checks may have taken time.
         if cancel_event is not None and cancel_event.is_set():
             return None
-        _check_output_folder(folder)
         try:
             return commit_artifact(tmp, cand)
         except OutputExistsError:
-            continue
+            if not unique:
+                raise
     raise _no_free_name(requested)
 
 
@@ -344,14 +346,16 @@ def render_static(
     accept_derived: bool = False,
     on_ready: Callable[[], None] | None = None,
     protected_paths: tuple[Path, ...] = (),
+    output_folder: OutputDirectory | None = None,
 ) -> RenderResult:
     """Export after preflight. An on_ready error aborts before any artifact is created."""
     job_id = job_id or uuid.uuid4().hex
     events: list[tuple[str, str]] = []
     cache_key = None
+    final = None
 
     def _fail(err: Exception, status: str = "failed") -> RenderResult:
-        if cancel_event is not None and cancel_event.is_set():
+        if final is None and cancel_event is not None and cancel_event.is_set():
             status = "cancelled"
         events.append((status, str(err)))
         return RenderResult(job_id=job_id, status=status, error=f"{type(err).__name__}: {err}", events=tuple(events))
@@ -389,14 +393,18 @@ def render_static(
             return _fail(OutputExistsError(f"上级路径无法用作目录  {parent}"))
         # Never follow the last component. A link can arrive during analysis,
         # and numbered retries must stay next to the name the user supplied.
-        folder = OutputDirectory(out_path.parent)
+        # Autocut already published the analysis in this folder. Do not
+        # adopt a replacement at the same path when starting its preview.
+        folder = output_folder if output_folder is not None else OutputDirectory(out_path.parent)
+        if folder.requested != out_path.parent:
+            return _fail(OutputExistsError("预览目录与分析目录不一致"))
         out_path = folder.resolved / out_path.name
         media = set(protected_paths)
         media.update(Path(item.path) for item in (source.values() if dynamic else (source,)))
 
         def check_destination():
-            _check_output_folder(folder)
             protected = _reserved_outputs(out_path.parent, media)
+            _check_output_folder(folder)
             if out_path in protected:
                 raise OutputExistsError("output path must differ from the source path。请避开已登记的工程素材")
             return protected
@@ -461,7 +469,6 @@ def render_static(
     except OSError as exc:
         return _fail(ExportError(f"cannot exclusively create temp artifact: {exc}"))
     command_dir = camera_folder = None
-    final = None
     try:
         # Output validation and cache diagnostics share the same job controls.
         def _check_frame_count(actual: int) -> None:
@@ -663,14 +670,14 @@ def render_static(
         # 7. Commit the validated file without replacing another job's output.
         try:
             reserved.update(check_destination())
-            final = (_commit_unique(tmp_out, out_path, reserved, folder=folder, cancel_event=cancel_event)
-                     if on_exists == "unique" else commit_artifact(tmp_out, out_path))
+            final = _commit_checked(tmp_out, out_path, reserved, folder=folder,
+                                    unique=on_exists == "unique", cancel_event=cancel_event)
         except (OutputExistsError, ExportError) as exc:
             if cached_payload is not None:
                 events.append(("cache-kept", "cached preview validated and decoded; commit failed on the output side"))
             return _fail(exc)
-        if final is None:  # cancelled between candidate commits
-            events.append(("cancelled", "before unique commit retry"))
+        if final is None:
+            events.append(("cancelled", "before commit"))
             return RenderResult(job_id=job_id, status="cancelled", cache_key=cache_key, events=tuple(events))
         if final != out_path:
             events.append(("unique-output", str(final)))
@@ -679,16 +686,20 @@ def render_static(
         # 8. Cache generation is optional. Once published, the artifact and
         # its exact name survive cancellation of the remaining cache work.
         if (cache is not None and cache_key is not None and cached_payload is None
-                and not (cancel_event is not None and cancel_event.is_set())):
+                and not (cancel_event is not None and cancel_event.is_set()) and folder.unchanged()):
             def check_copy():
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("cancelled preview cache copy")
+                if not folder.unchanged():
+                    raise InterruptedError("output directory changed during preview cache copy")
 
             try:
                 cache.put_atomic(
                     cache_key,
                     meta={"kind": "render-manifest", "artifact": str(final), "job_id": job_id},
-                    payload_writer=(lambda target: copy_file_checked(final, target, check_copy))
+                    # Read the validated temporary link so replacing the
+                    # published name cannot substitute a different file.
+                    payload_writer=(lambda target: copy_file_checked(tmp_out, target, check_copy))
                     if dynamic and config.preview else None,
                 )
             except OSError:
@@ -700,7 +711,7 @@ def render_static(
     except Exception as exc:
         return _fail(exc)
     finally:
-        if final is None and folder.unchanged():
+        if folder.unchanged():
             _remove_temp_artifact(tmp_out)
         if (command_dir is not None and camera_folder is not None
                 and folder.unchanged() and camera_folder.unchanged()):
@@ -708,4 +719,6 @@ def render_static(
                 command_dir.cleanup()
             except OSError as exc:
                 logging.getLogger(__name__).warning("Could not remove camera directory %s: %s", command_dir.name, exc)
+    if not folder.unchanged():
+        return _fail(OutputExistsError(f"视频已提交，但输出目录已变动。请在原目录查找  {final.name}"))
     return RenderResult(job_id=job_id, status="succeeded", artifact=final, cache_key=cache_key, events=tuple(events))

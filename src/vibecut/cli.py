@@ -666,7 +666,7 @@ def _cmd_sequence(args):
         return _render_plan_locked(args, project, tools, plan)
 
 
-def _render_plan_locked(args, project, tools, plan):
+def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
     import vibecut.core.jobs as jobs
     from vibecut.core.cache import Cache
     from vibecut.render.dynamic import render_sequence
@@ -699,7 +699,7 @@ def _render_plan_locked(args, project, tools, plan):
                                     backend="cpu" if args.cpu else "auto", preview=args.preview)
         result = render_sequence(plan, project.sources, tools, args.output, config,
                                  on_exists="unique" if args.unique_suffix else "fail",
-                                 protected_paths=_project_media_paths(project),
+                                 protected_paths=_project_media_paths(project), output_folder=output_folder,
                                  cache=Cache(project.path.parent / ".vibecut-cache"), job_id=job_id,
                                  cancel_event=cancel_event,
                                  accept_derived=args.accept_derived, on_ready=register if defer_registration else None)
@@ -913,16 +913,17 @@ def _autocut_project(args):
         raise ProjectError("原片与工程锁指向同一文件，请更换工程目录")
 
     def check_output(*, before_analysis=False):
-        if not folder.unchanged():
-            raise ProjectError(f"预览目录已变动，请检查原位置后重试  {folder.requested}")
+        if any(conflicts(media.resolve()) for media in _project_media_paths(project)):
+            raise ProjectError("输出路径与已登记的工程素材冲突，请选择其他位置")
         # After inference, a competing MP4 must not cost us a usable analysis.
         if before_analysis:
             check_names()
-        if any(conflicts(media.resolve()) for media in _project_media_paths(project)):
-            raise ProjectError("输出路径与已登记的工程素材冲突，请选择其他位置")
+        # Resolving offline sources may block. Recheck the folder last.
+        if not folder.unchanged():
+            raise ProjectError(f"预览目录已变动，请检查原位置后重试  {folder.requested}")
 
     check_output()
-    return project, draft, new_project, check_output
+    return project, draft, new_project, folder, check_output
 
 
 def _register_autocut_source(project, source, new_project, output_dir):
@@ -956,7 +957,7 @@ def _preview_target(args):
     return f"{output} --preview --unique-suffix{cpu}"
 
 
-def _preview_analysis_locked(args, project, tools, payload, draft):
+def _preview_analysis_locked(args, project, tools, payload, draft, folder):
     if payload.get("plan_status") not in ("short", "complete"):
         print("没有可预览的选片。请检查分析记录、重点与请求预算，用新的输出名重试。", file=sys.stderr)
         return EXIT_RENDER
@@ -972,7 +973,7 @@ def _preview_analysis_locked(args, project, tools, payload, draft):
     print(f"离线重试或换画幅  {_cli_command()} render-sequence {project_arg} {draft_arg} "
           f"{target} --from-analysis --aspect {args.aspect}{fps}", flush=True)
     print(f"制作平面预览  {args.output}", flush=True)
-    return _render_plan_locked(args, project, tools, plan)
+    return _render_plan_locked(args, project, tools, plan, output_folder=folder)
 
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
@@ -1012,7 +1013,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     autocut = args.command == "autocut"
     check_output = None
     if autocut:
-        project, out, new_project, check_output = _autocut_project(args)
+        project, out, new_project, folder, check_output = _autocut_project(args)
     else:
         out = args.out
         if out is not None and out.exists():
@@ -1072,7 +1073,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
             print("未生成预览。排除上述问题后请换一个新输出名重试。", file=sys.stderr)
             return code
         check_output()
-        return _preview_analysis_locked(args, project, tools, payload, out)
+        return _preview_analysis_locked(args, project, tools, payload, out, folder)
 
 
 def _analysis_exit_code(result):
