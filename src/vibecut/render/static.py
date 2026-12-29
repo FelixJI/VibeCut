@@ -31,7 +31,7 @@ from vibecut.core.cache import Cache, copy_file_checked, normalized_key, render_
 from vibecut.core.contracts import EditPlan, MediaSource
 from vibecut.core.sequence import SequencePlan
 from vibecut.core.geometry import v360_filter
-from vibecut.core.output_paths import location_key, output_name_error
+from vibecut.core.output_paths import location_key, output_name_error, temporary_label
 from vibecut.core.proc import run_bounded
 from vibecut.media.ffmpeg import FFmpegTools
 from vibecut.media.probe import (
@@ -428,9 +428,7 @@ def render_static(
     # 2. build argv; temp file in the OUTPUT directory (same volume -> atomic).
     # The temp name carries the FULL job_id (uuid) and is exclusively ours:
     # we never delete or overwrite a path we did not create ourselves.
-    # Bound only the temporary label so a long title plus the UUID still
-    # fits in one directory entry, including four-byte UTF-8 characters.
-    tmp_out = out_path.with_name(f".{out_path.name[:48]}.tmp-{job_id}.partial")
+    tmp_out = out_path.with_name(f".{temporary_label(out_path)}.tmp-{job_id}.partial")
     try:
         fd = os.open(tmp_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(fd)

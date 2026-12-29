@@ -786,8 +786,10 @@ def _write_result_noclobber(out: Path, payload: dict, *, before_publish: Callabl
     import os
     import tempfile
 
+    from vibecut.core.output_paths import temporary_label
+
     out.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".vibecut-", suffix=".tmp", dir=str(out.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{temporary_label(out)}.", suffix=".tmp", dir=str(out.parent))
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:

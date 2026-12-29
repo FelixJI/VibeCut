@@ -4,6 +4,13 @@ import ntpath
 from pathlib import PurePath, PureWindowsPath
 
 
+def temporary_label(path: PurePath) -> str:
+    """Keep normal titles readable without limiting the final filename."""
+    # Leave space in a 255-byte directory entry for the UUID and suffixes
+    # even when each character of the title takes four UTF-8 bytes.
+    return path.name[:48]
+
+
 def _windows_reserved(name: str) -> bool:
     if hasattr(ntpath, "isreserved"):
         return ntpath.isreserved(name)
