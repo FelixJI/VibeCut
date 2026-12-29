@@ -1,0 +1,126 @@
+"""Which original evidence survives when all candidate slots are taken?"""
+
+from dataclasses import replace
+from fractions import Fraction as F
+
+import pytest
+
+from vibecut.analysis.candidates import candidate_observations, discover_candidates, observed_candidates
+from vibecut.analysis.plan import CandidateWindow, Observation
+from vibecut.analysis.sampling import plan_sampling
+
+
+def _window(number, view, start, end, origin="coverage"):
+    return CandidateWindow(f"c{number:04d}", "pano", F(start), F(end), view,
+                           origin, 0.3 if origin == "coverage" else 0.8)
+
+
+def _scene(plan, clear, fair=()):
+    return [Observation(f"s{i:02d}.{v.view_id}", t, v.view_id, (), "scene",
+                        "good" if (t, v.view_id) in clear else
+                        "acceptable" if (t, v.view_id) in fair else "poor", "static")
+            for i, t in enumerate(plan.times) for v in plan.views]
+
+
+def _offered(candidates, obs):
+    lookup = {(o.view_id, o.time_rel): o for o in obs}
+    return {(o.time_rel, o.view_id) for c in candidates for o in candidate_observations(c, lookup)}
+
+
+def _choose(base, obs, plan, *, shift=True):
+    result = observed_candidates(base, obs, plan, verified_fps=F(4), max_candidates=len(base),
+                                 allow_coverage_shift=shift)
+    assert len(result) == len({c.candidate_id for c in result}) == len(base)
+    assert {c.view_id for c in result} >= {c.view_id for c in base}
+    before = {c.candidate_id: c for c in base}
+    assert all(c == before[c.candidate_id] for c in result if c.candidate_id in before)
+    assert {t for t, _ in _offered(base, obs)} <= {t for t, _ in _offered(result, obs)}
+    return result
+
+
+def test_only_repeated_motion_can_fund_a_missed_camera():
+    plan = plan_sampling(F(24), samples=3, verified_fps=F(4))
+    wanted = (F(12), "p+180")
+    obs = _scene(plan, {wanted})
+    base = (_window(1, "eq-90", 8, 16), _window(2, "p+180", 16, 24),
+            _window(3, "eq-90", 10, 14, "motion"), _window(4, "eq+90", 2, 6, "motion"))
+    result = _choose(base, obs, plan)
+    assert _offered(result, obs) == _offered(base, obs) | {wanted}
+    assert base[0] in result and base[2] not in result and base[3] in result
+    assert result == _choose(base, list(reversed(obs)), plan)
+    assert result == _choose(result, obs, plan)
+
+
+@pytest.mark.parametrize("other", [
+    _window(1, "eq-90", 8, 13),   # same image, but the action continues past the end
+    _window(1, "eq-90", 0, 24),   # first and last summary images omit the middle
+    _window(1, "eq+90", 8, 16),   # same time, another camera
+])
+def test_keep_motion_unless_both_time_interval_and_selector_evidence_survive(other):
+    plan = plan_sampling(F(24), samples=3, verified_fps=F(4))
+    obs = _scene(plan, {(12, "p+180")})
+    base = (other, _window(2, "eq-90", 10, 14, "motion"))
+    assert _choose(base, obs, plan) == base
+
+
+@pytest.mark.parametrize("first", ["eq-90", "eq+90"])
+def test_keep_the_action_at_its_camera_when_two_gaps_compete(first):
+    plan = plan_sampling(F(24), samples=3, verified_fps=F(4))
+    second = "eq+90" if first == "eq-90" else "eq-90"
+    desired = {(F(4), first), (F(20), second)}
+    obs = _scene(plan, desired)
+    base = (_window(1, "eq-90", 8, 16), _window(2, "eq+90", 8, 16),
+            _window(3, "eq-90", 10, 14, "motion"))
+    result = _choose(base, obs, plan)
+    assert _offered(result, obs) == desired | {(F(12), "eq-90")}
+    assert any(c.view_id == "eq-90" and c.start_rel <= 10 and c.end_rel >= 14 for c in result)
+
+
+def test_full_long_panorama_keeps_each_camera_and_every_unique_motion():
+    plan = plan_sampling(F(312), samples=12, verified_fps=F(4))
+    base = discover_candidates((), plan, source_id="pano")
+    motion = tuple(_window(i + 15, "eq-150", t - 2, t + 2, "motion")
+                   for i, t in enumerate(plan.times[2:]))
+    wanted = (F(143), "p+180")
+    obs = _scene(plan, {wanted})
+    assert _offered(base, obs).isdisjoint(_offered(motion, obs))
+    assert len(base) == 14 and wanted not in _offered(base + motion, obs)
+    result = _choose(base + motion, obs, plan)
+    assert wanted in _offered(result, obs) and set(motion) <= set(result)
+    assert len(result) == 24
+    assert _offered(base + motion, obs) - _offered(result, obs) == {(F(273), "p+180")}
+
+
+def test_no_loss_of_good_or_lone_evidence_and_no_change_when_quality_ties():
+    plan = plan_sampling(F(24), samples=3, verified_fps=F(4))
+    base = (_window(1, "p+180", 8, 16), _window(2, "eq-90", 8, 16))
+    obs = _scene(plan, {(4, "p+180")})
+    assert _choose(base, obs, plan, shift=False) == base
+    assert _choose(base[:1], obs, plan) == base[:1]
+    assert _choose(base, _scene(plan, set()), plan) == base
+    for q in ("good", "acceptable"):
+        existing = [replace(o, quality=q) if o.view_id == "p+180" and o.time_rel == 12
+                    else o for o in obs]
+        assert _choose(base, existing, plan) == base
+
+
+def test_equal_quality_cameras_do_not_block_a_later_unique_view():
+    plan = plan_sampling(F(24), samples=3, verified_fps=F(4))
+    base = (_window(1, "eq+90", 8, 16), _window(2, "p+180", 8, 16),
+            _window(3, "eq-90", 8, 16))
+    # At 4s either camera works. At 20s only the first does. The last
+    # camera keeps the original time, so both gaps can be filled.
+    obs = _scene(plan, {(4, "eq+90"), (4, "p+180"), (20, "eq+90")})
+    result = _choose(base, obs, plan)
+    assert _offered(result, obs) == {(4, "p+180"), (20, "eq+90"), (12, "eq-90")}
+    assert result == _choose(base, list(reversed(obs)), plan)
+
+
+def test_reopening_a_full_set_does_not_trade_away_the_preserved_action():
+    plan = plan_sampling(F(24), samples=3, verified_fps=F(4))
+    base = (_window(1, "eq-90", 8, 16), _window(2, "eq+90", 8, 16),
+            _window(3, "p+180", 8, 16), _window(4, "eq-90", 10, 14, "motion"))
+    obs = _scene(plan, {(4, "eq+90"), (20, "eq-90")}, fair={(12, "eq+90")})
+    result = _choose(base, obs, plan)
+    assert (4, "eq+90") in _offered(result, obs) and base[0] in result
+    assert _choose(result, obs, plan) == result
