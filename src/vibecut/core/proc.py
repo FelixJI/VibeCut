@@ -7,6 +7,7 @@ Invariants (task #2):
     no unbounded memory); tail reads are limited.
   * we wait for the *actual* process exit; if a descendant keeps the pipe
     open we still return promptly (bounded join) with ``pipes_drained=False``.
+    Read errors also leave the result incomplete, even after the reader exits.
   * we only ever terminate processes we own: on Windows the child is placed
     in a dedicated Job Object with KILL_ON_JOB_CLOSE (kills the whole tree,
     never by name); on POSIX a new session is created and the process group
@@ -182,6 +183,7 @@ class _TailBuffer:
 
     def __init__(self, limit: int) -> None:
         self.limit = limit
+        self.reached_eof = False
         self._buf = bytearray()
         self._lock = threading.Lock()
 
@@ -255,6 +257,7 @@ def run_bounded(
             while True:
                 chunk = stream.read(65536)
                 if not chunk:
+                    buf.reached_eof = chunk == b""
                     break
                 buf.extend(chunk)
         except (OSError, ValueError):
@@ -327,7 +330,13 @@ def run_bounded(
                     if IS_WINDOWS:
                         proc._handle.Close()  # noqa: SLF001
 
-    pipes_drained = all(not reader.is_alive() for reader in readers)
+    # A stopped reader may have lost diagnostics. Only inspect its EOF flag
+    # after it has finished. Redirected files have no reader to wait for.
+    pipes_drained = (
+        all(not reader.is_alive() for reader in readers)
+        and (stdout_file is not None or out_buf.reached_eof)
+        and (stderr_file is not None or err_buf.reached_eof)
+    )
 
     return ProcResult(
         argv=argv,

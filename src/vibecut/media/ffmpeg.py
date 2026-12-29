@@ -98,6 +98,12 @@ class FFmpegTools:
         for exe in (self.ffmpeg, self.ffprobe):
             res = self.run((str(exe), "-version"), timeout_s=remaining(), cancel_event=cancel_event)
             remaining()
+            if res.cancelled:
+                raise FFmpegMissingError("tool version check cancelled")
+            if res.timed_out:
+                raise FFmpegMissingError("tool version check timed out")
+            if not res.pipes_drained:
+                raise FFmpegMissingError(f"{exe.name} -version produced incomplete output。未读全工具版本和配置，请重试")
             if res.returncode != 0:
                 raise FFmpegMissingError(f"cannot run {exe}: rc={res.returncode}")
             lines = res.stdout_tail.decode("utf-8", "replace").splitlines()

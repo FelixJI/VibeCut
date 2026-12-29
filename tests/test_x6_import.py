@@ -531,6 +531,44 @@ def test_probe_default_gives_every_step_its_own_30s_but_an_explicit_deadline_is_
 
 
 @requires_ffmpeg
+@pytest.mark.parametrize("failure", ["metadata", "decode", "timeout", "cancelled"])
+def test_inconclusive_master_check_does_not_trigger_restitch(tmp_path, tools, monkeypatch, failure):
+    from dataclasses import replace
+    from vibecut.media.ffmpeg import FFmpegTools
+
+    rendered = make_luma_step_video(tools, tmp_path / "scene.mp4", width=320, height=160,
+                                    fps=F(10), frames=10, step_frame=4)
+    sdk = _fake_sdk(tmp_path, monkeypatch, rendered=rendered)
+
+    def run():
+        return insta360.ensure_x6_master(sdk.source, sdk.exe, sdk.models, tools, sdk.cache, width=320)
+
+    first, _ = run()
+    before = {p.name: p.read_bytes() for p in sdk.cache.root.iterdir()}
+    real_run = FFmpegTools.run
+
+    def interrupted(self, argv, **kwargs):
+        result = real_run(self, argv, **kwargs)
+        if first.path not in argv:
+            return result
+        if failure == "metadata":
+            return replace(result, pipes_drained=False) if argv[0] == str(self.ffprobe) else result
+        if "null" in argv:
+            return replace(result, pipes_drained=False, timed_out=failure == "timeout",
+                           cancelled=failure == "cancelled")
+        return result
+
+    expected = {"timeout": probe.ProbeTimeoutError, "cancelled": probe.ProbeCancelledError}
+    with monkeypatch.context() as patch:
+        patch.setattr(FFmpegTools, "run", interrupted)
+        with pytest.raises(expected.get(failure, probe.ProbeIncompleteError)):
+            run()
+    assert {p.name: p.read_bytes() for p in sdk.cache.root.iterdir()} == before
+    again, receipt = run()
+    assert again.path == first.path and receipt["cache_hit"] and len(sdk.invocations) == 1
+
+
+@requires_ffmpeg
 @pytest.mark.parametrize("bad", ("missing", -1, 21, 100, True))
 def test_cached_receipt_without_a_concrete_accessory_code_is_never_reused(tmp_path, tools, monkeypatch, bad):
     rendered = make_luma_step_video(tools, tmp_path / "synthetic.mp4", width=320, height=160, fps=F(10),

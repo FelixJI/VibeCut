@@ -133,6 +133,62 @@ def test_evaluator_binding_cut_seam_and_schema(tmp_path):
 
 
 @requires_ffmpeg
+@pytest.mark.parametrize("stage", ["hardware", "fallback"])
+def test_incomplete_encode_aborts_instead_of_switching_backend_or_publishing(
+    tools, tmp_path, monkeypatch, stage
+):
+    from types import SimpleNamespace
+    from vibecut.media.ffmpeg import FFmpegTools
+    from vibecut.render import dynamic
+
+    src = make_marker_equirect(tools, tmp_path / "scene.mp4", yaw_deg=0, pitch_deg=0, frames=6)
+    source = probe_source(src, tools, declared_projection="equirect")
+    config = StaticRenderConfig(out_width=320, out_height=180, preview=True, backend="auto")
+    cache = Cache(tmp_path / "cache")
+    out = tmp_path / "draft.mp4"
+    real_run = FFmpegTools.run
+    attempts = []
+
+    def run(self, argv, **kwargs):
+        if "-filter_complex" not in argv:
+            return real_run(self, argv, **kwargs)
+        encoder = argv[argv.index("-c:v") + 1]
+        attempts.append(encoder)
+        if encoder == "h264_nvenc":
+            # Simulate hardware failure without requiring a GPU.
+            return SimpleNamespace(returncode=1, stderr_tail=b"encoder failed", cancelled=False,
+                                   timed_out=False, pipes_drained=stage != "hardware")
+        result = real_run(self, argv, **kwargs)
+        assert result.returncode == 0 and not result.stderr_tail
+        return replace(result, pipes_drained=False)
+
+    monkeypatch.setattr(dynamic, "probe_backends", lambda *args: (False, True, []))
+    monkeypatch.setattr(FFmpegTools, "run", run)
+    result = render_sequence(sequence(source), {source.source_id: source}, tools, out, config, cache=cache)
+    assert attempts == (["h264_nvenc"] if stage == "hardware" else ["h264_nvenc", "libx264"])
+    assert result.status == "failed" and "incomplete" in result.error
+    assert not out.exists() and not list(tmp_path.glob("*.partial"))
+    assert not cache.root.exists() or not list(cache.root.iterdir())
+
+
+def test_backend_selection_cannot_use_incomplete_diagnostics(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from vibecut.media.ffmpeg import FFmpegTools
+    from vibecut.render.dynamic import probe_backends
+    from vibecut.render.static import ArtifactProcessError
+
+    tools = FFmpegTools(tmp_path / "ffmpeg", tmp_path / "ffprobe")
+
+    def run(self, argv, **kwargs):
+        return SimpleNamespace(returncode=0, cancelled=False, timed_out=False, stderr_tail=b"",
+                               duration_s=0.01, pipes_drained="-hwaccel" not in argv)
+
+    monkeypatch.setattr(FFmpegTools, "run", run)
+    with pytest.raises(ArtifactProcessError, match="incomplete"):
+        probe_backends(tools, tmp_path, 15, None)
+
+
+@requires_ffmpeg
 def test_dynamic_smoke_backends_and_no_clobber(tools, tmp_path):
     src = make_luma_step_video(tools, tmp_path / "input.mp4", width=320, height=160, fps=F(30), frames=12, step_frame=6)
     source = probe_source(src, tools, declared_projection="equirect")
@@ -753,6 +809,7 @@ def test_preview_cache_hit_skips_cold_path_work_and_reads_tool_identity_once(too
         ("disk-full", "cache-kept"),
         ("remux-disk-full", "cache-kept"),
         ("remux-timeout", None),
+        ("remux-undrained", None),
         ("decode-undrained", None),
         ("incomplete-count", None),
     ],
@@ -796,6 +853,8 @@ def test_output_side_failures_after_cache_hit_keep_the_good_cache(
                 return replace(res, stdout_tail=b"frame=6\nprogress=continue\nfps=0.00\nprogress=end\n")
             if "copy" not in argv:  # the cached-preview remux only
                 return res
+            if failure == "remux-undrained":
+                return replace(res, pipes_drained=False)
             return (
                 replace(res, timed_out=True)
                 if failure == "remux-timeout"

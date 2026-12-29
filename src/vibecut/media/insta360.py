@@ -18,7 +18,8 @@ from vibecut.core.cache import Cache, CacheError, copy_file_checked, normalized_
 from vibecut.core.contracts import ColorContract, MediaSource, frac_str, parse_frac
 from vibecut.core.proc import run_bounded
 from vibecut.media.probe import (
-    ArtifactValidationError, ProbeError, UnsupportedSourceError,
+    ArtifactValidationError, ProbeCancelledError, ProbeError, ProbeIncompleteError,
+    ProbeTimeoutError, UnsupportedSourceError,
     _check_color, _ffprobe_json, _verify_cfr, _video_packet_pts, content_fingerprint, probe_source,
 )
 from vibecut.media.proxy import estimate_proxy_bytes, proxy_is_cached
@@ -289,7 +290,13 @@ def _validate_master(path, expected, width, tools, remaining, cancel_event, *, s
     decode = tools.run(tools.ffmpeg_argv("-xerror", "-err_detect", "explode", "-i", str(path), "-f", "null", "-"),
                        timeout_s=remaining(), cancel_event=cancel_event)
     remaining()
-    if decode.returncode != 0 or decode.stderr_tail or not decode.pipes_drained:
+    if decode.cancelled:
+        raise ProbeCancelledError("master decode cancelled")
+    if decode.timed_out:
+        raise ProbeTimeoutError("master decode timed out")
+    if not decode.pipes_drained:
+        raise ProbeIncompleteError("incomplete master decode diagnostics。未读全母版解码信息，请重试")
+    if decode.returncode != 0 or decode.stderr_tail:
         raise X6ImportError("stitched master could not be completely decoded")
     return source
 
@@ -486,6 +493,9 @@ def ensure_x6_master(
         cached_meta, master = cached
         try:
             result = _validate_master(master, expected, width, tools, remaining, cancel_event)
+        except (ProbeCancelledError, ProbeTimeoutError, ProbeIncompleteError):
+            # An interrupted check is not a reason to replace a cached master.
+            raise
         except (X6ImportError, ArtifactValidationError, ProbeError, UnsupportedSourceError):
             remaining()  # Cancellation or expiry must not restart the SDK.
         else:

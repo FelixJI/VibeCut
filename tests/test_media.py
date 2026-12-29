@@ -989,13 +989,12 @@ def test_corrupt_packet_never_becomes_success(tools, tmp_path, entry):
 
 @requires_ffmpeg
 @pytest.mark.parametrize("entry", ["render", "proxy", "cachehit"])
-def test_rc0_with_error_stderr_never_succeeds(tools, tmp_path, monkeypatch, entry):
-    """rc=0 plus error-level stderr must be rejected (simulated exit contract).
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_rc0_needs_complete_and_clean_diagnostics(tools, tmp_path, monkeypatch, entry, incomplete):
+    """Inject either error output or a read failure into a clean, real run.
 
-    Why: some FFmpeg builds (6.1.x on CI) exit rc=0 while stderr carries real
-    decode errors, and ffmpeg_argv pins -loglevel error, so any stderr line
-    must fail the run. The diagnostics are SIMULATED onto a real, clean local
-    9.0.2 run; this is not a Linux 6.1.1 real run (that stays with CI).
+    Some FFmpeg builds return 0 on decoder errors. Absence of error-level
+    stderr only means something when both output pipes reached EOF.
     """
     from dataclasses import replace
 
@@ -1028,21 +1027,26 @@ def test_rc0_with_error_stderr_never_succeeds(tools, tmp_path, monkeypatch, entr
         if str(argv[0]) == str(self.ffmpeg) and production:
             assert result.returncode == 0 and not result.stderr_tail, \
                 "simulation precondition: the real run must be clean"
+            if incomplete:
+                return replace(result, pipes_drained=False)
             return replace(result, returncode=0, stderr_tail=simulated_stderr)
         return result
 
     monkeypatch.setattr(FFmpegTools, "run", run)
+    diagnostic = "incomplete" if incomplete else "Invalid NAL unit size"
     if entry == "render":
         result = render_static(make_plan(source), source, tools, tmp_path / "out.mp4", cache=cache)
-        assert result.status == "failed" and "rc=0" in result.error and "Invalid NAL unit size" in result.error
+        assert result.status == "failed" and diagnostic in result.error
+        if not incomplete:
+            assert "rc=0" in result.error
         assert not (tmp_path / "out.mp4").exists()
         assert not cache.root.exists() or not list(cache.root.iterdir())
     elif entry == "proxy":
-        with pytest.raises(ArtifactProcessError, match="Invalid NAL unit size"):
+        with pytest.raises(ArtifactProcessError, match=diagnostic):
             ensure_proxy(source, tools, cache)
         assert not cache.root.exists() or not list(cache.root.iterdir())
     else:  # cachehit: the hot cache's full decode is poisoned, not its bytes
-        with pytest.raises(ExportError, match="Invalid NAL unit size"):
+        with pytest.raises(ExportError, match=diagnostic):
             ensure_proxy(source, tools, cache)
         assert payload.is_file() and payload.read_bytes() == payload_bytes, \
             "rejection must preserve the existing cached payload"

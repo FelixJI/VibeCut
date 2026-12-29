@@ -450,7 +450,7 @@ def render_static(
             if res.cancelled or res.timed_out:
                 return res
             if not res.pipes_drained:
-                raise ArtifactProcessError("incomplete output decode diagnostics")
+                raise ArtifactProcessError("incomplete output decode diagnostics。成片解码信息未读完，请重试")
             # ffmpeg_argv pins -loglevel error. Preserve actual decode errors.
             if dynamic and res.returncode == 0 and not res.stderr_tail.strip():
                 _check_frame_count(_decoded_frame_count(res.stdout_tail))
@@ -519,12 +519,20 @@ def render_static(
         else:
             argv = tools.ffmpeg_argv(*build_ffmpeg_argv(source, plan, config, tmp_out))
 
+        # Incomplete diagnostics prove neither hardware failure nor a bad
+        # cache entry. Stop before fallback and check the CPU retry as well.
+        def _run_output(command):
+            result = tools.run(command, timeout_s=config.timeout_s, cancel_event=cancel_event)
+            if not result.pipes_drained and not (result.cancelled or result.timed_out):
+                raise ArtifactProcessError("incomplete ffmpeg diagnostics。编码或封装信息未读完，未提交视频，请重试")
+            return result
+
         # 3-4. run and wait for the REAL process exit
-        res = tools.run(argv, timeout_s=config.timeout_s, cancel_event=cancel_event)
+        res = _run_output(argv)
         if dynamic and (nvdec or nvenc) and not res.cancelled and not res.timed_out and (res.returncode != 0 or res.stderr_tail.strip()):
             events.append(("cpu-fallback", res.stderr_tail.decode("utf-8", "replace")[:1200]))
             argv = tools.ffmpeg_argv(*build_sequence_argv(sources, plan, config, tmp_out, Path(command_dir.name), cancel_event=cancel_event))
-            res = tools.run(argv, timeout_s=config.timeout_s, cancel_event=cancel_event)
+            res = _run_output(argv)
             events.append(("backend", "decode=cpu projection=cpu-v360 encode=libx264"))
         if res.cancelled:
             events.append(("cancelled", f"duration={res.duration_s:.2f}s"))

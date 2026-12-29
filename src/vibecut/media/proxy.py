@@ -124,6 +124,15 @@ def ensure_proxy(
             raise SourceChangedError(f"source content changed since ingest: {source.path}")
         remaining()
 
+    def check_process(result, stage: str) -> None:
+        remaining()
+        if result.cancelled:
+            raise ExportError(f"proxy {stage} cancelled")
+        if result.timed_out:
+            raise ArtifactProcessError(f"proxy {stage} timed out")
+        if not result.pipes_drained:
+            raise ArtifactProcessError(f"incomplete proxy {stage} diagnostics。代理视频的处理信息未读完，请重试")
+
     def validate(target: Path) -> None:
         try:
             validate_output(
@@ -139,10 +148,11 @@ def ensure_proxy(
             tools.ffmpeg_argv("-xerror", "-i", str(target), "-map", "0:v:0", "-f", "null", "-"),
             timeout_s=remaining(), cancel_event=cancel_event,
         )
+        check_process(decoded, "decode")
         # -loglevel error is pinned by ffmpeg_argv: any stderr line proves a
         # decode error even on builds (6.1.x) that exit rc=0.
         diag = decoded.stderr_tail.decode("utf-8", "replace").strip()[-300:]
-        if decoded.returncode != 0 or decoded.cancelled or decoded.timed_out or diag:
+        if decoded.returncode != 0 or diag:
             raise ExportError(
                 "proxy payload could not be completely decoded" + (f": {diag}" if diag else "")
             )
@@ -187,12 +197,11 @@ def ensure_proxy(
             "-f", "mp4", "-y", str(tmp),
         )
         res = tools.run(argv, timeout_s=remaining(), cancel_event=cancel_event)
-        if res.cancelled:
-            raise ExportError("proxy render cancelled")
+        check_process(res, "render")
         # rc=0 + non-empty stderr is still a failure: ffmpeg_argv pins
         # -loglevel error, so any stderr byte is error-level evidence.
         tail = res.stderr_tail.decode("utf-8", "replace").strip()[-500:]
-        if res.timed_out or res.returncode != 0 or tail:
+        if res.returncode != 0 or tail:
             raise ArtifactProcessError(f"proxy ffmpeg rc={res.returncode}: {tail}")
         check_source()
         payload = cache.put_atomic(
