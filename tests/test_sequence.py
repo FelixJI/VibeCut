@@ -1045,12 +1045,60 @@ def test_preview_checks_the_pictures_after_remux_even_if_audio_fills_the_duratio
 
 
 @requires_ffmpeg
+@pytest.mark.parametrize("mirror", [False, True])
+def test_audio_packets_before_video_do_not_hide_the_cached_picture(
+    cached_preview, tools, tmp_path, monkeypatch, mirror
+):
+    from vibecut.media.probe import validate_output
+
+    _, cache, first, render = cached_preview
+    meta, prior = cache.get(first.cache_key)
+    interleaved = tmp_path / "interleaved.mp4"
+    flags = ["-bsf:v", "h264_metadata=display_orientation=insert:flip=vertical"] if mirror else []
+    result = run_ffmpeg(tools, ["-i", str(prior), "-map", "0:a", "-map", "0:v", "-c", "copy",
+                                "-audio_preload", "650000", *flags, str(interleaved)])
+    assert result.returncode == 0, result.stderr
+    payload = cache.put_atomic(first.cache_key, meta=meta, payload_writer=lambda p: p.write_bytes(interleaved.read_bytes()))
+    out = tmp_path / "retry.mp4"
+    if mirror:
+        # An interrupted check of the video track cannot condemn the input.
+        run = type(tools).run
+
+        def interrupted(self, argv, **kwargs):
+            report = run(self, argv, **kwargs)
+            if str(payload) in argv and "-select_streams" in argv:
+                return replace(report, pipes_drained=False)
+            return report
+
+        with monkeypatch.context() as m:
+            m.setattr(type(tools), "run", interrupted)
+            attempt = render(out)
+        assert attempt.status == "failed" and "cache-unverified" in dict(attempt.events)
+        assert not out.exists() and payload.is_file()
+
+        rejected = render(out)
+        assert rejected.status == "failed" and "display" in dict(rejected.events)["cache-corrupt"]
+        assert not out.exists() and not payload.exists()
+    else:
+        report = validate_output(payload, tools, expected_width=320, expected_height=180,
+                                 expected_fps=F(30), expected_duration_s=0.2, expect_audio=True)
+        assert [s["codec_name"] for s in report["streams"]] == ["aac", "h264"]
+
+    retry = render(out)
+    assert retry.status == "succeeded", retry.error
+    assert ("cache-hit" in dict(retry.events)) == (not mirror)
+    assert prior.exists()
+    assert decode_gray_frames(tools, out, 320, 180) == decode_gray_frames(tools, first.artifact, 320, 180)
+
+
+@requires_ffmpeg
 @pytest.mark.parametrize(
     "corruption,payload_decodes",
     [
         ("garbage", 1),  # unreadable container: the probe is ambiguous, the independent decode decides
         ("wrong-media", 0),  # explicit contract failure: no decode needed
         ("wrong-codec", 0),  # stream copy may fail before an MP4 exists
+        ("audio-first-prores", 0),
         ("bitstream", 1),
     ],
 )  # intact container header: only the complete decode exposes the damage
@@ -1065,9 +1113,11 @@ def test_defective_cached_preview_payload_is_removed_and_the_next_request_render
         payload.write_bytes(b"not an mp4")
     elif corruption == "wrong-media":
         payload.write_bytes(src.read_bytes())
-    elif corruption == "wrong-codec":
+    elif corruption in ("wrong-codec", "audio-first-prores"):
         wrong = tmp_path / "wrong.mov"
-        result = run_ffmpeg(tools, ["-i", str(first.artifact), "-map", "0", "-c:v", "prores_ks",
+        tracks = (["-map", "0:a", "-map", "0:v", "-audio_preload", "650000"]
+                  if corruption == "audio-first-prores" else ["-map", "0"])
+        result = run_ffmpeg(tools, ["-i", str(first.artifact), *tracks, "-c:v", "prores_ks",
                                     "-pix_fmt", "yuv422p10le", "-color_range", "tv", "-color_primaries", "bt709",
                                     "-color_trc", "bt709", "-colorspace", "bt709", "-c:a", "copy", str(wrong)])
         assert result.returncode == 0, result.stderr
@@ -1093,7 +1143,7 @@ def test_defective_cached_preview_payload_is_removed_and_the_next_request_render
     notes = [e for e in second.events if e[0] in _VERDICTS]
     assert [n for n, _ in notes] == ["cache-corrupt"], second.events
     assert ("completely decode" in notes[0][1]) == bool(payload_decodes)
-    if corruption == "wrong-codec":
+    if corruption in ("wrong-codec", "audio-first-prores"):
         assert "prores" in notes[0][1]
     assert not payload.exists() and not cache.has(first.cache_key)  # a leftover manifest is a miss
     assert len(decodes) == payload_decodes

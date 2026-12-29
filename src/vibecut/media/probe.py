@@ -240,7 +240,13 @@ def _run_ffprobe_to_tempfile(
 
 def _video_packet_pts(tools: FFmpegTools, path: Path, stream_index: int, *,
                       timeout_s: float = PROBE_TIMEOUT_S, cancel_event: Optional[threading.Event] = None) -> list[int]:
-    """Exact displayed-packet PTS, excluding decoder-only edit-list preroll.
+    pts, _ = _scan_video_packets(tools, path, stream_index, timeout_s=timeout_s, cancel_event=cancel_event)
+    return pts
+
+
+def _scan_video_packets(tools: FFmpegTools, path: Path, stream_index: int, *,
+                        timeout_s: float, cancel_event: Optional[threading.Event]) -> tuple[list[int], int]:
+    """Return sorted display PTS and the count of leading decoder-only packets.
 
     FFmpeg's packet D flag denotes discard, including positive-PTS preroll.
     Keep those packets available to the decoder but out of display timing.
@@ -256,6 +262,7 @@ def _video_packet_pts(tools: FFmpegTools, path: Path, stream_index: int, *,
     deadline = time.monotonic() + timeout_s
     tmp = _run_ffprobe_to_tempfile(argv, timeout_s=timeout_s, cancel_event=cancel_event)
     pts: list[int] = []
+    leading = 0
     try:
         with open(tmp, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:  # streaming: bounded memory per line
@@ -268,6 +275,8 @@ def _video_packet_pts(tools: FFmpegTools, path: Path, stream_index: int, *,
                 if "flags" not in fields:
                     raise ProbeError("ffprobe packet is missing discard flags")
                 if "D" in fields["flags"]:
+                    if not pts:
+                        leading += 1
                     continue
                 try:
                     pts.append(int(fields["pts"]))
@@ -280,7 +289,7 @@ def _video_packet_pts(tools: FFmpegTools, path: Path, stream_index: int, *,
     _check_probe_cancel(cancel_event)
     if time.monotonic() >= deadline:
         raise ProbeTimeoutError("ffprobe packet scan timed out")
-    return pts
+    return pts, leading
 
 
 def _verify_cfr(pts: list[int], time_base: Fraction, avg_frame_rate: Fraction, stream_start_pts: Optional[int], *,
@@ -525,6 +534,9 @@ def probe_source(
 _CROP_FIELDS = ("crop_left", "crop_top", "crop_right", "crop_bottom")
 _DISPLAY_SIDE_FIELDS = "side_data_type,displaymatrix,rotation," + ",".join(_CROP_FIELDS)
 _DISPLAY_FRAME_FIELDS = "stream_index,width,height,sample_aspect_ratio," + ",".join(_CROP_FIELDS)
+_FRAME_ENTRIES = f"frame={_DISPLAY_FRAME_FIELDS}:frame_side_data={_DISPLAY_SIDE_FIELDS}"
+_START_PACKETS = 4
+_START_ENTRIES = f"packet=stream_index,flags:{_FRAME_ENTRIES}"
 
 
 def _sps_block_size(path: Path, tools: FFmpegTools, index: int, codec: str, deadline: float,
@@ -731,7 +743,7 @@ def _preroll_frame(path: Path, tools: FFmpegTools, stream: dict[str, Any], *,
                 raise ProbeIncompleteError(error)
             report = _ffprobe_json(tools, packet, [
                 "-f", codec, "-apply_cropping", "0", "-read_intervals", "%+#1", "-show_frames",
-                "-show_entries", f"frame={_DISPLAY_FRAME_FIELDS}:frame_side_data={_DISPLAY_SIDE_FIELDS}",
+                "-show_entries", _FRAME_ENTRIES,
             ], timeout_s=remaining(), cancel_event=cancel_event)
     except subprocess.TimeoutExpired as exc:
         _check_probe_cancel(cancel_event)
@@ -763,13 +775,12 @@ def probe_display_transform(path: Path, tools: FFmpegTools, index: int, *, timeo
     decode the entire source or mistake a discard packet for a timing anchor.
     """
     deadline = time.monotonic() + timeout_s
-    frame_fields = f"frame={_DISPLAY_FRAME_FIELDS}:frame_side_data={_DISPLAY_SIDE_FIELDS}"
     report = _ffprobe_json(tools, path, [
         "-apply_cropping", "0", "-select_streams", str(index),
         "-read_intervals", "%+#1", "-show_frames", "-show_streams",
         "-show_entries", "stream=index,codec_type,codec_name,width,height,coded_width,coded_height,"
                          "sample_aspect_ratio:stream_tags=rotate"
-                         f":stream_side_data={_DISPLAY_SIDE_FIELDS}:{frame_fields}",
+                         f":stream_side_data={_DISPLAY_SIDE_FIELDS}:{_FRAME_ENTRIES}",
     ], timeout_s=timeout_s, cancel_event=cancel_event)
     streams = report.get("streams", [])
     if len(streams) != 1 or streams[0].get("index") != index or streams[0].get("codec_type") != "video":
@@ -809,6 +820,93 @@ def _spherical_markers(probe: dict[str, Any]) -> list[str]:
     return markers
 
 
+def _selected_output_start(
+    path: Path, tools: FFmpegTools, video: dict[str, Any], *, timeout_s: float,
+    cancel_event: Optional[threading.Event], leading: int = 0,
+) -> list[dict[str, Any]]:
+    """Sample this track alone, including any known decoder-only prefix."""
+    # After a packet scan we need only pictures. A long list of preroll
+    # packets could otherwise crowd them out of the bounded pipe tail.
+    flags = [] if leading else ["-show_packets"]
+    entries = _FRAME_ENTRIES if leading else _START_ENTRIES
+    sample = _ffprobe_json(tools, path, [
+        "-apply_cropping", "0", "-select_streams", str(video["index"]),
+        "-read_intervals", f"%+#{leading + _START_PACKETS}", *flags, "-show_frames", "-show_streams",
+        "-show_entries", f"stream=index,codec_type,codec_name,width,height,coded_width,coded_height:{entries}",
+    ], timeout_s=timeout_s, cancel_event=cancel_event)
+    streams = sample.get("streams", [])
+    records = sample.get("frames" if leading else "packets_and_frames", [])
+    if (len(streams) != 1 or any(streams[0].get(field) != video.get(field)
+                                 for field in ("index", "codec_type", "codec_name", "width", "height"))
+            or any(item.get("stream_index") != video["index"] for item in records)):
+        raise ProbeIncompleteError("cannot verify selected video stream")
+    # Until a packet has been decoded, ffprobe can report the *visible*
+    # size as the coded size. Use the decoder's dimensions with its frames.
+    for field in ("coded_width", "coded_height"):
+        video[field] = streams[0].get(field)
+    return records
+
+
+def _rendered_frames(
+    path: Path, tools: FFmpegTools, probe: dict[str, Any], video: dict[str, Any], *,
+    deadline: float, cancel_event: Optional[threading.Event], video_only: bool,
+) -> list[dict[str, Any]]:
+    """Check the decoding start and obtain actual pictures for the display checks."""
+    def remaining() -> float:
+        _check_probe_cancel(cancel_event)
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise ProbeTimeoutError("output picture probe timed out")
+        return seconds
+
+    index = video.get("index")
+    if type(index) is not int or index < 0:
+        raise ProbeIncompleteError("cannot select output video stream")
+    sample = probe.get("packets_and_frames", [])
+    records = [item for item in sample if item.get("stream_index") == index]
+    if not records and not video_only:
+        # A muxer can put audio first even for synchronized tracks. Only
+        # retry a complete sample of other tracks, retaining the original
+        # stream list and container clock for the remaining export checks.
+        others = {s["index"] for s in probe["streams"] if type(s.get("index")) is int and s["index"] != index}
+        packets = [item for item in sample if item.get("type") == "packet"]
+        if len(packets) == _START_PACKETS and all(p.get("stream_index") in others for p in packets):
+            records = _selected_output_start(
+                path, tools, video, timeout_s=remaining(), cancel_event=cancel_event,
+            )
+
+    frames = [item for item in records if item.get("type") == "frame"]
+    flags = [item.get("flags") for item in records if item.get("type") == "packet"]
+    if not flags or not all(isinstance(f, str) and f for f in flags):
+        raise ProbeIncompleteError("cannot verify video preroll。未读全视频起始包标记，请检查探测工具后重试")
+    preroll_only = all("D" in f for f in flags)
+    # A discarded keyframe can carry orientation that later frames lack.
+    # Its raw geometry is evidence about decoding, never about playback.
+    preroll = None
+    if "D" in flags[0]:
+        preroll = _preroll_frame(path, tools, video, deadline=deadline, cancel_event=cancel_event)
+        if not video_only:
+            pts, leading = _scan_video_packets(
+                tools, path, index, timeout_s=remaining(), cancel_event=cancel_event,
+            )
+            probe["displayed_frame_count"] = len(pts)
+            if not frames and preroll_only and pts:
+                if leading < len(flags):
+                    raise ProbeIncompleteError("inconsistent video preroll")
+                frames = _selected_output_start(
+                    path, tools, video, timeout_s=remaining(), cancel_event=cancel_event, leading=leading,
+                )
+    # Analysis verifies displayed PTS separately. An export must still
+    # supply a picture here before we publish it or blame its cache.
+    if not frames and not (video_only and preroll_only):
+        raise ProbeIncompleteError(
+            "cannot verify output frame display geometry。起始包未得到视频画面，请使用开头可解码的文件"
+        )
+    if preroll is not None:
+        frames.append(preroll)
+    return frames
+
+
 def _probe_rendered_video(
     path: Path, tools: FFmpegTools, *, timeout_s: float, cancel_event: Optional[threading.Event],
     video_only: bool = False,
@@ -821,9 +919,8 @@ def _probe_rendered_video(
     selection = ["-select_streams", "v"] if video_only else []
     probe = _ffprobe_json(tools, path, [
         "-apply_cropping", "0", *selection, "-show_format", "-show_streams",
-        "-read_intervals", "%+#4", "-show_packets", "-show_frames",
-        "-show_entries", f"format:stream:packet=stream_index,flags:frame={_DISPLAY_FRAME_FIELDS}"
-                         f":frame_side_data={_DISPLAY_SIDE_FIELDS}",
+        "-read_intervals", f"%+#{_START_PACKETS}", "-show_packets", "-show_frames",
+        "-show_entries", f"format:stream:{_START_ENTRIES}",
     ], timeout_s=timeout_s, cancel_event=cancel_event)
     streams = probe.get("streams", [])
     if not video_only and probe.get("format", {}).get("nb_streams") != len(streams):
@@ -834,43 +931,24 @@ def _probe_rendered_video(
     if len(video) != 1:
         raise ArtifactValidationError(f"expected exactly 1 video stream, found {len(video)}")
     v = video[0]
-    records = [item for item in probe.get("packets_and_frames", [])
-               if item.get("stream_index") == v.get("index")]
-    frames = [item for item in records if item.get("type") == "frame"]
-    flags = [item.get("flags") for item in records if item.get("type") == "packet"]
-    # A normalized input can start with several decoder-only packets.
-    # Its caller verifies displayed PTS separately. An output must still
-    # supply a picture here before we publish it or blame its cache.
-    preroll_only = video_only and bool(flags) and all(isinstance(f, str) and "D" in f for f in flags)
-    if not frames and not preroll_only:
-        # An inconclusive probe is not proof of a corrupt cache entry.
-        raise ProbeIncompleteError(
-            "cannot verify output frame display geometry。起始包未得到视频画面，请使用开头可解码的文件"
-        )
-    # A discarded keyframe may be followed immediately by visible frames
-    # with no orientation of their own. Audio priming is unrelated.
-    if not flags or not all(isinstance(f, str) and f for f in flags):
-        raise ProbeIncompleteError("cannot verify video preroll。未读全视频起始包标记，请检查探测工具后重试")
-    has_preroll = "D" in flags[0]
+    if not video_only:
+        # A wrong codec can prevent MP4 stream copy entirely. It is
+        # independently verifiable even if no picture was sampled.
+        if v.get("codec_name") in (None, "", "N/A"):
+            raise ProbeIncompleteError("missing output video codec_name")
+        if v["codec_name"] != "h264":
+            raise ArtifactValidationError(f"video codec {v['codec_name']!r} != h264")
     try:
-        if has_preroll:
-            frames.append(_preroll_frame(path, tools, v, deadline=deadline, cancel_event=cancel_event))
-        if any(_display_axes(item) not in (None, (65536, 65536)) for item in [v, *frames]):
+        if _display_axes(v) not in (None, (65536, 65536)):
+            raise ArtifactValidationError("output carries an unapplied display transform")
+        frames = _rendered_frames(
+            path, tools, probe, v, deadline=deadline, cancel_event=cancel_event, video_only=video_only,
+        )
+        if any(_display_axes(frame) not in (None, (65536, 65536)) for frame in frames):
             raise ArtifactValidationError("output carries an unapplied display transform")
         _check_coded_window(v, frames, path=path, tools=tools, deadline=deadline, cancel_event=cancel_event)
     except UnsupportedSourceError as exc:
         raise ArtifactValidationError(f"invalid output display transform: {exc}") from exc
-    if not video_only and has_preroll:
-        # MP4 nb_frames includes decoder-only samples. Only artifacts
-        # with video preroll need this extra scan. Analysis already
-        # verifies the displayed PTS independently on every asset.
-        _check_probe_cancel(cancel_event)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise ProbeTimeoutError("output packet count timed out")
-        probe["displayed_frame_count"] = len(_video_packet_pts(
-            tools, path, v["index"], timeout_s=remaining, cancel_event=cancel_event,
-        ))
     return probe, v
 
 
@@ -893,12 +971,6 @@ def validate_output(
     """
     probe, v = _probe_rendered_video(path, tools, timeout_s=timeout_s, cancel_event=cancel_event)
     audio = [s for s in probe["streams"] if s.get("codec_type") == "audio"]
-    # Missing evidence blocks delivery but must not condemn a cached
-    # input when the same probe also omits fields on a second read.
-    if v.get("codec_name") in (None, "", "N/A"):
-        raise ProbeIncompleteError("missing output video codec_name")
-    if v["codec_name"] != "h264":
-        raise ArtifactValidationError(f"video codec {v['codec_name']!r} != h264")
     for field in ("pix_fmt", "avg_frame_rate", "color_primaries", "color_transfer", "color_space", "color_range"):
         if v.get(field) in (None, "", "N/A"):
             raise ProbeIncompleteError(f"missing output video {field}")

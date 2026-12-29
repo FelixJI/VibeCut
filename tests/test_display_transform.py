@@ -807,8 +807,12 @@ def test_normalized_video_checks_preroll_with_or_without_visible_frames(tools, t
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("mirror,reason", [(True, "display"), (False, "frame count")])
-def test_preroll_in_cached_preview_is_not_published(tools, tmp_path, monkeypatch, mirror, reason):
+@pytest.mark.parametrize("seconds,mirror,reason", [
+    ("0.125", True, "display"),
+    ("0.125", False, "frame count"),
+    ("0.750", False, "duration"),
+])
+def test_preroll_in_cached_preview_is_not_published(tools, tmp_path, monkeypatch, seconds, mirror, reason):
     src = make_marker_equirect(tools, tmp_path / "panorama.mp4", yaw_deg=90, pitch_deg=35,
                                fps=F(8), frames=8)
     source = probe_source(src, tools, declared_projection="equirect")
@@ -822,10 +826,11 @@ def test_preroll_in_cached_preview_is_not_published(tools, tmp_path, monkeypatch
     original = tmp_path / "first.mp4"
     first = preview(original)
     assert first.status == "succeeded", first.error
-    # A copy cut still has eight encoded packets, but only seven pictures.
+    # A copy cut keeps eight encoded samples. For the longer edit the
+    # first four packets are all preroll, with only two pictures left.
     bad = tmp_path / "bad.mp4"
     bsf = ["-bsf:v", "h264_metadata=display_orientation=insert:flip=vertical"] if mirror else []
-    result = run_ffmpeg(tools, ["-ss", "0.125", "-i", str(original), "-c", "copy", *bsf, str(bad)])
+    result = run_ffmpeg(tools, ["-ss", seconds, "-i", str(original), "-c", "copy", *bsf, str(bad)])
     assert result.returncode == 0, result.stderr
     meta, _ = cache.get(first.cache_key)
     cache.put_atomic(first.cache_key, meta=meta, payload_writer=lambda p: shutil.copyfile(bad, p))
