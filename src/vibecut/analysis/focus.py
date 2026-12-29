@@ -15,9 +15,11 @@ from fractions import Fraction
 MAX_FOCUS_TEXT = 500
 MAX_TERMS = 4
 MAX_TERM_LEN = 16
-# A compound length such as "1 分 20.5 秒" or "1分半" is one mention.
+# Match a source position such as 第1小时5分30秒 as one mention, too.
 _HAN_DIGITS = str.maketrans("零〇一二两三四五六七八九", "001223456789")
 _NUMBER = r"(?:\d*\.\d+|(?:\d+|[零〇一二两三四五六七八九十百千万几]+)(?:点[零〇一二三四五六七八九\d]+)?|半)"
+_HOUR_UNIT = r"(?:个半小时|个?小时|[hH](?![A-Za-z]))"
+_MINUTE_UNIT = r"(?:分[多来]?钟|min(?![A-Za-z])|分(?!辨|制|之|以[上下]))"
 _SECONDS = r"(?:秒钟?(?:\s*半)?|[sS](?![A-Za-z]))"
 _LINK = r"(?:[，,]?(?:或[者是]?|还是)|至|到|[-−－–—~～/])"
 _RANGE = re.compile(_LINK)
@@ -25,22 +27,25 @@ _CLOCK = re.compile(r"(?<![\d:])\d{1,2}:\d{2}(?::\d{2})?(?![\d:])")
 _DURATION_RE = re.compile(
     r"(?P<negative>[-−－负]\s*)?"
     rf"(?P<range_start>{_NUMBER}\s*{_LINK}\s*)?"
-    rf"(?:(?P<minutes>{_NUMBER})\s*(?P<unit>分[多来]?钟|min(?![A-Za-z])|分(?!辨|制|之|以[上下]))"
+    rf"(?:(?P<hours>{_NUMBER})\s*(?P<hour_unit>{_HOUR_UNIT})"
+    rf"(?:\s*(?P<hour_minutes>{_NUMBER})\s*{_MINUTE_UNIT})?"
+    rf"(?:\s*(?P<hour_seconds>{_NUMBER})\s*{_SECONDS})?"
+    rf"|(?P<minutes>{_NUMBER})\s*(?P<unit>{_MINUTE_UNIT})"
     rf"(?:\s*(?:(?P<extra>{_NUMBER})\s*{_SECONDS}|(?P<half>半)))?"
     rf"|(?P<seconds>{_NUMBER})\s*{_SECONDS})"
 )
 # Only nearby qualifiers count. Do not let e.g. "原片" apply to a later total.
 _LOCAL_BEFORE = re.compile(
-    r"(?:(?:原片|原始?视频|全景视频|片源|素材)(?:总共|一共|合计|共)?|"
-    r"(?:(?:每(?:隔|个?镜头|个?片段|段|次|个时刻|个|部分)?|各自?|分别|镜头|开头|中间|结尾|片头|片尾)都?"
+    r"(?:(?:原片|原始?视频|全景视频|片源|素材|拍了|拍摄了|录了)(?:总共|一共|合计|共)?|"
+    r"(?:(?:每(?:隔|小时|个?镜头|个?片段|段|次|个时刻|个|部分)?|各自?|分别|镜头|开头|开始|中间|结尾|片头|片尾)都?"
     r"|(?:尾|后|时刻|时间点)都)"
     r"(?:只?(?:要|保留|留|选取|挑选|取|挑|剪|截取|选|来))?|第|"
     r"(?:不要|去掉|排除|跳过|删掉)(?:片头|片尾)?(?:开头|结尾|最?[前后]面?)?)"
     r"的?(?:总?时长|长度|总?长)?(?:是|有|为|控制在|最多|最少|至少|至多|不要超过|别超过|不超过)?(?:大概|大约|约)?$"
 )
 _LOCAL_AFTER = re.compile(
-    r"^的?(?:360°?)?(?:全景)?(?:原片|原始?视频|片源|(?:视频)?素材|片头|片尾|(?:短片|短?视频)(?:剪|压缩|精简|缩))"
-    r"|^(?:处|时有|出现|出场)"
+    r"^长?的?(?:360°?)?(?:全景)?(?:原片|原始?视频|片源|(?:视频)?素材|片头|片尾|(?:短片|短?视频)(?:剪|压缩|精简|缩))"
+    r"|^(?:处|时有|出现|出场)|^的?(?:镜头|片段)(?:略过|跳过|去掉|删掉|不要)"
 )
 _TOTAL_BEFORE = re.compile(
     r"(?:目标|成片|总共|一共|合计(?:用时)?|共|整体|整片|全片|输出|总?时长|总长|片长|"
@@ -165,7 +170,7 @@ def _duration_from_text(text: str, default: Fraction) -> Fraction:
         after = "".join(text[match.end():right].split())
         # A bare written 分 can describe a score, composition or emphasis.
         total = _TOTAL_BEFORE.search(before)
-        minutes = match["minutes"]
+        minutes = match["minutes"] or match["hour_minutes"]
         if (match["unit"] == "分" and not match["half"] and not match["extra"]
                 and not minutes.isdecimal() and "." not in minutes
                 and not (total or _RANGE.fullmatch(before))):
@@ -175,18 +180,27 @@ def _duration_from_text(text: str, default: Fraction) -> Fraction:
         # In "第5秒至8秒", the second number is another position.
         # A list like "分别留2秒、3秒" extends the same local scope.
         connected = _RANGE.fullmatch(before) or (i and not before and match["negative"])
+        # Both amounts in 每隔一小时挑三秒 describe parts of the input.
+        if (local and text[:matches[i - 1].start()].rstrip().endswith(("每", "每隔"))
+                and re.fullmatch(r"只?(?:选取|保留|留|取|挑|剪|截取|选)", before)):
+            continue
         if local and (connected or (before == "、" and not _TOTAL_AFTER.search(after))
                       or re.fullmatch(r"(?:和|及|与|、)(?:开头|结尾|最?[前后]面?)", before)):
             continue
         local = bool(_LOCAL_BEFORE.search(before) or _LOCAL_AFTER.search(after)
+                     or (match["hours"] and not total and (
+                         before.endswith(("全景长", "视频长")) or re.match(r"^长?的?(?:360°?)?(?:全景|视频)", after)
+                     ))
                      or (not total and re.match(r"^的?(?:360°?)?全景视频", after))
                      or (_RANGE.fullmatch(after) and before.endswith(("选", "保留", "取", "从", "在"))))
         if local:
             continue
         if match["range_start"] or match["unit"] in ("分多钟", "分来钟"):
             raise FocusError(ambiguous)
-        seconds = match["seconds"] or match["extra"]
-        value = 60 * _amount(minutes) + _amount(seconds)
+        seconds = match["seconds"] or match["extra"] or match["hour_seconds"]
+        value = 3600 * _amount(match["hours"]) + 60 * _amount(minutes) + _amount(seconds)
+        if match["hour_unit"] == "个半小时":
+            value += 1800
         if match["half"]:
             value += 30
         elif seconds and match[0].endswith("半"):
