@@ -684,19 +684,38 @@ def probe_display_transform(path: Path, tools: FFmpegTools, index: int, *, timeo
     decode the entire source or mistake a discard packet for a timing anchor.
     """
     deadline = time.monotonic() + timeout_s
+    frame_fields = f"frame={_DISPLAY_FRAME_FIELDS}:frame_side_data={_DISPLAY_SIDE_FIELDS}"
+    first_packet = [
+        "-apply_cropping", "0", "-select_streams", str(index),
+        "-read_intervals", "%+#1", "-show_frames",
+    ]
     report = _ffprobe_json(tools, path, [
-        "-apply_cropping", "0", "-select_streams", str(index), "-read_intervals", "%+#1",
-        "-show_streams", "-show_frames",
+        *first_packet, "-show_streams",
         "-show_entries", "stream=index,codec_type,codec_name,width,height,coded_width,coded_height,"
                          "sample_aspect_ratio:stream_tags=rotate"
-                         f":stream_side_data={_DISPLAY_SIDE_FIELDS}"
-                         f":frame={_DISPLAY_FRAME_FIELDS}:frame_side_data={_DISPLAY_SIDE_FIELDS}",
+                         f":stream_side_data={_DISPLAY_SIDE_FIELDS}:{frame_fields}",
     ], timeout_s=timeout_s, cancel_event=cancel_event)
     streams = report.get("streams", [])
     if len(streams) != 1 or streams[0].get("index") != index or streams[0].get("codec_type") != "video":
         raise ProbeIncompleteError("cannot verify video display transform。未读全视频轨道的显示信息，请检查探测工具后重试")
     axes = _display_axes(streams[0])
     frames = report.get("frames", [])
+    if not frames:
+        # An MP4 edit can hide the initial keyframe as decoder preroll.
+        # Recover only its geometry, never its timestamps. The visible
+        # stream above and the packet scan still follow the edit list.
+        _check_probe_cancel(cancel_event)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProbeTimeoutError("source geometry probe timed out")
+        coded = _ffprobe_json(tools, path, [
+            "-ignore_editlist", "1", *first_packet, "-show_entries", frame_fields,
+        ], timeout_s=remaining, cancel_event=cancel_event)
+        frames = coded.get("frames", [])
+    if not frames or any(frame.get("stream_index") != index for frame in frames):
+        raise ProbeIncompleteError(
+            "cannot verify source frame geometry。未能从视频起始包确认画面，请使用开头可解码的全景"
+        )
     _check_coded_window(streams[0], frames, path=path, tools=tools, deadline=deadline, cancel_event=cancel_event)
     for frame in frames:
         frame_axes = _display_axes(frame)

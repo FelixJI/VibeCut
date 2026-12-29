@@ -110,16 +110,8 @@ def test_reopened_incompatible_source_never_reaches_proxy_or_render(tmp_path, to
     src = _remux(tools, stored, tmp_path / "rotated.mp4", "-display_rotation:v:0", "90")
     # Older projects kept only the encoded dimensions. Simulate that
     # source record without changing the file or its content fingerprint.
-    read = probe._ffprobe_json
-
-    def old_reader(*args, **kwargs):
-        data = read(*args, **kwargs)
-        data["streams"][0].pop("side_data_list")
-        data.pop("frames", None)
-        return data
-
     with monkeypatch.context() as old:
-        old.setattr(probe, "_ffprobe_json", old_reader)
+        old.setattr(probe, "probe_display_transform", lambda *args, **kwargs: False)
         source = probe_source(src, tools, declared_projection="equirect")
     plan = SequencePlan((_shot(source),), F(2), audio=False)
     cfg = StaticRenderConfig(out_width=160, out_height=90, preview=True, backend="cpu")
@@ -675,3 +667,48 @@ def test_side_data_type_distinguishes_unrelated_sei_from_an_unidentified_record(
     for name in (None, "", "  ", 0):
         with pytest.raises(probe.ProbeIncompleteError, match="incomplete display side data"):
             probe._display_axes({"side_data_list": [sei, {"side_data_type": name}]})
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("metadata,reason", [
+    (None, None),
+    ("crop_bottom=0:crop_top=6", "display crop"),
+    ("display_orientation=insert:flip=vertical", "frame-level display"),
+])
+def test_preroll_does_not_hide_the_coded_panorama(tools, tmp_path, metadata, reason):
+    # The first keyframe is needed to decode the other pictures but the
+    # edit list discards it. All three files report the same 628x314 view.
+    raw = make_marker_equirect(tools, tmp_path / "raw.mp4", width=628, height=314,
+                               fps=F(8), frames=12, yaw_deg=90, pitch_deg=0, span_deg=3)
+    src = tmp_path / "cut.mp4"
+    bsf = ["-bsf:v", "h264_metadata=" + metadata] if metadata else []
+    result = run_ffmpeg(tools, ["-ss", "0.125", "-i", str(raw), "-c", "copy", *bsf, str(src)])
+    assert result.returncode == 0, result.stderr
+    if reason:
+        with pytest.raises(UnsupportedSourceError, match=reason):
+            probe_source(src, tools, declared_projection="equirect")
+        return
+
+    source = probe_source(src, tools, declared_projection="equirect")
+    assert (source.video.width, source.video.height) == (628, 314)
+    assert source.video.first_frame_seconds() == source.timeline_origin == 0
+    assert (source.video.fps, source.video.nb_frames) == (F(8), 11)
+    proxy = ensure_proxy(source, tools, Cache(tmp_path / "cache"), width=628, height=314)
+    frames = decode_gray_frames(tools, proxy.path, 628, 314)
+    assert len(frames) == 11 and all(f[157 * 628 + 471] > 160 for f in frames)
+
+
+@requires_ffmpeg
+def test_no_picture_cannot_prove_a_coded_margin_is_padding(tools, tmp_path, monkeypatch):
+    path = make_marker_equirect(tools, tmp_path / "padded.mp4", width=628, height=314,
+                                fps=F(8), frames=12, yaw_deg=90, pitch_deg=0)
+    read = probe._ffprobe_json
+
+    def no_picture(*args, **kwargs):
+        report = read(*args, **kwargs)
+        report["frames"] = []
+        return report
+
+    monkeypatch.setattr(probe, "_ffprobe_json", no_picture)
+    with pytest.raises(probe.ProbeIncompleteError, match="source frame"):
+        probe_source(path, tools, declared_projection="equirect")
