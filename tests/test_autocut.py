@@ -30,6 +30,25 @@ def recommend(lm):
     ])})
 
 
+@pytest.mark.parametrize("launcher", ["vibecut", "uv run vibecut"])
+def test_help_examples_keep_launcher_without_changing_usage_errors(launcher, monkeypatch, capsys, tmp_path):
+    if launcher == "vibecut":
+        monkeypatch.delenv("UV", raising=False)
+    else:
+        monkeypatch.setenv("UV", "local-launcher-path")
+    with pytest.raises(SystemExit) as shown:
+        run("--help")
+    assert shown.value.code == 0
+    help_text = capsys.readouterr().out
+    assert any(line.strip().startswith(f"{launcher} autocut ") for line in help_text.splitlines())
+    assert "local-launcher-path" not in help_text
+
+    with pytest.raises(SystemExit) as invalid:
+        run("init", tmp_path / "trip", "--fps", "1/0")
+    assert invalid.value.code == 2
+    assert capsys.readouterr().err.startswith("usage: vibecut init ")
+
+
 @requires_ffmpeg
 def test_one_step_preview_reopens_reuses_and_reedits_without_a_model(tools, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("VIBECUT_FFMPEG", str(tools.ffmpeg))

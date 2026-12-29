@@ -89,7 +89,7 @@ def _build_parser() -> argparse.ArgumentParser:
     command = _cli_command()
     example = f'{command} autocut trip pano.mp4 draft.mp4 --projection equirect --focus "剪出12秒"'
     parser = argparse.ArgumentParser(
-        prog=command, usage="%(prog)s 命令 [选项]",
+        prog="vibecut", usage="%(prog)s 命令 [选项]",
         description="VibeCut 从长全景视频剪出平面短片\n\n"
                     "先启动本地视觉模型。以等距柱状全景为例，生成预览并查看版本\n"
                     f"  {example}\n"
