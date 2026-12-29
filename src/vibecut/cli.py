@@ -644,7 +644,7 @@ def _render_plan_locked(args, project, tools, plan):
     code = _record_result(project, result, job_id)
     if code == EXIT_OK and args.command == "autocut":
         print(f"预览版本  {job_id}")
-        project_arg = _example_path(project.path, "工程路径")
+        project_arg = _example_path(project.path, "PROJECT")
         command = _cli_command()
         print(f"查看镜头  {command} shots {project_arg} {job_id}")
         print(f"重剪预览  {command} recut {project_arg} {job_id} {_preview_target(args)}")
@@ -816,16 +816,21 @@ def _register_autocut_source(project, source, new_project):
     return registered
 
 
+def _can_print(text):
+    encoding = getattr(sys.stdout, "encoding", None)
+    return not encoding or text.encode(encoding, "replace").decode(encoding) == text
+
+
 def _example_path(path, placeholder):
     """Quote ordinary paths literally in both PowerShell and POSIX examples."""
     name = str(path.absolute())
-    if not name.isprintable() or any(mark in name for mark in "'‘’‚‛"):
+    if not name.isprintable() or any(mark in name for mark in "'‘’‚‛") or not _can_print(name):
         return placeholder
     return f"'{name}'"
 
 
 def _preview_target(args):
-    output = _example_path(args.output, "新文件.mp4")
+    output = _example_path(args.output, "PREVIEW.mp4")
     cpu = " --cpu" if args.cpu else ""
     return f"{output} --preview --unique-suffix{cpu}"
 
@@ -834,13 +839,17 @@ def _preview_analysis_locked(args, project, tools, payload, draft):
     if payload.get("plan_status") not in ("short", "complete"):
         print("没有可预览的选片。请检查分析记录、重点与请求预算，用新的输出名重试。", file=sys.stderr)
         return EXIT_RENDER
-    project_arg = _example_path(project.path, "工程路径")
-    draft_arg = _example_path(draft, "分析文件路径")
+    plan = _analysis_sequence(args, project, payload)
+    project_arg = _example_path(project.path, "PROJECT")
+    draft_arg = _example_path(draft, "ANALYSIS.json")
+    target = _preview_target(args)
+    if not all(arg.startswith("'") for arg in (project_arg, draft_arg, target)):
+        tip = "示例中的 PROJECT、ANALYSIS.json 和 PREVIEW.mp4 是占位符，请换成实际路径。"
+        print(tip if _can_print(tip) else "Replace PROJECT, ANALYSIS.json and PREVIEW.mp4 with the actual paths.")
     fps = " --source-fps" if args.source_fps else ""
     print("以下示例在预览目录生成新文件，重名时自动编号。")
     print(f"离线重试或换画幅  {_cli_command()} render-sequence {project_arg} {draft_arg} "
-          f"{_preview_target(args)} --from-analysis --aspect {args.aspect}{fps}", flush=True)
-    plan = _analysis_sequence(args, project, payload)
+          f"{target} --from-analysis --aspect {args.aspect}{fps}", flush=True)
     print(f"制作平面预览  {args.output}", flush=True)
     return _render_plan_locked(args, project, tools, plan)
 
@@ -855,6 +864,8 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     from vibecut.analysis.transport import validate_endpoint
     from vibecut.core.cache import Cache
 
+    if args.model is not None and not args.model.strip():
+        raise ValueError("--model 不能为空，请填写模型 ID 或省略此参数")
     try:
         validate_endpoint(args.endpoint)
     except AnalysisError as exc:
@@ -867,7 +878,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         print(f"error: --focus: {exc}", file=sys.stderr)
         return EXIT_USAGE
     config = AnalysisConfig(
-        endpoint=args.endpoint, model_id=args.model if args.model else DEFAULT_MODEL,
+        endpoint=args.endpoint, model_id=args.model if args.model is not None else DEFAULT_MODEL,
         samples=args.samples, max_model_requests=args.max_requests, model_timeout_s=args.timeout,
         max_images_per_request=args.images_per_request, total_model_budget_s=args.model_budget,
         allow_jit_load=args.allow_jit_load,

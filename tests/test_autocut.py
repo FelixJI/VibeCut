@@ -113,6 +113,20 @@ def test_one_step_preview_reopens_reuses_and_reedits_without_a_model(tools, tmp_
     assert len(center_pixels(tools, edited)) == 60 and draft.read_bytes() == automatic
 
 
+@pytest.mark.parametrize("command, model", [("autocut", ""), ("autocut", "  "), ("analyze", "")])
+def test_explicit_blank_model_never_uses_the_default(command, model, tmp_path, monkeypatch, capsys):
+    def unexpected():
+        pytest.fail("an invalid explicit model must stop before media work")
+
+    monkeypatch.setattr(cli, "_resolve_tools", unexpected)
+    args = [command, tmp_path / "project", tmp_path / "in.mp4"]
+    if command == "autocut":
+        args.append(tmp_path / "out.mp4")
+    assert run(*args, "--focus", "风景", f"--model={model}") == 2
+    assert "--model" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("case,exit_code", [
     ("source", 5), ("existing", 5), ("analysis", 5), ("type", 2),
     ("endpoint", 2), ("directory", 5), ("project", 5), ("ancestor", 5),
