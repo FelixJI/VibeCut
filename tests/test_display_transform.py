@@ -181,9 +181,46 @@ def test_frame_only_or_repeated_orientation_stops_before_editing(tmp_path, tools
         probe_source(src, tools, declared_projection="equirect")
 
 
+def _omit_matrix_values(tools, patch, *, level="frame", keep=""):
+    """Run real ffprobe, requesting only part of its display side data."""
+    argv = type(tools).ffprobe_argv
+
+    def limited(self, *args):
+        prefix = f"{level}_side_data=side_data_type,"
+        return argv(self, *(arg.replace(prefix + "displaymatrix,rotation,", prefix + keep)
+                            for arg in args))
+
+    patch.setattr(type(tools), "ffprobe_argv", limited)
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("where", ["stream", "frame", "angle-missing", "master"])
+def test_matrix_type_without_values_is_inconclusive(tools, tmp_path, monkeypatch, where):
+    from vibecut.analysis.errors import ExtractionError
+    from vibecut.analysis.extract import probe_asset_timing
+
+    raw = _marker(tools, tmp_path / "input.mp4", 90, 45)
+    path = tmp_path / "mirror.mp4"
+    if where == "stream":
+        _remux(tools, raw, path, "-display_vflip:v:0")
+        _omit_matrix_values(tools, monkeypatch, level="stream")
+    else:
+        result = run_ffmpeg(tools, ["-i", str(raw), "-c", "copy", "-bsf:v",
+                                    "h264_metadata=display_orientation=insert:flip=vertical", str(path)])
+        assert result.returncode == 0, result.stderr
+        _omit_matrix_values(tools, monkeypatch, keep="displaymatrix," if where == "angle-missing" else "")
+    if where == "master":
+        with pytest.raises(ExtractionError, match="incomplete display matrix") as exc:
+            probe_asset_timing(tools, path, expected_fps=F(2), expected_frames=2)
+        assert exc.value.stage == "asset-geometry"
+    else:
+        with pytest.raises(probe.ProbeError, match="incomplete display matrix"):
+            probe_source(path, tools, declared_projection="equirect")
+
+
 @requires_ffmpeg
 @pytest.mark.parametrize("audio,transform", [(False, "mirror"), (True, "mirror"), (False, "crop")])
-def test_transformed_cache_hit_fails_before_commit_and_can_retry(tools, tmp_path, audio, transform):
+def test_transformed_cache_hit_fails_before_commit_and_can_retry(tools, tmp_path, audio, transform, monkeypatch):
     from conftest import make_tone_audio, mux_av
 
     src = _marker(tools, tmp_path / "source.mp4", 90, 45)
@@ -211,6 +248,15 @@ def test_transformed_cache_hit_fails_before_commit_and_can_retry(tools, tmp_path
     meta, _ = cache.get(key)
     cache.put_atomic(key, meta=meta, payload_writer=lambda path: shutil.copyfile(bad, path))
     dest = tmp_path / "retry.mp4"
+    if transform == "mirror":
+        # Even the type alone identifies a transform. Missing values
+        # cannot prove corruption or justify eviction of this generation.
+        with monkeypatch.context() as limited:
+            _omit_matrix_values(tools, limited, keep="rotation," if audio else "")
+            attempt = preview(dest)
+        assert attempt.status == "failed" and "incomplete display matrix" in attempt.error
+        assert "cache-hit" in dict(attempt.events) and "cache-corrupt" not in dict(attempt.events)
+        assert not dest.exists() and cache.has(key)
     hit = preview(dest)
     assert hit.status == "failed" and "display" in hit.error
     events = [name for name, _ in hit.events]
@@ -405,7 +451,7 @@ def test_only_complete_zero_crop_is_a_noop():
     side = dict(side_data_type="Frame Cropping", crop_left=0, crop_right=0, crop_top=0, crop_bottom=0)
     assert probe._display_axes({"side_data_list": [side]}) is None
     del side["crop_bottom"]
-    with pytest.raises(UnsupportedSourceError, match="crop"):
+    with pytest.raises(probe.ProbeError, match="incomplete display crop"):
         probe._display_axes({"side_data_list": [side]})
 
 

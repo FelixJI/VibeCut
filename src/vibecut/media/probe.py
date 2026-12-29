@@ -626,15 +626,21 @@ def _display_axes(stream: dict[str, Any]) -> tuple[int, int] | None:
         raise UnsupportedSourceError("ambiguous display rotation tag")
     # A container clean aperture changes what v360 sees, even when both
     # the encoded and the cropped sizes have the expected aspect ratio.
-    sides = stream.get("side_data_list") or []
+    sides = stream.get("side_data_list", [])
+    if not isinstance(sides, list) or any(not isinstance(side, dict) for side in sides):
+        raise ProbeIncompleteError("incomplete display side data。请检查探测工具后重试")
     for side in sides:
         if side.get("side_data_type") == "Frame Cropping" or any(key in side for key in _CROP_FIELDS):
-            if any(type(side.get(key)) is not int or side[key] != 0 for key in _CROP_FIELDS):
+            if any(type(side.get(key)) is not int for key in _CROP_FIELDS):
+                raise ProbeIncompleteError("incomplete display crop。未读全裁切信息，请检查探测工具后重试")
+            if any(side[key] != 0 for key in _CROP_FIELDS):
                 raise UnsupportedSourceError(
                     "unsupported display crop: need all original pixels。请先导出不含显示裁切的完整画面"
                 )
-    matrices = [side for side in sides
-                if side.get("side_data_type") == "Display Matrix"
+    # Stream and frame side data use different names for the same matrix.
+    # Its presence alone is not proof of either identity or a bad file.
+    matrix_types = ("Display Matrix", "3x3 displaymatrix")
+    matrices = [side for side in sides if side.get("side_data_type") in matrix_types
                 or "displaymatrix" in side or "rotation" in side]
     if not matrices:
         return None
@@ -642,8 +648,10 @@ def _display_axes(stream: dict[str, Any]) -> tuple[int, int] | None:
         raise UnsupportedSourceError("conflicting display matrices")
     side = matrices[0]
     raw = side.get("displaymatrix")
-    if side.get("side_data_type") not in ("Display Matrix", "3x3 displaymatrix") or not isinstance(raw, str):
-        raise UnsupportedSourceError("missing display matrix")
+    incomplete = "incomplete display matrix。未读全方向信息，请检查探测工具后重试"
+    if (side.get("side_data_type") not in matrix_types or not isinstance(raw, str)
+            or type(side.get("rotation")) is not int):
+        raise ProbeIncompleteError(incomplete)
     try:
         rows = [line.split(":") for line in raw.strip().splitlines()]
         if [int(label) for label, _ in rows] != [0, 1, 2]:
@@ -652,9 +660,9 @@ def _display_axes(stream: dict[str, Any]) -> tuple[int, int] | None:
             [int(value) for value in values.split()] for _, values in rows
         ]
     except ValueError as exc:
-        raise UnsupportedSourceError("invalid display matrix") from exc
+        raise ProbeIncompleteError(incomplete) from exc
     if (any((b, u, c, v, tx, ty)) or w != 1 << 30 or abs(x) != 65536 or abs(y) != 65536
-            or side.get("rotation") not in ((0,) if x > 0 else (-180, 180))):
+            or side["rotation"] not in ((0,) if x > 0 else (-180, 180))):
         raise UnsupportedSourceError(
             "unsupported display transform: a 2:1 panorama must stay upright, mirrored or rotated 180 degrees"
         )
