@@ -147,6 +147,57 @@ def test_scene_repair_describes_the_same_images_without_selection_instructions(m
         lm.stop()
 
 
+def _escaped_reply(payload):
+    # Round-trip both JSON layers exactly as a service returning \u escapes.
+    return {"raw": json.dumps({"choices": [{"message": {"content": json.dumps(payload)}}]})}
+
+
+@pytest.mark.parametrize("field,value", [("scene", "天空\ud83c"), ("subjects", ["气球\udf88"])])
+def test_observe_repairs_unpaired_surrogate_before_caching(field, value):
+    lm = OfflineLM().start()
+    try:
+        client, meter = _client(lm)
+        meta = _observe_meta()
+        bad = observe_payload(list(meta))
+        bad["observations"][0][field] = value
+        good = observe_payload(list(meta), scene="蓝天🎈", subjects=["红色气球"])
+        lm.chat_script.extend([_escaped_reply(bad), _escaped_reply(good)])
+        obs, repairs = client.observe(_observe_images(), meta)
+        assert len(repairs) == meter.retry_count == 1
+        assert {o.img_id for o in obs} == set(meta)
+        assert all(o.scene == "蓝天🎈" and o.subjects == ("红色气球",) for o in obs)
+    finally:
+        lm.stop()
+
+
+def test_invalid_unicode_service_envelope_is_a_metered_api_error():
+    lm = OfflineLM().start()
+    try:
+        client, meter = _client(lm)
+        lm.chat_script.append({"raw": json.dumps({"choices": [{"message": {"content": "\ud83c"}}]})})
+        with pytest.raises(ModelAPIError) as exc:
+            client.observe(_observe_images(), _observe_meta())
+        assert exc.value.code == "bad-json"
+        assert meter.request_count == 1 and meter.retry_count == 0
+    finally:
+        lm.stop()
+
+
+def test_invalid_unicode_reason_does_not_discard_valid_selection():
+    windows, payload = _three_candidates()
+    lm = OfflineLM().start()
+    try:
+        client, meter = _client(lm)
+        items = [_item("c0001", "a", "气球\ud83c"), _item("c0002", "b", "气球🎈")]
+        lm.chat_script.append(_escaped_reply(select_payload(items)))
+        sels, repairs, dropped = client.select({"priority": "scenery"}, payload, windows)
+        assert [(s.candidate_id, s.reason) for s in sels] == [("c0002", "气球🎈")]
+        assert len(dropped) == 1 and dropped[0].startswith("c0001:")
+        assert not repairs and meter.request_count == 1
+    finally:
+        lm.stop()
+
+
 def test_observe_repair_retry_once_then_fail():
     lm = OfflineLM().start()
     try:

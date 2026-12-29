@@ -57,6 +57,11 @@ def sanitize_text(value: Any, *, max_len: int = MAX_REASON_LEN) -> str | None:
     s = value.strip()
     if not s or len(s) > max_len:
         return None
+    # JSON escapes may leave a lone surrogate that cannot be saved in UTF-8.
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
     low = s.lower()
     for marker in _URL_MARKERS:
         if marker in low:

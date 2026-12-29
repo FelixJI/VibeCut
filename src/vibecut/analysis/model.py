@@ -156,7 +156,10 @@ class ModelClient:
                 code, data = self.transport.post_json(path, payload, cancel_event=cancel_event, timeout_s=timeout)
             if cancel_event is not None and cancel_event.is_set():
                 raise ModelCancelledError(f"cancelled after {kind} response")
-            response_bytes = len(json.dumps(data, ensure_ascii=False).encode("utf-8")) if data is not None else 0
+            try:
+                response_bytes = len(json.dumps(data, ensure_ascii=False).encode("utf-8")) if data is not None else 0
+            except UnicodeEncodeError as exc:
+                raise ModelAPIError("invalid Unicode in model service response", code="bad-json") from exc
             status = f"http-{code}"
             if isinstance(data, dict) and isinstance(data.get("choices"), list) and data["choices"]:
                 choice = data["choices"][0]
