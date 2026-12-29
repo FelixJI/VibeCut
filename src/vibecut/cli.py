@@ -77,16 +77,24 @@ def _analysis_arguments(parser: argparse.ArgumentParser) -> None:
     budget.add_argument("--timeout", type=float, default=300.0, help="单次模型请求限时，默认 300 秒")
 
 
+def _cli_command() -> str:
+    """Keep examples runnable from the shell outside uv's project environment."""
+    import os
+
+    return "uv run vibecut" if os.environ.get("UV") else "vibecut"
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    example = 'vibecut autocut trip pano.mp4 draft.mp4 --projection equirect --focus "剪出12秒"'
+    command = _cli_command()
+    example = f'{command} autocut trip pano.mp4 draft.mp4 --projection equirect --focus "剪出12秒"'
     parser = argparse.ArgumentParser(
-        prog="vibecut", usage="%(prog)s 命令 [选项]",
+        prog=command, usage="%(prog)s 命令 [选项]",
         description="VibeCut 从长全景视频剪出平面短片\n\n"
                     "先启动本地视觉模型。以等距柱状全景为例，生成预览并查看版本\n"
                     f"  {example}\n"
-                    "  vibecut shots trip\n\n"
-                    "竖版预览加 --aspect 9:16。用 vibecut autocut --help 查看模型设置，"
-                    "用 vibecut recut --help 查看离线重剪方法。",
+                    f"  {command} shots trip\n\n"
+                    f"竖版预览加 --aspect 9:16。用 {command} autocut --help 查看模型设置，"
+                    f"用 {command} recut --help 查看离线重剪方法。",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"vibecut {__import__('vibecut').__version__}")
@@ -133,11 +141,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sequence.add_argument("--aspect", choices=["16:9", "9:16"], help="分析草稿输出画幅，默认 16:9")
     p_sequence.add_argument("--source-fps", action="store_true", help="分析草稿按原片帧率输出，保留工程设置")
     p_shots = sub.add_parser("shots", help="查看最近的镜头版本或指定版本逐镜头信息",
-                             epilog="示例  vibecut shots my-project 8d46f21a")
+                             epilog=f"示例  {command} shots my-project 8d46f21a")
     p_shots.add_argument("project", type=Path)
     p_shots.add_argument("job", nargs="?", help="完整任务编号或至少 8 位的唯一前缀")
     p_recut = sub.add_parser("recut", help="从已保存的镜头版本重剪或重新输出，无需模型",
-                             epilog="示例  vibecut recut my-project 8d46f21a edit.mp4 "
+                             epilog=f"示例  {command} recut my-project 8d46f21a edit.mp4 "
                                     "--keep 3 1 --trim 1 5 0 --preview")
     p_recut.add_argument("project", type=Path)
     p_recut.add_argument("job", help="shots 所列的完整任务编号或至少 8 位的唯一前缀")
@@ -149,7 +157,7 @@ def _build_parser() -> argparse.ArgumentParser:
         p_render.add_argument("output", type=Path, help="新 .mp4 文件，不覆盖已有成片")
         p_render.add_argument("--preview", action="store_true", help="same evaluator, 640x360 / 360x640")
         p_render.add_argument("--cpu", action="store_true", help="disable actual NVDEC/NVENC probes")
-        p_render.add_argument("--unique-suffix", action="store_true")
+        p_render.add_argument("--unique-suffix", action="store_true", help="重名时在文件名后自动加编号")
         p_render.add_argument("--timeout", type=float, default=600.0)
         p_render.add_argument("--accept-derived", action="store_true",
                               help="explicitly allow a director draft in a full render")
@@ -637,9 +645,9 @@ def _render_plan_locked(args, project, tools, plan):
     if code == EXIT_OK and args.command == "autocut":
         print(f"预览版本  {job_id}")
         project_arg = _example_path(project.path, "工程路径")
-        flags = " --cpu" if args.cpu else ""
-        print(f"查看镜头  vibecut shots {project_arg} {job_id}")
-        print(f"重剪预览  vibecut recut {project_arg} {job_id} 新文件.mp4 --preview{flags}")
+        command = _cli_command()
+        print(f"查看镜头  {command} shots {project_arg} {job_id}")
+        print(f"重剪预览  {command} recut {project_arg} {job_id} {_preview_target(args)}")
         print("请先看过预览，确认自动机位后再将 --preview 换成 --accept-derived 导出成片。")
     return code
 
@@ -816,15 +824,22 @@ def _example_path(path, placeholder):
     return f"'{name}'"
 
 
+def _preview_target(args):
+    output = _example_path(args.output, "新文件.mp4")
+    cpu = " --cpu" if args.cpu else ""
+    return f"{output} --preview --unique-suffix{cpu}"
+
+
 def _preview_analysis_locked(args, project, tools, payload, draft):
     if payload.get("plan_status") not in ("short", "complete"):
         print("没有可预览的选片。请检查分析记录、重点与请求预算，用新的输出名重试。", file=sys.stderr)
         return EXIT_RENDER
     project_arg = _example_path(project.path, "工程路径")
     draft_arg = _example_path(draft, "分析文件路径")
-    flags = (" --source-fps" if args.source_fps else "") + (" --cpu" if args.cpu else "")
-    print(f"离线重试或换画幅  vibecut render-sequence {project_arg} {draft_arg} 新文件.mp4 "
-          f"--from-analysis --preview --aspect {args.aspect}{flags}", flush=True)
+    fps = " --source-fps" if args.source_fps else ""
+    print("以下示例在预览目录生成新文件，重名时自动编号。")
+    print(f"离线重试或换画幅  {_cli_command()} render-sequence {project_arg} {draft_arg} "
+          f"{_preview_target(args)} --from-analysis --aspect {args.aspect}{fps}", flush=True)
     plan = _analysis_sequence(args, project, payload)
     print(f"制作平面预览  {args.output}", flush=True)
     return _render_plan_locked(args, project, tools, plan)
