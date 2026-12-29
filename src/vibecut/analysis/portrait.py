@@ -8,6 +8,7 @@ using one, check the source at both actual output sizes over the entire shot.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import replace
 
 from vibecut.analysis.views import ViewSpec
@@ -84,3 +85,56 @@ def side_proposal(view: ViewSpec, data: bytes, *, frames: int) -> CameraView | N
     square = replace(view, width=SIDE, height=SIDE)
     yaw, pitch = square.direction_at_px((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2)
     return CameraView(yaw, pitch, view.roll_deg, view.vfov_deg())
+
+
+def _uniform_field(data: bytes, frames: int) -> tuple[int, ...] | None:
+    """Check signalstats at every output tick after the renderer's fps filter."""
+    if not data.endswith(b"\n") or len(data) > 4096 * frames:
+        return None
+    prefix, *reports = data.split(b"frame:")
+    if prefix or len(reports) != frames:
+        return None
+    color = None
+    for tick, report in enumerate(reports):
+        try:
+            header, *rows = report.splitlines()
+            match = re.fullmatch(rb"(\d+)\s+pts:\s*(\d+)\s+pts_time:\s*\S+", header)
+            if not match or int(match[1]) != tick or int(match[2]) != tick:
+                return None
+            values = dict(row.split(b"=", 1) for row in rows)
+            if len(values) != len(rows):
+                return None
+            for bound in (b"MIN", b"MAX"):
+                levels = tuple(int(values[b"lavfi.signalstats." + plane + bound]) for plane in (b"Y", b"U", b"V"))
+                if color is None:
+                    color = levels
+                if levels != color:
+                    return None
+        except (KeyError, ValueError):
+            return None
+    return color
+
+
+def checked_side_proposal(view: ViewSpec, data: bytes, *, frames: int, depth: int,
+                          read: Callable[[int, int], bytes]) -> CameraView | None:
+    """Only move if the old crop is featureless at both delivery sizes.
+
+    The callback projects the *original* portrait at its native bit depth.
+    A dot can vanish when sampling either the preview or the larger output.
+    """
+    proposal = side_proposal(view, data, frames=frames)
+    if proposal is None or depth not in (8, 10):
+        return None
+    scale = 1 << (depth - 8)
+    color = _uniform_field(read(360, 640), frames)
+    if color is None:
+        return None
+    # Allow for rounding in the 8-bit proposal only. All actual-size
+    # samples must match one another exactly, including ten-bit chroma.
+    for plane, level in enumerate(color):
+        base = data[plane * _PLANE + _PLANE // 2 + SIDE // 2]
+        if not 0 <= level < (1 << depth) or abs(level - base * scale) >= scale:
+            return None
+    if _uniform_field(read(1080, 1920), frames) != color:
+        return None
+    return proposal

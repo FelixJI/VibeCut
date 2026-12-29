@@ -81,3 +81,58 @@ def test_reject_a_single_instant_or_a_different_crop_geometry():
     assert side_proposal(WEST, good, frames=1) is None
     square = ViewSpec("square", 0, 0, width=300, height=300)
     assert side_proposal(square, good * 3, frames=3) is None
+
+
+def _stats(frame, color=(16, 128, 128), *, peak=None):
+    rows = [f"frame:{frame}    pts:{frame}       pts_time:{frame / 25}"]
+    for plane, lo, hi in zip("YUV", color, peak or color):
+        rows.extend([f"lavfi.signalstats.{plane}MIN={lo}", f"lavfi.signalstats.{plane}MAX={hi}"])
+    return ("\n".join(rows) + "\n").encode("ascii")
+
+
+@pytest.mark.parametrize("depth", [8, 10])
+def test_matching_flat_fields_at_both_sizes_allow_the_suggestion(depth):
+    from vibecut.analysis.portrait import checked_side_proposal
+
+    sizes = []
+    data = image(RIGHT) * 3
+
+    def check(w, h):
+        sizes.append((w, h))
+        color = tuple(value << (depth - 8) for value in (16, 128, 128))
+        return b"".join(_stats(i, color) for i in range(3))
+
+    expected = side_proposal(WEST, data, frames=3)
+    assert checked_side_proposal(WEST, data, frames=3, depth=depth, read=check) == expected
+    assert expected is not None and sizes == [(360, 640), (1080, 1920)]
+    assert checked_side_proposal(WEST, image() * 3, frames=3, depth=depth,
+                                 read=lambda *args: pytest.fail("no proposal to verify")) is None
+
+
+@pytest.mark.parametrize("size", [(360, 640), (1080, 1920)])
+@pytest.mark.parametrize("middle", [
+    _stats(1, peak=(17, 128, 128)), _stats(1, peak=(16, 129, 128)),
+    _stats(1, peak=(16, 128, 129)), _stats(1, (16, 127, 128)),
+    b"", _stats(0), _stats(1) * 2, _stats(1).replace(b"pts:1", b"pts:3"),
+    _stats(1).replace(b"VMIN=128", b"VMIN=?"), _stats(1) + b"lavfi.signalstats.YMIN=16\n",
+    _stats(1).replace(b"YMAX=16", b"lost=16"),
+])
+def test_detail_or_incomplete_measurements_protect_the_old_view(size, middle):
+    from vibecut.analysis.portrait import checked_side_proposal
+
+    def check(w, h):
+        return _stats(0) + (middle if (w, h) == size else _stats(1)) + _stats(2)
+
+    assert checked_side_proposal(WEST, image(RIGHT) * 3, frames=3, depth=8, read=check) is None
+
+
+def test_veto_a_single_ten_bit_code_or_a_different_background():
+    from vibecut.analysis.portrait import checked_side_proposal
+
+    def decide(a, b):
+        def check(w, h):
+            return _stats(0, a) + _stats(1, a, peak=b)
+        return checked_side_proposal(WEST, image(LEFT) * 2, frames=2, depth=10, read=check)
+
+    assert decide((64, 512, 512), (64, 512, 513)) is None
+    assert decide((220, 512, 512), (220, 512, 512)) is None
