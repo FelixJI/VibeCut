@@ -106,7 +106,9 @@ def build_sequence_argv(sources, plan: SequencePlan, config, tmp_out: Path, dire
             args += ["-ss", str(seek)]
         if nvdec:
             args += ["-hwaccel", "cuda"]
-        args += ["-noautorotate", "-i", src.path]
+        # Match proxy, analysis and static export: apply the display
+        # transform to the whole sphere before flat-view projection.
+        args += ["-i", src.path]
         frames = int(clip.duration_rel * plan.project_fps)
         commands = directory / f"camera-{i}.txt"
         with commands.open("w", encoding="utf-8", newline="\n") as fh:
