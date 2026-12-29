@@ -774,7 +774,8 @@ def isinstance_output_exists(err: str) -> bool:
     return err.startswith("OutputExistsError")
 
 
-def _write_result_noclobber(out: Path, payload: dict, *, before_publish: Callable[[], None] | None = None) -> bool:
+def _write_result_noclobber(out: Path, payload: dict, *, before_publish: Callable[[], None] | None = None,
+                            check_output: Callable[[], None] | None = None) -> bool:
     """Publish a result JSON atomically without ever overwriting.
 
     Write to a unique temp file in the target directory, fsync it, then
@@ -787,8 +788,13 @@ def _write_result_noclobber(out: Path, payload: dict, *, before_publish: Callabl
     import tempfile
 
     from vibecut.core.output_paths import temporary_label
+    from vibecut.core.project import ProjectError
 
-    out.parent.mkdir(parents=True, exist_ok=True)
+    if check_output is None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        # Autocut already created the directory. Never silently recreate it.
+        check_output()
     fd, tmp_name = tempfile.mkstemp(prefix=f".{temporary_label(out)}.", suffix=".tmp", dir=str(out.parent))
     tmp = Path(tmp_name)
     try:
@@ -798,6 +804,8 @@ def _write_result_noclobber(out: Path, payload: dict, *, before_publish: Callabl
             os.fsync(fh.fileno())
         if before_publish is not None:
             before_publish()
+        if check_output is not None:
+            check_output()
         try:
             os.link(tmp, out)
             return True
@@ -805,8 +813,12 @@ def _write_result_noclobber(out: Path, payload: dict, *, before_publish: Callabl
             return False
     finally:
         try:
+            # The same spelling may refer to somebody else's temporary file
+            # after the directory was moved. Leave the old one for recovery.
+            if check_output is not None:
+                check_output()
             tmp.unlink(missing_ok=True)
-        except OSError as exc:
+        except (OSError, ProjectError) as exc:
             print(f"warning: could not remove temporary file {tmp}: {exc}", file=sys.stderr)
 
 
@@ -828,7 +840,7 @@ def _cmd_cast_candidates(args: argparse.Namespace) -> int:
 def _autocut_project(args):
     """Reject name collisions before creating a project or starting media work."""
     import os
-    from vibecut.core.output_paths import blocked_parent, location_key, output_name_error
+    from vibecut.core.output_paths import OutputDirectory, blocked_parent, location_key, output_name_error
     from vibecut.core.project import PROJECT_FILENAME, Project, ProjectError
 
     if not math.isfinite(args.render_timeout) or args.render_timeout <= 0:
@@ -847,11 +859,15 @@ def _autocut_project(args):
     for target in (args.project, args.output, draft):
         if issue := output_name_error(target):
             raise ProjectError(issue)
-    if os.path.lexists(args.output):
-        raise ProjectError(f"预览目标已存在，请更换文件名  {args.output}")
-    if os.path.lexists(draft):
-        raise ProjectError(f"分析记录已存在，请更换预览文件名  {draft}。"
-                           "如其中有有效选片，可用 render-sequence 的 --from-analysis --preview 继续。")
+
+    def check_names():
+        if os.path.lexists(args.output):
+            raise ProjectError(f"预览目标已存在，请更换文件名  {args.output}")
+        if os.path.lexists(draft):
+            raise ProjectError(f"分析记录已存在，请更换预览文件名  {draft}。"
+                               "如其中有有效选片，可用 render-sequence 的 --from-analysis --preview 继续。")
+
+    check_names()
     location = args.project
     input_location = location_key(args.input.resolve())
     if location_key(location.resolve()) == input_location:
@@ -872,7 +888,8 @@ def _autocut_project(args):
     record = path.resolve()
     if location_key(record) == input_location:
         raise ProjectError("原片不能用作工程文件")
-    directory = args.output.parent.resolve()
+    folder = OutputDirectory(args.output.parent)
+    directory = folder.resolved
     targets = (location_key(directory / args.output.name), location_key(directory / draft.name))
 
     def conflicts(other):
@@ -894,9 +911,18 @@ def _autocut_project(args):
         raise ProjectError("输出路径与工程锁冲突，请更换预览位置")
     if lock.is_file() and lock.samefile(args.input):
         raise ProjectError("原片与工程锁指向同一文件，请更换工程目录")
-    if any(conflicts(media.resolve()) for media in _project_media_paths(project)):
-        raise ProjectError("输出路径与已登记的工程素材冲突，请选择其他位置")
-    return project, draft, new_project
+
+    def check_output(*, before_analysis=False):
+        if not folder.unchanged():
+            raise ProjectError(f"预览目录已变动，请检查原位置后重试  {folder.requested}")
+        # After inference, a competing MP4 must not cost us a usable analysis.
+        if before_analysis:
+            check_names()
+        if any(conflicts(media.resolve()) for media in _project_media_paths(project)):
+            raise ProjectError("输出路径与已登记的工程素材冲突，请选择其他位置")
+
+    check_output()
+    return project, draft, new_project, check_output
 
 
 def _register_autocut_source(project, source, new_project, output_dir):
@@ -984,8 +1010,9 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         return EXIT_TOOLS
 
     autocut = args.command == "autocut"
+    check_output = None
     if autocut:
-        project, out, new_project = _autocut_project(args)
+        project, out, new_project, check_output = _autocut_project(args)
     else:
         out = args.out
         if out is not None and out.exists():
@@ -1002,7 +1029,10 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         if source is None:
             return code
         if autocut:
+            project.check_revision()
+            check_output(before_analysis=True)
             source = _register_autocut_source(project, source, new_project, args.output.parent)
+            check_output(before_analysis=True)
             print(f"工程  {project.path}  分析重点与候选镜头", flush=True)
         else:
             project.check_source_content(source)
@@ -1023,11 +1053,13 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
 
         project.check_revision()
         payload = result.to_json()
-        if out is not None and not _write_result_noclobber(out, payload, before_publish=project.check_revision):
+        if out is not None and not _write_result_noclobber(
+                out, payload, before_publish=project.check_revision, check_output=check_output):
             print(f"error: output already exists (never overwritten): {out}", file=sys.stderr)
             return EXIT_CONFLICT
 
         if autocut:
+            check_output()
             print(f"分析状态  {result.status}  记录  {out}", flush=True)
         if args.json:
             print(_stdout_json(payload, indent=1))
@@ -1039,6 +1071,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         if code != EXIT_OK:
             print("未生成预览。排除上述问题后请换一个新输出名重试。", file=sys.stderr)
             return code
+        check_output()
         return _preview_analysis_locked(args, project, tools, payload, out)
 
 

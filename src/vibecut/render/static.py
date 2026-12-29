@@ -31,7 +31,7 @@ from vibecut.core.cache import Cache, copy_file_checked, normalized_key, render_
 from vibecut.core.contracts import EditPlan, MediaSource
 from vibecut.core.sequence import SequencePlan
 from vibecut.core.geometry import v360_filter
-from vibecut.core.output_paths import blocked_parent, location_key, output_name_error, temporary_label
+from vibecut.core.output_paths import OutputDirectory, blocked_parent, location_key, output_name_error, temporary_label
 from vibecut.core.proc import run_bounded
 from vibecut.media.ffmpeg import FFmpegTools
 from vibecut.media.probe import (
@@ -163,12 +163,18 @@ def commit_artifact(tmp: Path, final: Path) -> Path:
     return final
 
 
-def _commit_unique(tmp: Path, requested: Path, reserved: set[Path], *,
+def _check_output_folder(folder: OutputDirectory) -> None:
+    if not folder.unchanged():
+        raise OutputExistsError(f"输出目录已变动，请检查后重试  {folder.requested}")
+
+
+def _commit_unique(tmp: Path, requested: Path, reserved: set[Path], *, folder: OutputDirectory,
                    cancel_event: Optional[threading.Event] = None) -> Optional[Path]:
     """Claim the first available name atomically. Return None on cancellation."""
     for cand in _unique_candidates(requested, reserved):
         if cancel_event is not None and cancel_event.is_set():
             return None
+        _check_output_folder(folder)
         try:
             return commit_artifact(tmp, cand)
         except OutputExistsError:
@@ -383,12 +389,19 @@ def render_static(
             return _fail(OutputExistsError(f"上级路径无法用作目录  {parent}"))
         # Never follow the last component. A link can arrive during analysis,
         # and numbered retries must stay next to the name the user supplied.
-        out_path = out_path.parent.resolve() / out_path.name
+        folder = OutputDirectory(out_path.parent)
+        out_path = folder.resolved / out_path.name
         media = set(protected_paths)
         media.update(Path(item.path) for item in (source.values() if dynamic else (source,)))
-        reserved = _reserved_outputs(out_path.parent, media)
-        if out_path in reserved:
-            return _fail(OutputExistsError("output path must differ from the source path。请避开已登记的工程素材"))
+
+        def check_destination():
+            _check_output_folder(folder)
+            protected = _reserved_outputs(out_path.parent, media)
+            if out_path in protected:
+                raise OutputExistsError("output path must differ from the source path。请避开已登记的工程素材")
+            return protected
+
+        reserved = check_destination()
     except (OSError, RuntimeError) as exc:
         return _fail(exc)
     if os.path.lexists(out_path):
@@ -412,7 +425,11 @@ def render_static(
     except OSError as exc:
         return _fail(ExportError(f"source unreadable: {exc}"))
     try:
+        reserved.update(check_destination())
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        _check_output_folder(folder)
+    except RuntimeError as exc:
+        return _fail(exc)
     except OSError as exc:
         return _fail(ExportError(f"output directory unavailable: {exc}"))
 
@@ -422,7 +439,8 @@ def render_static(
             if probe_display_transform(Path(item.path), tools, item.video.index,
                                        timeout_s=config.timeout_s, cancel_event=cancel_event):
                 transformed = True
-    except (OSError, ProbeError, UnsupportedSourceError) as exc:
+        reserved.update(check_destination())
+    except (OSError, ProbeError, UnsupportedSourceError, RuntimeError) as exc:
         return _fail(exc)
 
     if cancel_event is not None and cancel_event.is_set():
@@ -435,11 +453,14 @@ def render_static(
     # we never delete or overwrite a path we did not create ourselves.
     tmp_out = out_path.with_name(f".{temporary_label(out_path)}.tmp-{job_id}.partial")
     try:
+        _check_output_folder(folder)
         fd = os.open(tmp_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(fd)
+    except RuntimeError as exc:
+        return _fail(exc)
     except OSError as exc:
         return _fail(ExportError(f"cannot exclusively create temp artifact: {exc}"))
-    command_dir = None
+    command_dir = camera_folder = None
     final = None
     try:
         # Output validation and cache diagnostics share the same job controls.
@@ -544,21 +565,35 @@ def render_static(
             events.append(("backend", "cached-preview remux=cpu-copy; no projection/encoding"))
         elif dynamic:
             from vibecut.render.dynamic import build_sequence_argv, probe_backends
-            command_dir = tempfile.TemporaryDirectory(prefix=".vibecut-camera-", dir=out_path.parent)
+            _check_output_folder(folder)
+            # A finalizer must not recursively clean a different directory
+            # that took over this pathname during a lengthy encode.
+            command_dir = tempfile.TemporaryDirectory(prefix=".vibecut-camera-", dir=out_path.parent, delete=False)
+            camera_folder = OutputDirectory(Path(command_dir.name))
             if config.backend == "auto":
                 nvdec, nvenc, backend_events = probe_backends(tools, Path(command_dir.name), config.timeout_s, cancel_event)
                 events.extend(backend_events)
+                _check_output_folder(camera_folder)
             events.append(("backend", f"decode={'nvdec' if nvdec else 'cpu'} projection=cpu-v360 encode={'nvenc' if nvenc else 'libx264'}"))
             argv = tools.ffmpeg_argv(*build_sequence_argv(sources, plan, config, tmp_out, Path(command_dir.name), nvdec=nvdec, nvenc=nvenc, cancel_event=cancel_event))
         else:
             argv = tools.ffmpeg_argv(*build_ffmpeg_argv(source, plan, config, tmp_out))
 
         # 3-4. run and wait for the REAL process exit
-        res = tools.run(argv, timeout_s=config.timeout_s, cancel_event=cancel_event)
+        def run_encoder(command):
+            _check_output_folder(folder)
+            if camera_folder is not None:
+                _check_output_folder(camera_folder)
+            result = tools.run(command, timeout_s=config.timeout_s, cancel_event=cancel_event)
+            _check_output_folder(folder)
+            return result
+
+        res = run_encoder(argv)
         if dynamic and (nvdec or nvenc) and not res.cancelled and not res.timed_out and (res.returncode != 0 or res.stderr_tail.strip()):
             events.append(("cpu-fallback", res.stderr_tail.decode("utf-8", "replace")[:1200]))
+            _check_output_folder(camera_folder)
             argv = tools.ffmpeg_argv(*build_sequence_argv(sources, plan, config, tmp_out, Path(command_dir.name), cancel_event=cancel_event))
-            res = tools.run(argv, timeout_s=config.timeout_s, cancel_event=cancel_event)
+            res = run_encoder(argv)
             events.append(("backend", "decode=cpu projection=cpu-v360 encode=libx264"))
         if res.cancelled:
             events.append(("cancelled", f"duration={res.duration_s:.2f}s"))
@@ -627,8 +662,9 @@ def render_static(
 
         # 7. Commit the validated file without replacing another job's output.
         try:
-            final = (_commit_unique(tmp_out, out_path, reserved, cancel_event=cancel_event) if on_exists == "unique"
-                     else commit_artifact(tmp_out, out_path))
+            reserved.update(check_destination())
+            final = (_commit_unique(tmp_out, out_path, reserved, folder=folder, cancel_event=cancel_event)
+                     if on_exists == "unique" else commit_artifact(tmp_out, out_path))
         except (OutputExistsError, ExportError) as exc:
             if cached_payload is not None:
                 events.append(("cache-kept", "cached preview validated and decoded; commit failed on the output side"))
@@ -664,9 +700,10 @@ def render_static(
     except Exception as exc:
         return _fail(exc)
     finally:
-        if final is None:
+        if final is None and folder.unchanged():
             _remove_temp_artifact(tmp_out)
-        if command_dir is not None:
+        if (command_dir is not None and camera_folder is not None
+                and folder.unchanged() and camera_folder.unchanged()):
             try:
                 command_dir.cleanup()
             except OSError as exc:

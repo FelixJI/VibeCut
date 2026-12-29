@@ -450,16 +450,177 @@ def test_windows_output_alias_cannot_occupy_missing_original(tmp_path, monkeypat
         assert not away.exists() and project.path.read_bytes() == before
 
 
-def _dangling_directory_link(link, target):
-    target.mkdir()
+@pytest.mark.parametrize("sidecar", [False, True])
+def test_autocut_rechecks_names_before_sending_images(tmp_path, monkeypatch, sidecar):
+    from dataclasses import replace
+    from test_contracts import make_source
+    from vibecut.analysis import service
+
+    root = tmp_path / "project"
+    src = tmp_path / "in.mp4"
+    src.write_bytes(b"input")
+    out = tmp_path / "draft.mp4"
+    other = out.with_suffix(".analysis.json") if sidecar else out
+
+    def probe(*args):
+        other.write_bytes(b"another job")
+        return replace(make_source(), path=str(src)), 0
+
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    monkeypatch.setattr(cli, "_probe_or_exit", probe)
+    monkeypatch.setattr(service, "analyze", lambda *a, **kw: pytest.fail("started despite a known conflict"))
+    assert run("autocut", root, src, out, "--focus", "风景") == 5
+    assert other.read_bytes() == b"another job" and not (root / PROJECT_FILENAME).exists()
+
+
+def _directory_link(link, target):
     if os.name == "nt":
         # Exercise real junctions without requiring symbolic-link privileges.
         import _winapi
         _winapi.CreateJunction(str(target), str(link))
     else:
         link.symlink_to(target, target_is_directory=True)
+
+
+def _dangling_directory_link(link, target):
+    target.mkdir()
+    _directory_link(link, target)
     target.rename(link.with_name(link.name + ".moved"))
     assert os.path.lexists(link) and not link.exists()
+
+
+@pytest.mark.parametrize("stage", ["probe", "analysis", "publish", "temporary", "preview"])
+def test_redirected_output_folder_cannot_block_restoring_a_source(tmp_path, monkeypatch, stage):
+    from dataclasses import replace
+    from test_contracts import make_source
+    from vibecut.analysis import service
+    from vibecut.analysis.plan import AnalysisResult, MeteringReport
+
+    src = tmp_path / "in.mp4"
+    src.write_bytes(b"input")
+    source = replace(make_source(), path=str(src))
+    dest = tmp_path / "export"
+    dest.mkdir()
+    moved = tmp_path / "export-old"
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    folder = dest / "new" if stage == "probe" else dest
+    out = folder / "draft.mp4"
+    reserved = archive / ("new" if stage == "probe" else "draft.analysis.json")
+    project = Project.create(tmp_path / "project")
+    project.add_source(replace(make_source(), path=str(reserved / "original.mp4"),
+                               source_id="v1:" + "cd" * 8, content_fingerprint="cd" * 32))
+    project.save()
+
+    def redirect(when):
+        if when == stage:
+            dest.rename(moved)
+            _directory_link(dest, archive)
+
+    def probe(*args):
+        redirect("probe")
+        return source, 0
+
+    def analyze(*args, **kwargs):
+        assert stage != "probe", "started analysis after the folder changed"
+        redirect("analysis")
+        return AnalysisResult(status="failed", plan_status=None, source_id=source.source_id, asset_id="proxy",
+                              focus={}, plan=None, candidates=(), observations=(), model_info=None,
+                              diagnostics=(), metering=MeteringReport())
+
+    publish = cli._write_result_noclobber
+
+    def race(*args, **kwargs):
+        redirect("publish")
+        saved = publish(*args, **kwargs)
+        redirect("preview")
+        return saved
+
+    check = Project.check_revision
+
+    def before_commit(self):
+        check(self)
+        if stage == "temporary" and (files := list(dest.glob("*.tmp"))):
+            redirect("temporary")
+            (archive / files[0].name).write_bytes(b"other work")
+
+    monkeypatch.setattr(Project, "check_revision", before_commit)
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    monkeypatch.setattr(cli, "_probe_or_exit", probe)
+    monkeypatch.setattr(service, "analyze", analyze)
+    monkeypatch.setattr(cli, "_write_result_noclobber", race)
+    assert run("autocut", project.path, src, out, "--focus", "风景") == 5
+    assert dest.samefile(archive)
+    if stage == "temporary":
+        assert [p.read_bytes() for p in archive.iterdir()] == [b"other work"]
+    else:
+        assert not list(archive.iterdir())
+    assert not Project.load(project.path).jobs
+    assert (moved / "draft.analysis.json").exists() == (stage == "preview")
+    reserved.mkdir()
+    (reserved / "original.mp4").write_bytes(b"restored")
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("stage", ["source", "encode", "commit"])
+def test_recut_rechecks_output_directory_before_registration_and_commit(tmp_path, tools, monkeypatch, stage):
+    from test_sequence import sequence
+    from vibecut.media.probe import probe_source
+    from vibecut.render import dynamic, static
+
+    src = make_marker_equirect(tools, tmp_path / "in.mp4", yaw_deg=0, pitch_deg=0, frames=15)
+    active = probe_source(src, tools, declared_projection="equirect")
+    project = Project.create(tmp_path / "project")
+    project.add_source(active)
+    project.sequences["original"] = sequence(active, audio=False)
+    project.save()
+    dest = tmp_path / "export"
+    dest.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    out = (dest / "new" if stage == "source" else dest) / "preview.mp4"
+    fingerprint = static.content_fingerprint
+
+    def swap(when):
+        if when != stage or (tmp_path / "moved").exists():
+            return
+        if when == "source":
+            dest.rename(tmp_path / "moved")
+            _directory_link(dest, other)
+            return
+        # A replacement folder at the same path is not ours either.
+        temporary, = dest.glob("*.partial")
+        camera, = dest.glob(".vibecut-camera-*")
+        dest.rename(tmp_path / "moved")
+        dest.mkdir()
+        temporary.write_bytes(b"other work")
+        camera.mkdir()
+        (camera / "keep").write_bytes(b"other settings")
+
+    def move(*args, **kwargs):
+        result = fingerprint(*args, **kwargs)
+        swap("commit" if list(dest.glob("*.partial")) else "source")
+        return result
+
+    build = dynamic.build_sequence_argv
+
+    def prepare(*args, **kwargs):
+        result = build(*args, **kwargs)
+        swap("encode")
+        return result
+
+    monkeypatch.setattr(dynamic, "build_sequence_argv", prepare)
+    monkeypatch.setattr(static, "content_fingerprint", move)
+    monkeypatch.setattr(cli, "_resolve_tools", lambda: tools)
+    assert run("recut", project.path, "original", out, "--preview", "--cpu", "--unique-suffix") == 5
+    assert not out.exists() and not list(other.iterdir())
+    saved = Project.load(project.path)
+    if stage != "source":
+        assert saved.jobs[-1].status == "failed"
+        assert [p.read_bytes() for p in dest.glob("*.partial")] == [b"other work"]
+        assert [p.read_bytes() for p in dest.glob("*/keep")] == [b"other settings"]
+    else:
+        assert not saved.jobs and list(saved.sequences) == ["original"]
 
 
 @pytest.mark.parametrize("case", ["output", "analysis", "parent", "record", "lock"])

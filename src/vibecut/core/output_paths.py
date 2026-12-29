@@ -48,6 +48,30 @@ def blocked_parent(path: Path) -> Path | None:
     return None
 
 
+class OutputDirectory:
+    """Remember where the requested folder led before long media operations."""
+
+    def __init__(self, requested: Path):
+        self.requested = requested
+        self.resolved = requested.resolve()
+        self._original = self.resolved.stat() if self.resolved.is_dir() else None
+
+    def unchanged(self) -> bool:
+        try:
+            if self.requested.resolve() != self.resolved:
+                return False
+            # An initially missing directory is created after source checks.
+            # Once present, even a replacement at the same name is a conflict.
+            if self._original is None:
+                if not self.resolved.is_dir():
+                    return not os.path.lexists(self.resolved)
+                self._original = self.resolved.stat()
+                return True
+            return os.path.samestat(self._original, self.resolved.stat())
+        except (OSError, RuntimeError):
+            return False
+
+
 def location_key(resolved: PurePath) -> PurePath:
     """Compare already resolved paths. Never use this key as a write target."""
     if not isinstance(resolved, PureWindowsPath):
