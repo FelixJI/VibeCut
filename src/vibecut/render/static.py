@@ -31,6 +31,7 @@ from vibecut.core.cache import Cache, copy_file_checked, normalized_key, render_
 from vibecut.core.contracts import EditPlan, MediaSource
 from vibecut.core.sequence import SequencePlan
 from vibecut.core.geometry import v360_filter
+from vibecut.core.output_paths import location_key, output_name_error
 from vibecut.core.proc import run_bounded
 from vibecut.media.ffmpeg import FFmpegTools
 from vibecut.media.probe import (
@@ -107,12 +108,13 @@ _MAX_UNIQUE_SUFFIX = 999  # the requested name plus stem-1 .. stem-999
 def _reserved_outputs(directory: Path, media: set[Path]) -> set[Path]:
     """Keep missing files and the first directory leading to each file free."""
     reserved = set()
+    parent = location_key(directory)
     for item in media:
-        path = item.resolve()
-        if directory.is_relative_to(path):
+        path = location_key(item.resolve())
+        if parent.is_relative_to(path):
             raise OutputExistsError(f"输出目录占用了工程素材路径，请更换位置  {path}")
-        if path.is_relative_to(directory):
-            reserved.add(directory / path.relative_to(directory).parts[0])
+        if path.is_relative_to(parent):
+            reserved.add(directory / path.relative_to(parent).parts[0])
     return reserved
 
 
@@ -374,6 +376,8 @@ def render_static(
     # Reserve even inactive media before reading a potentially long source.
     # All numbered attempts stay in this same directory under the project lock.
     try:
+        if issue := output_name_error(Path(out_path)):
+            return _fail(OutputExistsError(issue))
         out_path = Path(out_path).resolve()
         media = set(protected_paths)
         media.update(Path(item.path) for item in (source.values() if dynamic else (source,)))

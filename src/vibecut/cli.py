@@ -825,6 +825,7 @@ def _cmd_cast_candidates(args: argparse.Namespace) -> int:
 
 def _autocut_project(args):
     """Reject name collisions before creating a project or starting media work."""
+    from vibecut.core.output_paths import location_key, output_name_error
     from vibecut.core.project import PROJECT_FILENAME, Project, ProjectError
 
     if not math.isfinite(args.render_timeout) or args.render_timeout <= 0:
@@ -833,6 +834,12 @@ def _autocut_project(args):
         raise ValueError("请为预览指定新的 .mp4 文件")
     if not args.input.is_file():
         raise ValueError("找不到全景原片")
+    if issue := output_name_error(args.output):
+        raise ProjectError(issue)
+    # Do not let mkdir(parents=True) create an unused directory before
+    # a ".." component that was absent from the collision checks.
+    if ".." in args.output.parts:
+        args.output = args.output.parent.resolve() / args.output.name
     draft = args.output.with_suffix(".analysis.json")
     if args.output.exists() or args.output.is_symlink():
         raise ProjectError(f"预览目标已存在，请更换文件名  {args.output}")
@@ -860,11 +867,12 @@ def _autocut_project(args):
                 break
             if parent.exists() or parent.is_symlink():
                 raise ProjectError(f"上级路径无法用作目录  {parent}")
-    targets = (args.output.resolve(), draft.resolve())
+    targets = (location_key(args.output.resolve()), location_key(draft.resolve()))
 
     def conflicts(other):
         # A file cannot later be restored where we have made a directory
         # (or where we have taken the name of its parent directory).
+        other = location_key(other)
         return any(other.is_relative_to(t) or t.is_relative_to(other) for t in targets)
 
     if conflicts(record):

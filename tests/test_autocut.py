@@ -1,5 +1,6 @@
 """From one local focus request to an editable preview and offline recovery."""
 import json
+import os
 from fractions import Fraction as F
 
 import pytest
@@ -331,6 +332,60 @@ def test_project_lock_conflicts_do_not_start_media_work(tmp_path, monkeypatch, c
     assert not out.exists() and not out.with_suffix(".analysis.json").exists()
     if case == "destination_parent":
         assert not saved.lock_path.exists()
+
+
+def test_output_location_rules_keep_legal_names_across_platforms():
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    from vibecut.core.output_paths import location_key, output_name_error
+
+    for plain, extended in ((r"D:\trip", r"\\?\D:\trip"),
+                            (r"\\server\share\trip", r"\\?\UNC\server\share\trip")):
+        normal = PureWindowsPath(plain, "原片.mp4")
+        alias = PureWindowsPath(extended, "原片.mp4")
+        assert not output_name_error(alias)
+        assert location_key(alias) == location_key(normal)
+        assert not output_name_error(normal.parent / ".." / "备选 v2.1" / ".draft.mp4")
+        assert output_name_error(normal / "clip.mp4:preview.mp4")
+    unix = PurePosixPath("/mnt/trip/scene. /take:2.mp4")
+    assert not output_name_error(unix)
+    assert location_key(unix) == unix and location_key(unix) != PurePosixPath("/mnt/trip/scene/take:2.mp4")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory creation aliases")
+@pytest.mark.parametrize("command", ["autocut", "recut"])
+def test_windows_output_alias_cannot_occupy_missing_original(tmp_path, monkeypatch, command):
+    from dataclasses import replace
+    from pathlib import Path
+    from test_contracts import make_source
+    from test_sequence import sequence
+    from vibecut.render import static
+
+    source = tmp_path / "pano.mp4"
+    source.write_bytes(b"active")
+    away = tmp_path / "away.mp4"
+    project = Project.create(tmp_path / "saved")
+    active = replace(make_source(), path=str(source))
+    project.add_source(active)
+    project.add_source(replace(make_source(), source_id="v1:" + "cd" * 8,
+                               content_fingerprint="cd" * 32, path=str(away)))
+    project.sequences["original"] = sequence(active, audio=False)
+    project.save()
+    before = project.path.read_bytes()
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("started media work despite a directory alias")
+
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    monkeypatch.setattr(cli, "_probe_or_exit", unexpected_read)
+    monkeypatch.setattr(static, "content_fingerprint", unexpected_read)
+    for directory in (tmp_path / "away.mp4.", tmp_path / "away.mp4 ", Path("\\\\?\\" + str(away))):
+        destination = directory / "new" / "preview.mp4"
+        if command == "autocut":
+            assert run(command, project.path, source, destination, "--focus", "风景") == 5
+        else:
+            assert run(command, project.path, "original", destination, "--preview", "--unique-suffix") == 5
+        assert not away.exists() and project.path.read_bytes() == before
 
 
 @pytest.mark.parametrize("conflict", ["same", "child", "parent", "analysis"])
