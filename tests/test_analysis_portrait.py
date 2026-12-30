@@ -173,6 +173,22 @@ def test_edge_motion_can_widen_without_losing_the_original_view(direction, pitch
             assert .05 <= px / new.width <= .95 and .05 <= py / new.height <= .95
 
 
+def test_motion_preview_cache_payload_survives_project_reload():
+    import json
+
+    from vibecut.analysis.portrait import motion_proposal
+    from vibecut.core.contracts import CameraView
+
+    data = b"".join(_drift(i) for i in range(16))
+    view = motion_proposal(WEST, data, frames=16)
+    assert view is not None
+    saved = json.dumps(view.to_json(), sort_keys=True)
+    reopened = CameraView.from_json(json.loads(saved))
+    # The render cache consumes JSON. Numeric equality can hide a change
+    # from an integer to a float that forces a second render on first use.
+    assert json.dumps(reopened.to_json(), sort_keys=True) == saved
+
+
 def test_motion_is_not_a_license_to_follow_flashes_or_guess_a_subject():
     from vibecut.analysis.portrait import motion_proposal
 

@@ -223,7 +223,7 @@ def _wider_portrait(view: ViewSpec, side: int) -> CameraView | None:
         else:
             needed = 2 * math.degrees(math.atan(slope))
             if needed < limit:
-                best = CameraView(yaw, pitch, 0, needed)
+                best = CameraView(yaw, pitch, 0.0, needed)
                 limit = needed
     return best
 
