@@ -8,6 +8,7 @@ import time
 
 from vibecut.core.geometry import v360_args
 from vibecut.core.sequence import SequencePlan
+from vibecut.media.ffmpeg import complete_diagnostics
 
 
 def _filter_path(path: Path) -> str:
@@ -26,11 +27,15 @@ def probe_backends(tools, directory, timeout_s, cancel_event):
 
     def attempt(name, args):
         r = tools.run(tools.ffmpeg_argv(*args), timeout_s=min(timeout_s, 15), cancel_event=cancel_event)
-        ok = r.returncode == 0 and not (r.cancelled or r.timed_out or r.stderr_tail.strip())
-        runs.append((name, f"{'available' if ok else 'unavailable'} seconds={r.duration_s:.4f} "
-                     + r.stderr_tail.decode('utf-8', 'replace').strip()[-400:]))
         if r.cancelled:
             raise ArtifactProcessError("capability probe cancelled")
+        if not complete_diagnostics(r):
+            if r.timed_out:
+                raise ArtifactProcessError(f"{name} timed out")
+            raise ArtifactProcessError(f"incomplete {name} diagnostics。未读全编码能力探测结果，请重试")
+        ok = r.returncode == 0 and not (r.timed_out or r.stderr_tail.strip())
+        runs.append((name, f"{'available' if ok else 'unavailable'} seconds={r.duration_s:.4f} "
+                     + r.stderr_tail.decode('utf-8', 'replace').strip()[-400:]))
         return ok
 
     if not attempt("cpu-seed", ["-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=0.1", "-c:v", "libx264", "-y", str(seed)]):
