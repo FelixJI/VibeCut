@@ -945,7 +945,7 @@ def test_edit_list_preroll_is_not_display_duration(tools, tmp_path, offset):
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("entry", ["render", "proxy"])
+@pytest.mark.parametrize("entry", ["probe", "render", "proxy"])
 def test_corrupt_packet_never_becomes_success(tools, tmp_path, entry):
     src = tmp_path / "corrupt-packet.mp4"
     result = run_ffmpeg(tools, [
@@ -961,7 +961,12 @@ def test_corrupt_packet_never_becomes_success(tools, tmp_path, entry):
     packet = json.loads(packets.stdout)["packets"][20]
     data = bytearray(src.read_bytes())
     start, size = int(packet["pos"]), int(packet["size"])
-    data[start:start + size] = bytes(size)
+    # Destroy the packet length to exercise the packet reader. For render
+    # and proxy, keep the NAL framing and slice header readable so the
+    # damaged picture still reaches the decoder on a full pass.
+    keep = 0 if entry == "probe" else 16
+    assert size > keep
+    data[start + keep:start + size] = bytes(size - keep)
     src.write_bytes(data)
     # Prove corruption from error-level stderr, not the exit code: rc for
     # recoverable decode errors is version-dependent (6.1.1 rc=0, 9.0.2 non-zero).
@@ -969,8 +974,14 @@ def test_corrupt_packet_never_becomes_success(tools, tmp_path, entry):
     diag = rejected.stderr.decode("utf-8", "replace").strip()
     assert rejected.returncode != 0 or diag, \
         "fixture must exhibit a real decode error (non-zero exit or error-level stderr)"
-    source = probe_source(src, tools, declared_projection="equirect")
     before = src.read_bytes()
+    if entry == "probe":
+        with pytest.raises(ProbeError):
+            probe_source(src, tools, declared_projection="equirect")
+        assert src.read_bytes() == before
+        return
+    source = probe_source(src, tools, declared_projection="equirect")
+    assert source.video.nb_frames == 60
     existing = tmp_path / "existing.mp4"
     existing.write_bytes(b"previous valid artifact")
     cache = Cache(tmp_path / "cache")
