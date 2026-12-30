@@ -11,7 +11,7 @@ import sys
 import threading
 from fractions import Fraction
 from pathlib import Path
-from shutil import copyfile
+from shutil import copy2, copyfile
 
 import pytest
 from conftest import make_luma_step_video, requires_ffmpeg
@@ -307,11 +307,13 @@ def test_missed_view_reuses_observations_but_not_empty_selection(luma_source, lm
     fill_observe_script(lm, 3)
     for request in lm.chat_script:
         for o in request["content"]["observations"]:
+            o["person_framing"] = "unknown"
             o["quality"] = "acceptable" if o["img_id"] == image else "poor"
     lm.chat_script.append({"content": {"selections": []}})
     control = plan_sampling(Fraction(3), samples=3, verified_fps=Fraction(30))
     args = (luma_source, asset, tools, cache, config)
     old = analyze(*args, focus, transport=transport, sampling_plan=control)
+    assert "edge_windows_miss" not in old.metering.cache
     assert old.plan_status == "empty" and len(lm.chat_calls) == 7
     assert not any(c.view_id == view.view_id and c.end_rel > control.times[-1] for c in old.candidates)
     assert len(old.candidates) < config.max_candidates
@@ -334,10 +336,64 @@ def test_missed_view_reuses_observations_but_not_empty_selection(luma_source, lm
     hot = analyze(*args, focus, transport=transport)
     assert hot.plan == new.plan and hot.metering.cache["selection"] == "hit"
     assert hot.metering.request_count == 0 and len(lm.chat_calls) == 8
-    # A legacy person batch without framing does not gain scenery candidates.
-    lm.chat_script.append({"content": {"selections": []}})
+    # A batch with no clear person does not gain scenery candidates.
     people = analyze(*args, parse_focus("人物优先"), transport=transport)
+    assert "edge_windows_miss" not in people.metering.cache
     assert people.candidates == old.candidates and people.plan_status == "empty"
+
+
+@requires_ffmpeg
+def test_clear_shot_edges_reuse_observations_but_refresh_selection(lm, tools, tmp_path, monkeypatch):
+    from conftest import _encode_gray_video
+    from vibecut.analysis import edges
+    from vibecut.media.probe import probe_source
+    from vibecut.media.proxy import ensure_proxy
+
+    # Last sample at 12 s, but a four-second shot centred on it
+    # would open with a second of black. Detail persists until EOF.
+    stripes = (bytes(16) + bytes([235]) * 16) * 10 * 160
+    frames = [bytes(len(stripes))] * 44 + [stripes] * 20
+    raw = _encode_gray_video(tools, tmp_path / "late.mp4", frames, 320, 160, Fraction(4))
+    source = probe_source(raw, tools, declared_projection="equirect")
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(source, tools, cache)
+    config = _config(samples=2, max_model_requests=6)
+    args = (source, asset, tools, cache, config, parse_focus("风景优先，剪出4秒"))
+    transport = LoopbackTransport(lm.base_url)
+    image = f"s01.{_views()[6].view_id}"
+    fill_observe_script(lm, 2)
+    for request in lm.chat_script:
+        for item in request["content"]["observations"]:
+            item["quality"] = "good" if item["img_id"] == image else "poor"
+
+    # Simulate the previous release, including its cached empty selection.
+    lm.chat_script.append({"content": {"selections": []}})
+    with monkeypatch.context() as patch:
+        patch.setattr(edges, "refine_edges", lambda added, *args, **kwargs: added)
+        old = analyze(*args, transport=transport)
+    assert old.plan_status == "empty"
+    before = old.candidates[-1]
+    assert (before.start_rel, before.end_rel) == (10, 14)
+
+    lm.chat_script.append({"content": select_payload([
+        dict(candidate_id=before.candidate_id, img_ids=[image], relevance=0.95, confidence=0.9, reason="clear"),
+    ])})
+    new = analyze(*args, transport=transport)
+    assert new.status == "succeeded" and new.observations == old.observations
+    assert new.candidates[:-1] == old.candidates[:-1]
+    assert (new.candidates[-1].start_rel, new.candidates[-1].end_rel) == (11, 15)
+    assert new.metering.cache["observation_batches_hit"] == 4
+    assert new.metering.cache["edge_frames_decoded"] == 36
+    assert new.metering.cache["edge_black_frames"] == 4
+    assert new.metering.request_count == 1 and new.metering.cache["selection"] == "miss"
+    shot, = new.plan.segments
+    assert (shot.cut_in_rel, shot.cut_out_rel, shot.evidence[0].img_id) == (11, 15, image)
+
+    hot = analyze(*args, transport=transport)
+    assert hot.plan == new.plan and hot.metering.request_count == 0
+    assert hot.metering.cache["edge_windows_hit"] == 1 and hot.metering.cache["edge_frames_decoded"] == 0
+    assert hot.metering.cache["edge_black_hit"] == 1
+    assert hot.metering.cache["selection"] == "hit" and len(lm.chat_calls) == 6
 
 
 @requires_ffmpeg
@@ -508,7 +564,43 @@ def test_selection_plan_duration_and_evidence(luma_source, lm, tools, tmp_path):
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("damage", ["missing-observations", "invalid-subject"])
+def test_missing_framing_cannot_seed_a_person_cut_or_a_cache_hit(luma_source, lm, tools, tmp_path):
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(luma_source, tools, cache)
+    args = (luma_source, asset, tools, cache, _config(samples=1), parse_focus("人物优先，剪出2秒"))
+    transport = LoopbackTransport(lm.base_url)
+    ids = [f"s00.{v.view_id}" for v in _views()]
+    first, second = [
+        observe_payload(batch, scene="湖面", subjects=[], framing="unknown")
+        for batch in (ids[:8], ids[8:])
+    ]
+    incomplete = observe_payload(ids[8:], scene="湖面", subjects=[], framing="unknown")
+    del incomplete["observations"][-1]["person_framing"]
+    lm.chat_script.extend({"content": batch} for batch in (first, incomplete, incomplete))
+    failed = analyze(*args, transport=transport)
+    assert failed.status == "failed" and failed.plan is None
+    assert [o.img_id for o in failed.observations] == ids[:8]
+    assert failed.metering.retry_count == 1
+    assert [r["images"] for r in lm.chat_calls] == [8, 6, 6]
+
+    lm.chat_script.extend({"content": batch} for batch in (incomplete, second))
+    recovered = analyze(*args, transport=transport)
+    assert recovered.status == "succeeded" and recovered.plan_status == "empty"
+    assert recovered.metering.cache["observation_batches_hit"] == 1
+    assert recovered.metering.retry_count == 1
+    assert [o.img_id for o in recovered.observations] == ids
+    assert all(o.person_framing == "unknown" for o in recovered.observations)
+    assert any(d["code"] == "no-person-framing" for d in recovered.diagnostics)
+    hot = analyze(*args, transport=transport)
+    assert hot.plan == recovered.plan and hot.metering.request_count == 0
+    assert hot.metering.cache["observation_batches_hit"] == 2
+    assert [r["images"] for r in lm.chat_calls] == [8, 6, 6, 6, 6]
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("damage", ["missing-observations", "invalid-subject", "missing-framing"])
 def test_observation_cache_repairs_only_invalid_batch(luma_source, lm, tools, tmp_path, damage):
     import json
     from vibecut.media.proxy import ensure_proxy
@@ -530,6 +622,8 @@ def test_observation_cache_repairs_only_invalid_batch(luma_source, lm, tools, tm
             lm.chat_script.append({"content": observe_payload([row["img_id"] for row in rows])})
             if damage == "missing-observations":
                 del item["observations"]
+            elif damage == "missing-framing":
+                del rows[0]["person_framing"]
             else:
                 rows[0]["subjects"] = [""]
         else:
@@ -601,3 +695,155 @@ def test_cancel_during_proxy_preparation_is_not_reported_as_failure(tmp_path, mo
                      parse_focus("人物"), cancel_event=cancel)
     assert result.status == "cancelled" and result.plan is None
     assert result.diagnostics[0]["code"] == "cancelled"
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("interrupt", [
+    "changed", "restored", "cancel", "publish", "publish-error",
+    "in-place", "proxy-replaced", "proxy-overwritten", "proxy-handoff",
+])
+def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monkeypatch, interrupt):
+    from conftest import _encode_gray_video
+    from vibecut.analysis import service
+    from vibecut.media.probe import probe_source
+    from vibecut.media.proxy import ensure_proxy
+
+    stripes = (bytes(16) + bytes([235]) * 16) * 10 * 160
+    frames = [bytes(len(stripes))] * 44 + [stripes] * 20
+    raw = _encode_gray_video(tools, tmp_path / "original.mp4", frames, 320, 160, Fraction(4))
+    replacement_frames = frames[:56] + [frames[0]] * 8 if interrupt == "proxy-handoff" else [stripes] * 64
+    other = _encode_gray_video(tools, tmp_path / "other.mp4", replacement_frames, 320, 160, Fraction(4))
+    backup = tmp_path / "backup.mp4"
+    copy2(raw, backup)
+    source = probe_source(raw, tools, declared_projection="equirect")
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(source, tools, cache)
+    args = (source, asset, tools, cache, _config(samples=2), parse_focus("风景优先，剪出4秒"))
+    transport = LoopbackTransport(lm.base_url)
+    fill_observe_script(lm, 2)
+    for request in lm.chat_script:
+        for item in request["content"]["observations"]:
+            item["quality"] = "good" if item["img_id"] == f"s01.{_views()[6].view_id}" else "poor"
+    lm.chat_script.extend([{"content": {"selections": []}}] * 2)
+    cancel = threading.Event()
+    observe, select = service._observe, service._select
+    from vibecut.core import proc
+
+    run = proc.run_bounded
+    proxy = Path(asset.path)
+    replacement = ensure_proxy(probe_source(other, tools, declared_projection="equirect"), tools, cache)
+    swap = Path(replacement.path)
+    parked = tmp_path / "parked.mp4"
+    attempts = []
+    proxy_copy = tmp_path / "backup-proxy.mp4"
+    copy2(proxy, proxy_copy)
+
+    def during_decode(argv, **kwargs):
+        vf = argv[argv.index("-vf") + 1] if "-vf" in argv else ""
+        # Change only the input seen by this child and restore it before
+        # any caller can check the name, file size or modification time.
+        if interrupt == "in-place" and "w=1920:h=1920" in vf:
+            attempts.append("source")
+            try:
+                copy2(other, raw)
+            except PermissionError:
+                return run(argv, **kwargs)
+            try:
+                return run(argv, **kwargs)
+            finally:
+                copy2(backup, raw)
+        if interrupt == "proxy-replaced" and "crop=352:352" in vf:
+            attempts.append("proxy")
+            try:
+                proxy.rename(parked)
+            except PermissionError:
+                return run(argv, **kwargs)
+            try:
+                swap.rename(proxy)
+                try:
+                    return run(argv, **kwargs)
+                finally:
+                    proxy.rename(swap)
+            finally:
+                parked.rename(proxy)
+        return run(argv, **kwargs)
+
+    def substitute(*args, **kwargs):
+        result = observe(*args, **kwargs)
+        if interrupt in ("changed", "restored"):
+            copyfile(other, raw)
+        if interrupt == "proxy-overwritten":
+            attempts.append("proxy")
+            try:
+                copy2(swap, proxy)
+            except PermissionError:
+                pass
+        return result
+
+    def after_selection(*args, **kwargs):
+        result = select(*args, **kwargs)
+        if interrupt == "cancel":
+            cancel.set()
+        elif interrupt == "restored":
+            try:
+                copy2(backup, raw)
+            except PermissionError:
+                pass
+        return result
+
+    publish = cache.put_atomic
+
+    def during_publish(key, meta, *args, **kwargs):
+        if interrupt.startswith("publish") and meta["kind"].startswith("source-view-black-"):
+            cancel.set()
+            if interrupt == "publish-error":
+                raise OSError("interrupted write")
+        return publish(key, meta, *args, **kwargs)
+
+    # The source content check can take a long time on a panorama.
+    # Simulate a proxy change after ensure_proxy returned to the service.
+    from vibecut.media import probe
+    fingerprint = probe.content_fingerprint
+
+    def after_handoff(*args, **kwargs):
+        if not attempts:
+            attempts.append("handoff")
+            try:
+                copy2(swap, proxy)
+            except PermissionError:
+                pass
+        return fingerprint(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if interrupt == "proxy-handoff":
+            args = (source, None, *args[2:])
+            patch.setattr(probe, "content_fingerprint", after_handoff)
+        patch.setattr(proc, "run_bounded", during_decode)
+        patch.setattr(cache, "put_atomic", during_publish)
+        patch.setattr(service, "_observe", substitute)
+        patch.setattr(service, "_select", after_selection)
+        rejected = analyze(*args, transport=transport, cancel_event=cancel)
+    # Both files must be writable again on every exit, including errors.
+    copy2(backup, raw)
+    copy2(proxy_copy, proxy)
+    stopping = interrupt in ("cancel", "publish", "publish-error")
+    assert cancel.is_set() == stopping
+    if interrupt in ("in-place", "proxy-replaced", "proxy-overwritten", "proxy-handoff"):
+        assert attempts
+    if attempts and rejected.status == "succeeded":
+        # A write or rename denied by an active reader leaves A intact.
+        assert (rejected.candidates[-1].start_rel, rejected.candidates[-1].end_rel) == (11, 15)
+    else:
+        assert rejected.status == ("cancelled" if stopping else "failed")
+        assert rejected.plan is None
+        if not stopping:
+            assert rejected.diagnostics[0]["code"] == "source-changed"
+
+    retry = analyze(*args, transport=transport)
+    assert retry.status == "succeeded" and retry.metering.cache["observation_batches_hit"] == 4
+    # A complete, already verified entry committed during cancellation can be reused.
+    if not interrupt.startswith("publish") and rejected.status != "succeeded":
+        assert retry.metering.cache["edge_black_hit"] == 0
+    assert (retry.candidates[-1].start_rel, retry.candidates[-1].end_rel) == (11, 15)
+    hot = analyze(*args, transport=transport)
+    assert hot.candidates == retry.candidates and hot.metering.cache["edge_frames_decoded"] == 0
