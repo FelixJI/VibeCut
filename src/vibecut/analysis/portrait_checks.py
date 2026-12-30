@@ -66,6 +66,11 @@ def portrait_camera(source, clip, fps, tools, inputs, *, mode, deadline, cancel_
         if statistics:
             fmt = "yuv420p10le" if depth == 10 else "yuv420p"
             vf += f",format={fmt},metadata=mode=delete,signalstats,metadata=mode=print:file=-"
+        elif depth == 10:
+            # Direct 10→8-bit conversion dithers even constant chroma. Truncate
+            # the small proposal only. Both full crop checks retain all 10 bits.
+            truncate = "floor(val/4)*4"
+            vf += f",format=yuv444p10le,lutyuv=y={truncate}:u={truncate}:v={truncate},format=yuv444p"
         else:
             vf += ",format=yuv444p"
         argv = tools.ffmpeg_argv(

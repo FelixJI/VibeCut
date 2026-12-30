@@ -108,3 +108,51 @@ def test_failed_measurement_never_becomes_a_framing_choice(tmp_path, monkeypatch
     with pytest.raises(ModelCancelledError if failure == "late-cancel" else ExtractionError):
         choose(source, clip, tools, event=event)
     assert media.read_bytes() == b"synthetic input"
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("offset,detail", [(0, False), (3, False), (3, True)])
+def test_10bit_uniform_crop_is_not_confused_with_dither_or_a_real_one_code_change(
+        tools, tmp_path, offset, detail):
+    from conftest import run_ffmpeg
+
+    # Constant 10-bit levels can dither when converting a square proposal
+    # to 8-bit, even for neutral chroma. Only one source tick has detail.
+    def level(value):
+        return value.to_bytes(2, "little")
+
+    width, height = 640, 320
+    plain = level(64 + offset)
+    luma = bytearray(plain * (width * height))
+    for row in range(155, 165):
+        start = (row * width + 219) * 2
+        luma[start:start + 20] = level(940) * 10  # side patch around yaw -54°
+    chroma = level(512 + offset) * (width * height // 2)
+    frame = luma + chroma
+    if detail:
+        for row in range(159, 162):
+            start = (row * width + 159) * 2
+            luma[start:start + 6] = level(63 + offset) * 3
+    raw = frame * 17 + luma + chroma + frame * 42
+    path = tmp_path / "side.mp4"
+    result = run_ffmpeg(tools, [
+        "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-s", "640x320", "-r", "30",
+        "-colorspace", "bt709", "-color_trc", "bt709", "-color_primaries", "bt709", "-color_range", "tv", "-i", "-",
+        "-c:v", "libx264", "-threads", "2", "-qp", "0", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le",
+        "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709", "-colorspace", "bt709",
+        "-color_range", "tv", str(path),
+    ], stdin_data=raw)
+    assert result.returncode == 0, result.stderr
+    if detail:
+        # Prove the single-code difference survived encoding and colour negotiation.
+        check = run_ffmpeg(tools, [
+            "-i", str(path), "-vf", r"select=eq(n\,17)", "-frames:v", "1",
+            "-pix_fmt", "yuv420p10le", "-f", "rawvideo", "-",
+        ])
+        assert check.returncode == 0, check.stderr
+        assert check.stdout == luma + chroma
+    source = probe_source(path, tools, declared_projection="equirect")
+    assert source.color.bit_depth == 10
+    camera, reason = choose(source, shot(source), tools)
+    assert reason == ("unchanged" if detail else "side")
+    assert camera.yaw_deg == pytest.approx(-90 if detail else -54, abs=1)
