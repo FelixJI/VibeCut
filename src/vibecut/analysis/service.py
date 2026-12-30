@@ -276,7 +276,7 @@ def analyze(
             candidates = observed_candidates(candidates, observations, sampling,
                                              verified_fps=asset_timing.fps, max_candidates=config.max_candidates,
                                              min_take_s=selection_params.min_take_s, focus=focus,
-                                             project_fps=project_fps)
+                                             project_fps=project_fps, max_segment_s=selection_params.max_segment_s)
             # Replacing a duplicate changes the pictures, even at a full
             # budget. Only the new windows need local edge verification.
             added = tuple(c for c in candidates if c.candidate_id not in original_ids)

@@ -174,21 +174,23 @@ def _project_end(shot, times, view_samples, duration, rate, fps):
     return shot
 
 
-def _can_share(shot, t, rate, fps, minimum):
+def _can_share(shot, t, rate, fps, minimum, limit):
     """Can another sample's take stand in for a shot centred on this picture?"""
     if not fps or fps == rate:
         return True
-    left, right = shot.start_rel, shot.end_rel
-    if fit_frame_window(left, right, fps, [t], rate) is None:
-        return False
-    # The user may request just one minimum-length take. Rounding the
-    # right edge to the source grid can then change the output phase.
-    a, b = _clip_window(t - left, minimum, right - left)
-    return fit_frame_window(left + a, left + b, fps, [t], rate) is not None
+    left = shot.start_rel
+    duration = shot.end_rel - left
+    # The output phase also depends on a fractional duration between the
+    # full and shortest cuts. Use the same centre and bounds as selection.
+    for take in {duration, minimum, min(limit, duration)}:
+        a, b = _clip_window(t - left, take, duration)
+        if fit_frame_window(left + a, left + b, fps, [t], rate) is None:
+            return False
+    return True
 
 
 def _fit_coverage(candidates, options, shown, lookup, weak, free, slots, *,
-                  plan_duration, rate, fps, minimum):
+                  plan_duration, rate, fps, minimum, limit):
     """Fit actual endpoint pictures to vacant or replaceable camera slots."""
     movable = {c.view_id: c for c in weak}
     if not movable and not free:
@@ -218,13 +220,20 @@ def _fit_coverage(candidates, options, shown, lookup, weak, free, slots, *,
             if t not in times:
                 continue
             shot = _project_end(shot, times, per_view[camera], plan_duration, rate, fps)
+            # When a right-aligned trim would shift the first visible
+            # frame, keep the start on its sample if both clocks allow it.
+            if (len(times) == 2 and start == min(times) and fps and fps != rate
+                    and minimum < limit < shot.end_rel - start
+                    and all(fit_frame_window(start, start + limit, clock, [max(times)], rate)
+                            for clock in (rate, fps))):
+                shot = replace(shot, end_rel=start + limit)
             if shot in clear:
                 continue
             shown[shot] = times
             # A second endpoint cannot replace its own nomination when
             # only the source clock can display it at this boundary.
             clear[shot] = {at for at in times if camera in wanted.get(at, ()) and (
-                at == t or _can_share(shot, at, rate, fps, minimum)
+                at == t or _can_share(shot, at, rate, fps, minimum, limit)
             )}
             for at in clear[shot]:
                 choices[at].append(shot)
@@ -372,6 +381,7 @@ def observed_candidates(
     candidates: tuple[CandidateWindow, ...], observations: list[Observation] | tuple[Observation, ...],
     plan: SamplingPlan, *, max_candidates: int, verified_fps: Fraction, min_take_s: Fraction = Fraction(1),
     focus: FocusSpec | None = None, project_fps: Fraction | None = None,
+    max_segment_s: Fraction | None = None,
 ) -> tuple[CandidateWindow, ...]:
     """Offer clear views from a fresh discovery result, preserving actions and sample times."""
     slots = max_candidates - len(candidates)
@@ -427,9 +437,11 @@ def observed_candidates(
         return candidates
     duplicates, weak = _replaceable(candidates, shown, lookup, allow_coverage_shift)
     free = slots + len(duplicates)
+    target = focus.target_duration_s if focus else plan.duration_s
     additions, retired = _fit_coverage(
         candidates, options, shown, lookup, weak, free, slots,
         plan_duration=plan.duration_s, rate=rate, fps=project_fps, minimum=minimum,
+        limit=min(max_segment_s, target) if max_segment_s is not None else target,
     )
     retired.update(duplicates[:max(0, len(additions) - slots)])
     ids = {c.candidate_id for c in candidates}

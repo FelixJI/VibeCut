@@ -334,3 +334,34 @@ def test_a_shortened_shared_window_must_still_show_the_only_good_picture():
     a, b = _clip_window(late - new.start_rel, F(1), new.end_rel - new.start_rel)
     for fps in (rate, F(30)):
         assert fit_frame_window(new.start_rel + a, new.start_rel + b, fps, [late], rate)
+
+
+@pytest.mark.parametrize(("slots", "target", "cap"), [(24, F(26, 25), F(15)), (26, F(4), F(26, 25))])
+def test_dense_endpoint_survives_the_requested_cut_between_minimum_and_full(slots, target, cap):
+    from types import SimpleNamespace
+
+    from vibecut.analysis.draft import _whole_frames
+    from vibecut.analysis.plan import ModelSelection
+    from vibecut.analysis.select import SelectionParams, build_selection_plan
+
+    rate, fps = F(24), F(30000, 1001)
+    plan = plan_sampling(276 / rate, samples=12, verified_fps=rate)
+    base = _motion_at(plan, {1, 11})
+    early, late = plan.times[:2]
+    obs = _scene(plan, {(late, "p+180")}, {(early, "p+180")})
+    focus = replace(parse_focus("风景优先"), target_duration_s=target)
+    params = SelectionParams(max_segment_s=cap)
+    result = observed_candidates(base, obs, plan, max_candidates=slots, verified_fps=rate,
+                                 project_fps=fps, focus=focus, max_segment_s=cap)
+    assert (late, "p+180") in _offered(result, obs)
+    source = SimpleNamespace(video=SimpleNamespace(fps=rate))
+    for shot in result:
+        if (late, "p+180") not in _offered([shot], obs):
+            continue
+        selected = ModelSelection(shot.candidate_id, True, 1, 1, "clear",
+                                  img_ids=("s01.p+180",), times_rel=(late,))
+        cut, = build_selection_plan(result, (selected,), focus, plan.duration_s, params).segments
+        assert cut.cut_out_rel - cut.cut_in_rel == min(target, cap)
+        for clock in (rate, fps):
+            left, right = _whole_frames(cut.cut_in_rel, cut.cut_out_rel, clock, [late], source)
+            assert left <= late < right
