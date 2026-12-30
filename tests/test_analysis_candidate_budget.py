@@ -296,3 +296,41 @@ def test_saturated_long_plan_can_keep_all_old_times_amid_many_ties():
     usable = _offered(result, obs) & clear
     assert len({t for t, _ in usable}) == len(base)
     assert _choose(result, obs, plan) == result
+
+
+@pytest.mark.parametrize("fps", [F(30000, 1001), F(25), F(30)])
+def test_either_dense_endpoint_can_be_selected_on_the_project_clock(fps):
+    from vibecut.analysis.frames import fit_frame_window
+
+    plan = plan_sampling(F(348, 30), samples=12, verified_fps=F(30))
+    base = _motion_at(plan, {1, 11})
+    early, late = plan.times[:2]
+    obs = _scene(plan, {(late, "p+180")}, {(early, "p+180")})
+    result = observed_candidates(base, obs, plan, max_candidates=24, verified_fps=F(30),
+                                 project_fps=fps, focus=parse_focus("风景优先"))
+    assert len(result) == 24 and all(c in result for c in base if c.origin == "motion")
+    new, = (c for c in result if c not in base)
+    assert _offered([new], obs) == {(early, "p+180"), (late, "p+180")}
+    for when in (early, late):
+        for output in (F(30), fps):
+            assert fit_frame_window(new.start_rel, new.end_rel, output, [when], F(30))
+    if fps == 30:
+        assert new.end_rel - new.start_rel == 1
+
+
+def test_a_shortened_shared_window_must_still_show_the_only_good_picture():
+    from vibecut.analysis.frames import fit_frame_window
+    from vibecut.analysis.select import _clip_window
+
+    rate = F(24000, 1001)
+    plan = plan_sampling(264 / rate, samples=12, verified_fps=rate)
+    base = _motion_at(plan, {1, 11})
+    early, late = plan.times[:2]
+    obs = _scene(plan, {(late, "p+180")}, {(early, "p+180")})
+    result = observed_candidates(base, obs, plan, max_candidates=24, verified_fps=rate,
+                                 project_fps=F(30), focus=parse_focus("风景优先"))
+    new, = (c for c in result if c not in base)
+    assert (late, "p+180") in _offered([new], obs)
+    a, b = _clip_window(late - new.start_rel, F(1), new.end_rel - new.start_rel)
+    for fps in (rate, F(30)):
+        assert fit_frame_window(new.start_rel + a, new.start_rel + b, fps, [late], rate)
