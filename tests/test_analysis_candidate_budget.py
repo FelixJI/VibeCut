@@ -6,6 +6,7 @@ from fractions import Fraction as F
 import pytest
 
 from vibecut.analysis.candidates import candidate_observations, discover_candidates, observed_candidates
+from vibecut.analysis.focus import parse_focus
 from vibecut.analysis.plan import CandidateWindow, Observation
 from vibecut.analysis.sampling import plan_sampling
 
@@ -29,7 +30,7 @@ def _offered(candidates, obs):
 
 def _choose(base, obs, plan, *, shift=True):
     result = observed_candidates(base, obs, plan, verified_fps=F(4), max_candidates=len(base),
-                                 allow_coverage_shift=shift)
+                                 focus=parse_focus("风景优先") if shift else None)
     assert len(result) == len({c.candidate_id for c in result}) == len(base)
     assert {c.view_id for c in result} >= {c.view_id for c in base}
     before = {c.candidate_id: c for c in base}
@@ -130,6 +131,32 @@ def test_poor_picture_can_still_be_the_only_action_or_subject_at_its_camera(hint
            if (o.time_rel, o.view_id) == (old[0], other) else o for o in _scene(plan, {desired})]
     offered = _offered(_choose(candidates, obs, plan), obs)
     assert desired in offered and (old[0], other) in offered and old not in offered
+
+
+@pytest.mark.parametrize(("text", "priority", "shift"), [
+    ("风景优先，剪出4秒", None, True),
+    ("优先风景，剪出 4 秒", None, True),
+    ("请只保留沿途的风景", None, True),
+    ("剪成12.5秒的风景短片", None, True),
+    ("沿途风光", None, True),
+    ("12秒以后的风光", None, False),
+    ("风景优先", "person", False),
+    ("第12秒的风景，剪出4秒", None, False),
+    ("保留片头的风景", None, False),
+    ("风景优先，不要山路", None, False),
+    ("包含落日的风景", None, False),
+    ("优先风景，拍下骑行", None, False),
+    ("保留桥上的人", "scenery", False),
+    ("12秒附近", "scenery", False),
+    ("优先看灯塔", None, False),
+])
+def test_only_general_scenery_can_retime_a_weak_camera(text, priority, shift):
+    plan = plan_sampling(F(24), samples=3, verified_fps=F(4))
+    base = (_window(1, "p+180", 8, 16), _window(2, "eq-90", 8, 16))
+    obs = _scene(plan, {(4, "p+180")})
+    focus = parse_focus(text, priority=priority)
+    chosen = observed_candidates(base, obs, plan, verified_fps=F(4), max_candidates=2, focus=focus)
+    assert _offered(chosen, obs) == {(4 if shift else 12, "p+180"), (12, "eq-90")}
 
 
 def test_no_loss_of_good_or_lone_evidence_and_no_change_when_quality_ties():

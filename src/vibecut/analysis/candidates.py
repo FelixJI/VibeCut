@@ -13,10 +13,12 @@ Guarantees (task #5 contract):
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import replace
 from fractions import Fraction
 
 from vibecut.analysis.features import SECTOR_COUNT, SampleFeatures, sector_yaw_center
+from vibecut.analysis.focus import FocusSpec
 from vibecut.analysis.plan import CandidateWindow, Observation
 from vibecut.analysis.sampling import SamplingPlan
 from vibecut.analysis.views import ViewSpec, equatorial_views, wrap_yaw_deg
@@ -242,15 +244,32 @@ def _fit_budget(base, additions, alternatives, lookup, slots, allow_coverage_shi
     return tuple(c for c in base if c not in retired) + tuple(accepted)
 
 
+def _general_scenery(focus: FocusSpec | None) -> bool:
+    """Only move an existing viewpoint in time for an unqualified scenic edit."""
+    if focus is None or focus.priority == "person" or focus.include_terms or focus.exclude_terms:
+        return False
+    # A priority flag alone cannot rule out a named subject or a moment
+    # like "第12秒". Ignore only an explicit output length, then require
+    # the entire remaining request to refer to general scenery.
+    text = re.sub(r"\s+", "", focus.text)
+    text = re.sub(r"(?:剪出|剪成|剪辑成|成片|总长|目标)\d+(?:\.\d+)?(?:秒钟?|分钟?|s|min)的?",
+                  "", text, count=1, flags=re.IGNORECASE)
+    return re.fullmatch(
+        r"请?只?(?:想看|保留|看|拍|优先|以)?(?:沿途的?|路上的?|旅行的?)?(?:风景|景色|风光)(?:优先|为主|短片|集锦)?",
+        text.strip("，,。.!！；;"),
+    ) is not None
+
+
 def observed_candidates(
     candidates: tuple[CandidateWindow, ...], observations: list[Observation] | tuple[Observation, ...],
     plan: SamplingPlan, *, max_candidates: int, verified_fps: Fraction, min_take_s: Fraction = Fraction(1),
-    allow_coverage_shift: bool = False,
+    focus: FocusSpec | None = None,
 ) -> tuple[CandidateWindow, ...]:
     """Offer clearer viewpoints while preserving distinct action and sampling coverage."""
     slots = max_candidates - len(candidates)
     if slots < 0 or not candidates:
         return candidates
+    allow_coverage_shift = _general_scenery(focus)
     quality = {"good": 2, "acceptable": 1, "poor": 0}
     lookup = {(o.view_id, o.time_rel): o for o in observations}
     by_time = {}
