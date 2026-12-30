@@ -152,14 +152,18 @@ def _dense_take(t, views, lookup, duration, minimum):
     return None
 
 
-def _shift_coverage(base, additions, alternatives, slots, shown, weak, retired):
+def _shift_coverage(base, additions, alternatives, slots, shown, weak, retired, witnessed):
     """Fit tied best views to weak coverage slots without losing a sample time."""
     assigned = {}
 
     def can_spare(camera):
-        return all(any(other not in retired and other not in assigned
-                       and other.view_id != camera.view_id and t in shown[other]
-                       for other in base) for t in shown[camera])
+        # A committed clear image can also preserve a time. It must
+        # come from another camera because this one is poor throughout.
+        return all(t in witnessed or any(
+            other not in retired and other not in assigned
+            and other.view_id != camera.view_id and t in shown[other]
+            for other in base
+        ) for t in shown[camera])
 
     def move(offer, tried):
         # Give a tied earlier offer another camera if a later one has
@@ -188,49 +192,41 @@ def _shift_coverage(base, additions, alternatives, slots, shown, weak, retired):
             return True
         return False
 
-    accepted = []
-    for offer in additions:
-        if move(offer, set()) or len(accepted) - len(assigned) < slots:
-            accepted.append(offer)
+    for count, offer in enumerate(additions, 1):
+        if not move(offer, set()) and count - len(assigned) > slots:
+            return None
 
     # Prefer using vacancies and duplicate motion over moving even a
     # poor picture. Undo any shifts that turned out to be unnecessary.
-    needed = len(accepted) - slots
+    needed = len(additions) - slots
     cameras = {}
     for c, offer in list(assigned.items())[:needed]:
         retired.add(c)
         cameras[offer] = c.view_id
-    return [replace(c, view_id=cameras[c]) if c in cameras else c for c in accepted]
+    return [replace(c, view_id=cameras[c]) if c in cameras else c for c in additions]
 
 
-def _fit_budget(base, additions, alternatives, lookup, slots, allow_coverage_shift):
-    """Spend existing vacancies first, then trade only evidenced duplicates."""
-    if len(additions) <= slots:
-        return base + tuple(additions)
-
+def _replaceable(base, shown, lookup, allow_coverage_shift):
+    """Identify redundant motion and the cameras still free to change time."""
     # Both containment and actual selector images matter. A wider shot
     # can hide a shorter one's only image between its two endpoints.
-    shown = {c: {o.time_rel for o in candidate_observations(c, lookup)} for c in base}
     coverage = [c for c in base if c.origin == "coverage" and shown[c]]
-    retired = set()
+    duplicates = []
     protected = set()
     for motion in sorted((c for c in base if c.origin == "motion"), key=lambda c: c.score):
-        if slots == len(additions):
-            break
         keeper = next((c for c in coverage if c.view_id == motion.view_id
                        and c.source_id == motion.source_id
                        and c.start_rel <= motion.start_rel and motion.end_rel <= c.end_rel
                        and shown[motion] and shown[motion] <= shown[c]), None)
         if keeper is not None:
-            retired.add(motion)
+            duplicates.append(motion)
             protected.add(keeper)
-            slots += 1
 
-    accepted = additions[:slots]
+    weak = []
     # An already expanded set can have several windows per camera. Its
     # original motion witnesses are no longer identifiable. Keep them all.
     original = len({c.view_id for c in coverage}) == len(coverage)
-    if allow_coverage_shift and original and len(accepted) < len(additions):
+    if allow_coverage_shift and original:
         # Shift a camera's poor coverage only if every original instant
         # still has another camera. Even a poor image can be the only
         # record of an action or a clearly framed person in this direction.
@@ -239,9 +235,7 @@ def _fit_budget(base, additions, alternatives, lookup, slots, allow_coverage_shi
             for (view, t), o in lookup.items()
             if view == c.view_id and c.start_rel <= t < c.end_rel
         )]
-        accepted = _shift_coverage(base, additions, alternatives, slots, shown, weak, retired)
-
-    return tuple(c for c in base if c not in retired) + tuple(accepted)
+    return duplicates, weak
 
 
 def _general_scenery(focus: FocusSpec | None) -> bool:
@@ -265,7 +259,7 @@ def observed_candidates(
     plan: SamplingPlan, *, max_candidates: int, verified_fps: Fraction, min_take_s: Fraction = Fraction(1),
     focus: FocusSpec | None = None,
 ) -> tuple[CandidateWindow, ...]:
-    """Offer clearer viewpoints while preserving distinct action and sampling coverage."""
+    """Offer clear views from a fresh discovery result, preserving actions and sample times."""
     slots = max_candidates - len(candidates)
     if slots < 0 or not candidates:
         return candidates
@@ -278,7 +272,8 @@ def observed_candidates(
 
     # A long candidate can span a good picture without ever presenting
     # it. Only count images that the selection request actually includes.
-    offered = {(o.view_id, o.time_rel) for c in candidates for o in candidate_observations(c, lookup)}
+    shown = {c: {o.time_rel for o in candidate_observations(c, lookup)} for c in candidates}
+    offered = {(c.view_id, t) for c in candidates for t in shown[c]}
     # One second may end inside a source frame. The model can select
     # either endpoint image, so keep both whole on the verified grid.
     rate = Fraction(verified_fps)
@@ -314,8 +309,16 @@ def observed_candidates(
             end = min(edge(end), plan.duration_s)
         options.append((t, best, views, view, start, end))
 
+    if not options:
+        return candidates
+    duplicates, weak = _replaceable(candidates, shown, lookup, allow_coverage_shift)
+    free = slots + len(duplicates)
+    wanted = {t: views for t, _, views, *_ in options}
+    result = candidates
     additions = []
     alternatives = {}
+    witnessed = set()
+    deferred = []
     ids = {c.candidate_id for c in candidates}
     next_id = len(candidates) + 1
     chosen = []
@@ -328,27 +331,48 @@ def observed_candidates(
             return value, -abs(t - plan.duration_s / 2) if slots <= 1 else -t
         return min(abs(t - previous) for previous in chosen), value
 
-    while options:
+    while options and len(additions) < free + len(weak):
         item = max(options, key=priority)
         options.remove(item)
         t, _, views, view, start, end = item
-        if any((view, t) in offered for view in views):
+        if t in witnessed:
             continue
-        chosen.append(t)
         while f"c{next_id:04d}" in ids:
             next_id += 1
         added = CandidateWindow(f"c{next_id:04d}", candidates[0].source_id,
                                 start, end, view, "coverage", 0.3)
-        additions.append(added)
-        images = candidate_observations(added, lookup)
-        offered.update((o.view_id, o.time_rel) for o in images)
-        # Switch among equally clear cameras only when the selector
-        # would still see this single image at the exact same time.
-        alternatives[added] = {view}
-        if allow_coverage_shift and len(images) == 1 and images[0].time_rel == t:
-            for other in views - {view}:
-                refs = candidate_observations(replace(added, view_id=other), lookup)
-                if len(refs) == 1 and refs[0].time_rel == t:
-                    alternatives[added].add(other)
+        # A dense window may show two clear instants. Count only images
+        # at the actual selector endpoints, including tied cameras.
+        covers = {}
+        for camera in (views if weak else (view,)):
+            refs = candidate_observations(replace(added, view_id=camera), lookup)
+            times = {o.time_rel for o in refs if camera in wanted.get(o.time_rel, ())}
+            if t in times:
+                covers[camera] = times
+        if view not in covers:
+            continue
+        trial = additions + [added]
+        retired = set(duplicates[:max(0, len(trial) - slots)])
+        if len(trial) > free:
+            alternatives[added] = set(covers)
+            trial = _shift_coverage(candidates, trial, alternatives, free, shown, weak, retired, witnessed)
+            del alternatives[added]
+            if trial is None:
+                # An accepted image in a later window may free a camera
+                # that currently has to witness its old time.
+                deferred.append(item)
+                continue
+
+        # Skip overlapping nominations only after accepting the shot.
+        # Later camera changes must keep both clear endpoints.
+        selected = trial[-1]
+        evidence = covers[selected.view_id]
+        alternatives[selected] = {v for v, times in covers.items() if evidence <= times}
+        witnessed.update(evidence)
+        additions.append(selected)
+        chosen.append(t)
         next_id += 1
-    return _fit_budget(candidates, additions, alternatives, lookup, slots, allow_coverage_shift)
+        result = tuple(c for c in candidates if c not in retired) + tuple(trial)
+        options.extend(deferred)
+        deferred.clear()
+    return result

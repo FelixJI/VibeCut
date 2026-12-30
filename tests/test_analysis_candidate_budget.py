@@ -192,3 +192,47 @@ def test_reopening_a_full_set_does_not_trade_away_the_preserved_action():
     result = _choose(base, obs, plan)
     assert (4, "eq+90") in _offered(result, obs) and base[0] in result
     assert _choose(result, obs, plan) == result
+
+
+def _motion_at(plan, indices):
+    from vibecut.analysis.features import SECTOR_COUNT, SampleFeatures
+
+    features = tuple(SampleFeatures(i, t, (), (0.5,) * SECTOR_COUNT)
+                     for i, t in enumerate(plan.times) if i in indices)
+    base = discover_candidates(features, plan, source_id="pano")
+    assert len(base) == 24
+    return base
+
+
+@pytest.mark.parametrize(("locked", "other", "earlier"), [
+    ("p-090L", "p+090L", True),
+    ("p+090L", "p-090L", False),
+])
+def test_dense_tied_endpoint_survives_an_unavailable_camera(locked, other, earlier):
+    plan = plan_sampling(F(6), samples=12, verified_fps=F(4))
+    base = _motion_at(plan, {1, 11})
+    t = plan.times[6]
+    clear = {(t, locked), (t, other)}
+    if earlier:
+        # This proposal also shows sample 6, but its old camera must
+        # keep the action at sample 0. It cannot spend a slot.
+        clear.add((plan.times[5], locked))
+    obs = [replace(o, motion_hint="strong") if o.view_id == locked and o.time_rel == plan.times[0] else o
+           for o in _scene(plan, clear)]
+    assert _offered(base, obs).isdisjoint(clear)
+    result = _choose(base, obs, plan)
+    assert _offered(result, obs) & clear == {(t, other)}
+    assert all(c in result for c in base if c.origin == "motion" or c.view_id == locked)
+    assert _choose(base, list(reversed(obs)), plan) == result
+
+
+def test_confirmed_clear_picture_can_witness_another_cameras_old_time():
+    plan = plan_sampling(F(312), samples=12, verified_fps=F(4))
+    base = _motion_at(plan, {5, 11})
+    clear = {(F(13), "p+180"), (F(91), "eq-150")}
+    obs = _scene(plan, clear)
+    assert _offered(base, obs).isdisjoint(clear)
+    result = _choose(base, obs, plan)
+    assert clear <= _offered(result, obs)
+    assert all(c in result for c in base if c.origin == "motion")
+    assert _choose(result, obs, plan) == result
