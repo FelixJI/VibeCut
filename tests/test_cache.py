@@ -237,7 +237,7 @@ def test_tool_configuration_is_part_of_cache_identity(monkeypatch):
     def run(self, argv, **kwargs):
         text = "ffmpeg version same-release\nconfiguration: " + configuration[0]
         return SimpleNamespace(returncode=0, stdout_tail=text.encode(), pipes_drained=True,
-                               cancelled=False, timed_out=False)
+                               stderr_tail=b"", cancelled=False, timed_out=False)
     monkeypatch.setattr(FFmpegTools, "run", run)
     old = tools.identity()
     configuration[0] = "--enable-gpl --enable-version3"
@@ -279,7 +279,7 @@ def test_incomplete_version_cannot_supply_a_cache_key(monkeypatch, tool):
 
     def run(self, argv, **kwargs):
         return SimpleNamespace(returncode=0, stdout_tail=b"version 1", cancelled=False,
-                               timed_out=False, pipes_drained=argv[0] != tool)
+                               stderr_tail=b"", timed_out=False, pipes_drained=argv[0] != tool)
 
     monkeypatch.setattr(FFmpegTools, "run", run)
     with pytest.raises(FFmpegMissingError, match="incomplete"):

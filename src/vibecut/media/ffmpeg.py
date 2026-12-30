@@ -16,6 +16,16 @@ from typing import Optional, Sequence
 from vibecut.core.proc import DEFAULT_TAIL_LIMIT, ProcResult, run_bounded
 
 
+def complete_diagnostics(result: ProcResult, *, limit: int = DEFAULT_TAIL_LIMIT) -> bool:
+    """Require EOF and room for all of the error stream before using its contents.
+
+    A full tail may no longer contain the first diagnostic, even when the
+    part we retained consists entirely of whitespace. Output data on stdout
+    has its own framing, size limits and completeness checks.
+    """
+    return result.pipes_drained and len(result.stderr_tail) < limit
+
+
 class FFmpegMissingError(RuntimeError):
     pass
 
@@ -105,7 +115,7 @@ class FFmpegTools:
                 raise FFmpegMissingError("tool version check timed out")
             # EOF alone cannot prove that the bounded tail still includes the
             # version prefix. Refuse a saturated buffer instead of keying on a suffix.
-            if not res.pipes_drained or len(res.stdout_tail) >= DEFAULT_TAIL_LIMIT:
+            if not complete_diagnostics(res) or len(res.stdout_tail) >= DEFAULT_TAIL_LIMIT:
                 raise FFmpegMissingError(f"{exe.name} -version produced incomplete output。未读全工具版本和配置，请重试")
             if res.returncode != 0:
                 raise FFmpegMissingError(f"cannot run {exe}: rc={res.returncode}")

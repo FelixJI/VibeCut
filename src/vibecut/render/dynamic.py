@@ -8,6 +8,7 @@ import time
 
 from vibecut.core.geometry import v360_args
 from vibecut.core.sequence import SequencePlan
+from vibecut.media.ffmpeg import complete_diagnostics
 
 
 def _filter_path(path: Path) -> str:
@@ -28,7 +29,7 @@ def probe_backends(tools, directory, timeout_s, cancel_event):
         r = tools.run(tools.ffmpeg_argv(*args), timeout_s=min(timeout_s, 15), cancel_event=cancel_event)
         if r.cancelled:
             raise ArtifactProcessError("capability probe cancelled")
-        if not r.pipes_drained:
+        if not complete_diagnostics(r):
             if r.timed_out:
                 raise ArtifactProcessError(f"{name} timed out")
             raise ArtifactProcessError(f"incomplete {name} diagnostics。未读全编码能力探测结果，请重试")

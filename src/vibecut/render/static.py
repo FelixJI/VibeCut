@@ -36,7 +36,7 @@ from vibecut.core.output_paths import (
     OutputDirectory, StagedFile, blocked_parent, location_key, output_name_error, temporary_label,
 )
 from vibecut.core.proc import run_bounded
-from vibecut.media.ffmpeg import FFmpegTools
+from vibecut.media.ffmpeg import FFmpegTools, complete_diagnostics
 from vibecut.media.probe import (
     ArtifactTimingError, ArtifactValidationError, ProbeCancelledError, ProbeError,
     ProbeTimeoutError, UnsupportedSourceError,
@@ -560,7 +560,7 @@ def render_static(
             res = tools.run(argv, timeout_s=config.timeout_s, cancel_event=cancel_event)
             if res.cancelled or res.timed_out:
                 return res
-            if not res.pipes_drained:
+            if not complete_diagnostics(res):
                 raise ArtifactProcessError("incomplete output decode diagnostics。成片解码信息未读完，请重试")
             # ffmpeg_argv pins -loglevel error. Preserve actual decode errors.
             if dynamic and res.returncode == 0 and not res.stderr_tail.strip():
@@ -649,7 +649,7 @@ def render_static(
             _check_staged(staged, tmp_out)
             # Incomplete diagnostics prove neither hardware failure nor a bad
             # cache entry. Stop before fallback and check the CPU retry as well.
-            if not result.pipes_drained and not (result.cancelled or result.timed_out):
+            if not (result.cancelled or result.timed_out) and not complete_diagnostics(result):
                 raise ArtifactProcessError("incomplete ffmpeg diagnostics。编码或封装信息未读完，未提交视频，请重试")
             return result
 

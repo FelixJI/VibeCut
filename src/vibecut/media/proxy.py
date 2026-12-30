@@ -20,7 +20,7 @@ from typing import Optional
 
 from vibecut.core.cache import Cache, CacheError, copy_file_checked, normalized_key
 from vibecut.core.contracts import CONTRACT_VERSION, ColorContract, MediaSource, NormalizedAsset, TimeMap
-from vibecut.media.ffmpeg import FFmpegMissingError, FFmpegTools
+from vibecut.media.ffmpeg import FFmpegMissingError, FFmpegTools, complete_diagnostics
 from vibecut.media.probe import (
     ArtifactValidationError, ProbeCancelledError, ProbeError, ProbeTimeoutError, UnsupportedSourceError,
     content_fingerprint, probe_display_transform, validate_output,
@@ -130,7 +130,7 @@ def ensure_proxy(
             raise ExportError(f"proxy {stage} cancelled")
         if result.timed_out:
             raise ArtifactProcessError(f"proxy {stage} timed out")
-        if not result.pipes_drained:
+        if not complete_diagnostics(result):
             raise ArtifactProcessError(f"incomplete proxy {stage} diagnostics。代理视频的处理信息未读完，请重试")
 
     def validate(target: Path) -> None:

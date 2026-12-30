@@ -1060,9 +1060,9 @@ def test_corrupt_packet_never_becomes_success(tools, tmp_path, entry):
 
 @requires_ffmpeg
 @pytest.mark.parametrize("entry", ["render", "proxy", "cachehit"])
-@pytest.mark.parametrize("incomplete", [False, True])
-def test_rc0_needs_complete_and_clean_diagnostics(tools, tmp_path, monkeypatch, entry, incomplete):
-    """Inject either error output or a read failure into a clean, real run.
+@pytest.mark.parametrize("fault", ["error", "read", "saturated"])
+def test_rc0_needs_complete_and_clean_diagnostics(tools, tmp_path, monkeypatch, entry, fault):
+    """Error output, a failed read and a lost diagnostic prefix must all block success.
 
     Some FFmpeg builds return 0 on decoder errors. Absence of error-level
     stderr only means something when both output pipes reached EOF.
@@ -1098,17 +1098,19 @@ def test_rc0_needs_complete_and_clean_diagnostics(tools, tmp_path, monkeypatch, 
         if str(argv[0]) == str(self.ffmpeg) and production:
             assert result.returncode == 0 and not result.stderr_tail, \
                 "simulation precondition: the real run must be clean"
-            if incomplete:
+            if fault == "saturated":
+                return replace(result, stderr_tail=b" " * 65536)
+            if fault == "read":
                 return replace(result, pipes_drained=False)
             return replace(result, returncode=0, stderr_tail=simulated_stderr)
         return result
 
     monkeypatch.setattr(FFmpegTools, "run", run)
-    diagnostic = "incomplete" if incomplete else "Invalid NAL unit size"
+    diagnostic = "Invalid NAL unit size" if fault == "error" else "incomplete"
     if entry == "render":
         result = render_static(make_plan(source), source, tools, tmp_path / "out.mp4", cache=cache)
         assert result.status == "failed" and diagnostic in result.error
-        if not incomplete:
+        if fault == "error":
             assert "rc=0" in result.error
         assert not (tmp_path / "out.mp4").exists()
         assert not cache.root.exists() or not list(cache.root.iterdir())

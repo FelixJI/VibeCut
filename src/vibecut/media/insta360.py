@@ -17,10 +17,11 @@ from typing import Callable, Optional
 from vibecut.core.cache import Cache, CacheError, copy_file_checked, normalized_key
 from vibecut.core.contracts import ColorContract, MediaSource, frac_str, parse_frac
 from vibecut.core.proc import DEFAULT_TAIL_LIMIT, run_bounded
+from vibecut.media.ffmpeg import complete_diagnostics
 from vibecut.media.probe import (
     ArtifactValidationError, InvalidMediaError, MissingColorInfoError, ProbeCancelledError, ProbeError,
     ProbeIncompleteError, ProbeTimeoutError, UnsupportedSourceError,
-    _audio_stream, _check_color, _ffprobe_json, _probe_source_and_streams, _stream_list,
+    _audio_stream, _check_audio_codec, _check_color, _ffprobe_json, _probe_source_and_streams, _stream_list,
     _verify_cfr, _video_packet_pts, content_fingerprint, reports_invalid_media,
 )
 from vibecut.media.proxy import estimate_proxy_bytes, proxy_is_cached
@@ -284,6 +285,14 @@ def _validate_master(path, expected, width, tools, remaining, cancel_event, *, s
         raise X6ImportError("stitched master failed source shape, CFR or bit-depth verification")
     if video.codec != ("hevc" if width > 4096 else "h264"):
         raise X6ImportError("SDK output codec differs from the requested codec")
+    audio = None
+    if source.audio is not None or expected.audio_bounds is not None:
+        metadata = _ffprobe_json(tools, path, ["-select_streams", "a", "-show_streams"],
+                                 timeout_s=remaining(), cancel_event=cancel_event)
+        selected = [] if metadata.get("streams") == [] else _stream_list(metadata, filtered=True)
+        audio = _audio_bounds(streams, video.start_pts * video.time_base, confirmation=selected)
+    # A conflicting codec report is not grounds for replacing a cached master.
+    _check_audio_codec(source.audio)
     if strip_sdk_tail and video.nb_frames == expected.frame_count + 1:
         trimmed = _remove_sdk_tail(path, video, tools, remaining, cancel_event)
         verified = _validate_master(trimmed, expected, width, tools, remaining, cancel_event)
@@ -292,13 +301,9 @@ def _validate_master(path, expected, width, tools, remaining, cancel_event, *, s
         return verified
     if video.nb_frames != expected.frame_count:
         raise X6ImportError("stitched master frame count differs from the original")
-    if source.audio is not None or expected.audio_bounds is not None:
-        metadata = _ffprobe_json(tools, path, ["-select_streams", "a", "-show_streams"],
-                                 timeout_s=remaining(), cancel_event=cancel_event)
-        selected = [] if metadata.get("streams") == [] else _stream_list(metadata, filtered=True)
-        audio = _audio_bounds(streams, video.start_pts * video.time_base, confirmation=selected)
-        if audio is None or expected.audio_bounds is None:
-            raise X6ImportError("stitched master did not preserve audio presence")
+    if (audio is None) != (expected.audio_bounds is None):
+        raise X6ImportError("stitched master did not preserve audio presence")
+    if audio is not None and expected.audio_bounds is not None:
         if any(abs(actual - wanted) > Fraction(2, 25) for actual, wanted in zip(audio, expected.audio_bounds)):
             raise X6ImportError("stitched master audio start or end differs by more than 80 ms")
     decode = tools.run(tools.ffmpeg_argv("-xerror", "-err_detect", "explode", "-i", str(path), "-f", "null", "-"),
@@ -308,7 +313,7 @@ def _validate_master(path, expected, width, tools, remaining, cancel_event, *, s
         raise ProbeCancelledError("master decode cancelled")
     if decode.timed_out:
         raise ProbeTimeoutError("master decode timed out")
-    if not decode.pipes_drained:
+    if not complete_diagnostics(decode):
         raise ProbeIncompleteError("incomplete master decode diagnostics。未读全母版解码信息，请重试")
     if decode.returncode != 0 or decode.stderr_tail:
         if reports_invalid_media(decode.stderr_tail, path):
@@ -423,8 +428,8 @@ def ensure_x6_master(
         raise X6ImportError("MediaSDKTest -help cancelled")
     if version.timed_out:
         raise X6ImportError("MediaSDKTest -help timed out during SDK startup")
-    if not version.pipes_drained:
-        raise X6ImportError("MediaSDKTest -help did not close its output pipes")
+    if not complete_diagnostics(version):
+        raise X6ImportError("MediaSDKTest -help incomplete diagnostics from output pipes")
     # The real demo exits with a non-zero code and prints ~8 KiB, below the 64 KiB tail.
     if len(version.stdout_tail) >= DEFAULT_TAIL_LIMIT:
         raise X6ImportError("incomplete SDK version output。SDK 帮助过长，无法确认版本")

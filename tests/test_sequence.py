@@ -133,7 +133,7 @@ def test_evaluator_binding_cut_seam_and_schema(tmp_path):
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("stage", ["hardware", "fallback"])
+@pytest.mark.parametrize("stage", ["hardware", "saturated-hardware", "fallback"])
 def test_incomplete_encode_aborts_instead_of_switching_backend_or_publishing(
     tools, tmp_path, monkeypatch, stage
 ):
@@ -156,6 +156,9 @@ def test_incomplete_encode_aborts_instead_of_switching_backend_or_publishing(
         attempts.append(encoder)
         if encoder == "h264_nvenc":
             # Simulate hardware failure without requiring a GPU.
+            if stage == "saturated-hardware":
+                return SimpleNamespace(returncode=1, stderr_tail=b" " * 65536, cancelled=False,
+                                       timed_out=False, pipes_drained=True)
             return SimpleNamespace(returncode=1, stderr_tail=b"encoder failed", cancelled=False,
                                    timed_out=False, pipes_drained=stage != "hardware")
         result = real_run(self, argv, **kwargs)
@@ -165,13 +168,14 @@ def test_incomplete_encode_aborts_instead_of_switching_backend_or_publishing(
     monkeypatch.setattr(dynamic, "probe_backends", lambda *args: (False, True, []))
     monkeypatch.setattr(FFmpegTools, "run", run)
     result = render_sequence(sequence(source), {source.source_id: source}, tools, out, config, cache=cache)
-    assert attempts == (["h264_nvenc"] if stage == "hardware" else ["h264_nvenc", "libx264"])
+    assert attempts == (["h264_nvenc"] if stage != "fallback" else ["h264_nvenc", "libx264"])
     assert result.status == "failed" and "incomplete" in result.error
     assert not out.exists() and not list(tmp_path.glob("*.partial"))
     assert not cache.root.exists() or not list(cache.root.iterdir())
 
 
-def test_backend_selection_cannot_use_incomplete_diagnostics(monkeypatch, tmp_path):
+@pytest.mark.parametrize("saturated", [False, True])
+def test_backend_selection_cannot_use_incomplete_diagnostics(monkeypatch, tmp_path, saturated):
     from types import SimpleNamespace
     from vibecut.media.ffmpeg import FFmpegTools
     from vibecut.render.dynamic import probe_backends
@@ -180,8 +184,10 @@ def test_backend_selection_cannot_use_incomplete_diagnostics(monkeypatch, tmp_pa
     tools = FFmpegTools(tmp_path / "ffmpeg", tmp_path / "ffprobe")
 
     def run(self, argv, **kwargs):
-        return SimpleNamespace(returncode=0, cancelled=False, timed_out=False, stderr_tail=b"",
-                               duration_s=0.01, pipes_drained="-hwaccel" not in argv)
+        inject = "-hwaccel" in argv
+        return SimpleNamespace(returncode=0, cancelled=False, timed_out=False, duration_s=0.01,
+                               stderr_tail=b" " * 65536 if inject and saturated else b"",
+                               pipes_drained=saturated or not inject)
 
     monkeypatch.setattr(FFmpegTools, "run", run)
     with pytest.raises(ArtifactProcessError, match="incomplete"):
@@ -811,6 +817,8 @@ def test_preview_cache_hit_skips_cold_path_work_and_reads_tool_identity_once(too
         ("remux-timeout", None),
         ("remux-undrained", None),
         ("decode-undrained", None),
+        ("decode-saturated", None),
+        ("remux-saturated", None),
         ("incomplete-count", None),
     ],
 )  # a deadline is no evidence: no attribution at all
@@ -844,6 +852,9 @@ def test_output_side_failures_after_cache_hit_keep_the_good_cache(
 
         def interrupted(self, argv, **kwargs):
             res = real_run(self, argv, **kwargs)
+            if failure in ("decode-saturated", "remux-saturated"):
+                target = "null" if failure == "decode-saturated" else "copy"
+                return replace(res, stderr_tail=b" " * 65536) if target in argv else res
             if failure in ("decode-undrained", "incomplete-count"):
                 if "null" not in argv:
                     return res

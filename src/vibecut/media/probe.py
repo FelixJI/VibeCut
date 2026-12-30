@@ -37,7 +37,7 @@ from vibecut.core.contracts import (
     parse_frac,
 )
 from vibecut.core.proc import DEFAULT_TAIL_LIMIT, ProcessError, run_bounded
-from vibecut.media.ffmpeg import FFmpegTools
+from vibecut.media.ffmpeg import FFmpegTools, complete_diagnostics
 
 PROBE_TIMEOUT_S = 30.0
 
@@ -167,8 +167,7 @@ def _ffprobe_json(tools: FFmpegTools, path: Path, argv_extra: list[str], *, time
         raise ProbeCancelledError("ffprobe metadata cancelled")
     if res.timed_out:
         raise ProbeTimeoutError("ffprobe metadata timed out")
-    if (not res.pipes_drained or len(res.stdout_tail) >= DEFAULT_TAIL_LIMIT
-            or len(res.stderr_tail) >= DEFAULT_TAIL_LIMIT):
+    if not complete_diagnostics(res) or len(res.stdout_tail) >= DEFAULT_TAIL_LIMIT:
         raise ProbeIncompleteError("ffprobe metadata incomplete。未能读完媒体探测结果，请重试")
     if res.returncode != 0 or res.stderr_tail.strip():
         tail = res.stderr_tail.decode("utf-8", "replace")[-500:].strip()
@@ -263,7 +262,7 @@ def _run_ffprobe_to_tempfile(
             raise ProbeCancelledError("ffprobe packet process cancelled")
         if result.timed_out:
             raise ProbeTimeoutError("ffprobe packet process timed out")
-        if not result.pipes_drained:
+        if not complete_diagnostics(result):
             raise ProbeIncompleteError("ffprobe packet scan incomplete。未读全视频包信息，请重试")
         if result.returncode != 0 or result.stderr_tail.strip():
             tail = result.stderr_tail.decode("utf-8", "replace")[-500:].strip()
@@ -498,7 +497,13 @@ def probe_source(
     source, _ = _probe_source_and_streams(
         path, tools, declared_projection=declared_projection, timeout_s=timeout_s, cancel_event=cancel_event,
     )
+    _check_audio_codec(source.audio)
     return source
+
+
+def _check_audio_codec(audio: Optional[AudioStream]) -> None:
+    if audio is not None and not audio.codec.startswith(_ALLOWED_AUDIO_CODECS_PREFIX):
+        raise UnsupportedSourceError(f"audio codec {audio.codec!r} cannot be cut precisely on the shared timeline")
 
 
 def _probe_source_and_streams(
@@ -598,12 +603,9 @@ def _probe_source_and_streams(
 
     audio: Optional[AudioStream] = None
     for s in streams:
-        if s.get("codec_type") != "audio":
-            continue
-        audio = _audio_stream(s)
-        if not audio.codec.startswith(_ALLOWED_AUDIO_CODECS_PREFIX):
-            raise UnsupportedSourceError(f"audio codec {audio.codec!r} cannot be cut precisely on the shared timeline")
-        break
+        if s.get("codec_type") == "audio":
+            audio = _audio_stream(s)
+            break
 
     video = VideoStream(
         index=int(vs["index"]),
@@ -859,7 +861,7 @@ def _preroll_frame(path: Path, tools: FFmpegTools, stream: dict[str, Any], *,
                 raise ProbeCancelledError("preroll probe cancelled")
             if res.timed_out:
                 raise ProbeTimeoutError("preroll probe timed out")
-            if res.returncode != 0 or res.stderr_tail.strip() or not res.pipes_drained:
+            if not complete_diagnostics(res) or res.returncode != 0 or res.stderr_tail.strip():
                 raise ProbeIncompleteError(error)
             report = _ffprobe_json(tools, packet, [
                 "-f", codec, "-apply_cropping", "0", "-read_intervals", "%+#1", "-show_frames",

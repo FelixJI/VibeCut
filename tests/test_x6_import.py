@@ -215,7 +215,7 @@ def test_process_failure_after_creating_partial_does_not_commit_master(tmp_path,
     def fake_run(argv, *, stdout_file=None, stderr_file=None, **kwargs):
         if "-help" in argv:
             return SimpleNamespace(cancelled=False, timed_out=False, pipes_drained=True,
-                                   returncode=4294967295, stdout_tail=HELP_OUTPUT)
+                                   stderr_tail=b"", returncode=4294967295, stdout_tail=HELP_OUTPUT)
         Path(argv[argv.index("-output") + 1]).write_bytes(b"partial")
         if failure == "early-stderr":
             stderr_file.write(b"error: asynchronous write failed\n" + b"diagnostic\n" * 65536)
@@ -397,7 +397,7 @@ def test_sdk_help_with_a_truncated_prefix_cannot_identify_the_sdk(tmp_path, monk
     def fake_run(argv, **kwargs):
         assert "-help" in argv, "the SDK must not run"
         return SimpleNamespace(cancelled=False, timed_out=False, pipes_drained=True,
-                               returncode=4294967295, stdout_tail=tail)
+                               stderr_tail=b"", returncode=4294967295, stdout_tail=tail)
 
     monkeypatch.setattr(insta360, "run_bounded", fake_run)
     with pytest.raises(insta360.X6ImportError, match="incomplete"):
@@ -412,7 +412,7 @@ def test_sdk_help_diagnoses_timeout_drain_and_version_separately(tmp_path, monke
     def fake_run(argv, **kwargs):
         assert "-help" in argv, "the SDK must not run"
         return SimpleNamespace(cancelled=False, timed_out=failure == "timeout", pipes_drained=failure != "drain",
-                               returncode=4294967295,
+                               stderr_tail=b"", returncode=4294967295,
                                stdout_tail=b"SDK version: 3.1.4\n" if failure == "version" else HELP_OUTPUT)
 
     monkeypatch.setattr(insta360, "run_bounded", fake_run)
@@ -571,7 +571,7 @@ def test_probe_default_gives_every_step_its_own_30s_but_an_explicit_deadline_is_
     "decode", "timeout", "cancelled",
     "width", "codec_name", "time_base", "color_space", "pix_fmt", "index",
     "packet-denied", "empty-denied", "partial-in-bounds", "unknown-format",
-    "packet-prefix", "unknown-container", "unknown-track", "empty-streams",
+    "packet-prefix", "packet-saturated", "unknown-container", "unknown-track", "empty-streams",
 ])
 def test_inconclusive_master_check_does_not_trigger_restitch(tmp_path, tools, monkeypatch, failure):
     from dataclasses import replace
@@ -643,6 +643,8 @@ def test_inconclusive_master_check_does_not_trigger_restitch(tmp_path, tools, mo
 
     def packets(argv, **kwargs):
         result = real_packets(argv, **kwargs)
+        if first.path in argv and "-show_packets" in argv and failure == "packet-saturated":
+            return replace(result, stderr_tail=b" " * 65536)
         if first.path in argv and "-show_packets" in argv and failure in ("packet-denied", "empty-denied"):
             if failure == "empty-denied":
                 kwargs["stdout_file"].truncate(0)
@@ -689,7 +691,12 @@ def test_incomplete_audio_recheck_preserves_cached_master_and_project(tmp_path, 
 
     def incomplete(self, argv, **kwargs):
         result = real_run(self, argv, **kwargs)
-        if first.path in argv and "-select_streams" in argv and "a" in argv:
+        if change == "first-codec" and first.path in argv and "-show_format" in argv:
+            report = json.loads(result.stdout_tail)
+            audio, = (stream for stream in report["streams"] if stream["codec_type"] == "audio")
+            audio["codec_name"] = "ac3"
+            return replace(result, stdout_tail=json.dumps(report).encode())
+        if change != "first-codec" and first.path in argv and "-select_streams" in argv and "a" in argv:
             report = json.loads(result.stdout_tail)
             track, = report["streams"]
             if change == "absent":
@@ -702,7 +709,7 @@ def test_incomplete_audio_recheck_preserves_cached_master_and_project(tmp_path, 
         return result
 
     for change in [
-        "absent", "duplicate", "added", {"index": True}, {"duration_ts": True}, {"duration_ts": 24000},
+        "first-codec", "absent", "duplicate", "added", {"index": True}, {"duration_ts": True}, {"duration_ts": 24000},
         {"time_base": "1/24000"}, {"start_pts": 4800}, {"start_pts": False}, {"sample_rate": "44100"},
     ]:
         with monkeypatch.context() as patch:
