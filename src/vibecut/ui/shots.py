@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
     QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from vibecut.core.contracts import CameraView
+from vibecut.core.geometry import wrap_yaw
 from vibecut.ui.timeline import Changes, locate, point_at, ranges
 
 
@@ -142,6 +143,10 @@ class Shots(QWidget):
         if not item:
             return
         n = self._number()
+        self._show_shot(n)
+        self.seek.emit(self.bounds[n][0])
+
+    def _show_shot(self, n):
         clip = self.plan.clips[n - 1]
         start, stop = self.bounds[n]
         source = Path(self.sources[clip.source_id].path).name
@@ -156,7 +161,6 @@ class Shots(QWidget):
             spin.blockSignals(False)
         self._angles(locate(self.plan, start)[2])
         self._show_keys()
-        self.seek.emit(start)
 
     def _trim(self):
         if n := self._number():
@@ -168,27 +172,30 @@ class Shots(QWidget):
             self.seek.emit(self.bounds[n][0] + value - 1)
 
     def _angles(self, view):
-        self.yaw.setValue(view.yaw_deg)
+        self.yaw.setValue(wrap_yaw(view.yaw_deg))
         self.pitch.setValue(view.pitch_deg)
         self.fov.setValue(view.h_fov_deg)
 
     def display(self, tick):
         if not self.plan:
             return
-        n, offset, _ = locate(self.plan, tick)
-        if n == self._number():
-            self.frame.blockSignals(True)
+        n, offset, view = locate(self.plan, tick)
+        if n != self._number():
+            # Follow the decoded picture across cuts without sending a new
+            # seek to the first frame of the selected shot.
+            with QSignalBlocker(self.items):
+                self.items.setCurrentRow(next(i for i in range(self.items.count())
+                                         if self.items.item(i).data(Qt.ItemDataRole.UserRole) == n))
+            self._show_shot(n)
+        with QSignalBlocker(self.frame):
             self.frame.setValue(offset + 1)
-            self.frame.blockSignals(False)
+        self._angles(self.changes.views.get(n, self.changes.keys.get(n, {}).get(offset, view)))
 
     def pick(self, tick, x, y):
         if not self.plan:
             return
-        n, offset, view = point_at(self.plan, tick, x, y)
-        if n != self._number():
-            self.items.setCurrentRow(next(i for i in range(self.items.count())
-                                     if self.items.item(i).data(Qt.ItemDataRole.UserRole) == n))
-        self.frame.setValue(offset + 1)
+        self.display(tick)
+        _, _, view = point_at(self.plan, tick, x, y)
         self._angles(view)
         self.note.emit("已取画面方向。选择“固定本段”或“设关键帧”后保存预览。")
 

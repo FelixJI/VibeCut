@@ -159,4 +159,7 @@ class Preview(QWidget):
     def seek(self, tick):
         if self.player:
             self.pause()
-            self.player.setPosition(round(1000 * tick / self.fps))
+            # QMediaPlayer seeks in milliseconds. At a presentation
+            # boundary it can return the preceding frame, including the
+            # previous shot. Aim inside the requested frame instead.
+            self.player.setPosition(round(1000 * (tick + Fraction(1, 2)) / self.fps))

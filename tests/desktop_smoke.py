@@ -140,9 +140,11 @@ def test_import_preview_compare_reopen_and_export(editor, tmp_path, tools):
     editor.history.setCurrentIndex(0)
     picture(editor, 0, 360, True)
     assert editor.version.path == portrait
-    editor.preview.seek(75)
-    wait_for(editor, lambda: editor.preview.frame >= 74, 8)
-    assert editor.preview.picture.image.pixelColor(180, 320).red() < 30
+    for tick in (59, 60, 61, 75, 119, 0, 1, 2):
+        editor.preview.seek(tick)
+        picture(editor, tick, 360, tick < 60)
+        assert editor.shots.items.currentRow() == tick // 60
+        assert editor.shots.frame.value() == tick % 60 + 1
 
     editor.history.setCurrentIndex(1)
     picture(editor, 0, 640, True)
