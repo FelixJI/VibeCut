@@ -35,9 +35,9 @@ uv run vibecut autocut ./trip panorama.mp4 draft.mp4 --projection equirect --foc
 ```bash
 # 用同一选片制作横版预览
 uv run vibecut render-sequence ./trip draft.analysis.json wide.mp4 --from-analysis --preview
-# 查看已保存版本。看过竖版预览、确认自动取景后再导出成片
+# 查找竖版预览的版本号。确认机位后，把下方示例编号换成该版本号再导出
 uv run vibecut shots ./trip
-uv run vibecut render-sequence ./trip draft.analysis.json final.mp4 --from-analysis --aspect 9:16 --accept-derived
+uv run vibecut recut ./trip 8d46f21a final.mp4 --accept-derived
 ```
 
 ## 分步分析与导出横竖短片
@@ -54,9 +54,31 @@ uv run vibecut render-sequence ./rough draft.json tall.mp4 --from-analysis --asp
 uv run vibecut render-sequence ./rough draft.json final.mp4 --from-analysis --aspect 9:16 --accept-derived
 ```
 
-只分析一次。保存好原片、工程和分析文件，关闭模型后也能换画幅和重渲染。默认横版 16:9，预览 640×360，成片 1920×1080。竖版 9:16 交换宽高，保留视角中心，左右会更窄，建议分别预览。每段固定在分析图像的视图中心，段间直接切镜，移动主体可能离开画面。存在源音轨时按相同时间窗口保留声音。
+只分析一次。保存好原片、工程和分析文件，关闭模型后也能换画幅和重渲染。默认横版 16:9，预览 640×360，成片 1920×1080。竖版 9:16 交换宽高。每段用一个固定机位，段间直接切镜。原片有音轨时保留相同时间窗口的声音。
 
 分析文件可使用 `autocut` 保存的记录或标准 `analyze --out`（v2）。工程必须登记对应原片，单独运行 `analyze` 不会登记素材。每段只取原区间内的源画面，按工程帧率生成完整帧。为保留选片依据画面，必要时会向内调整切点，两端各最多移动一个输出帧。若无法保留证据，或第一张可用画面距离所选入点超过一个输出帧，命令会在保存前拒绝。可在同一条命令后加 `--source-fps`，按已登记原片的帧率重试。无需重新分析，不改变工程的默认帧率。预览和成片请使用相同的帧率选项。命令会显示实际时长和目标差额。`short` 表示选中的素材不够长，`partial` 表示分析不完整。有有效镜头和对应证据时可以先预览，不循环补时。空计划、异常结果、定制采样及证据不匹配的文件不能渲染。新序列独立保存，保留已有手动编辑。普通序列 JSON 仍使用自身的画幅和帧率，不带 `--from-analysis`、`--aspect` 或 `--source-fps`。
+
+### 竖版里看不到横版的主体
+
+先检查竖版预览。横版两侧的景物在竖版中可能被裁掉。用同一份选片换个构图，无需再次推理，也不会修改原版本。
+
+```bash
+# 侧边有持续运动时，尝试给运动方向留白
+uv run vibecut render-sequence ./rough draft.json motion.mp4 --from-analysis --aspect 9:16 --portrait-framing motion --preview
+# 使用预览输出的版本号替换示例编号，确认后直接沿用该版机位
+uv run vibecut recut ./rough 8d46f21a confirmed.mp4 --accept-derived
+```
+
+`autocut` 和 `render-sequence --from-analysis` 新建 9:16 草稿时可选以下 `--portrait-framing` 设置。切换为横版时去掉该选项。
+
+| 设置 | 如何取景 |
+| --- | --- |
+| `auto`（默认） | 保留原中心。只有预览和成片尺寸的原竖版在整段都没有可见细节，且侧边有一个持续、位置稳定的区域时，才转向该区域。 |
+| `center` | 固定在原视图中心，复用旧版竖屏裁切。希望跳过本地构图检测时用这个选项。 |
+| `wide` | 保留所选横版的水平视野。会看到更多上下景物，主体可能变小，边缘拉伸更明显。 |
+| `motion` | 先按 `auto` 判断。若自动转向侧边，原中心可能移出画面。若未转向且局部运动始终在同一侧，再尝试偏移并扩大视野，此时保留原构图的方向范围。细小主体可能变得不明显。 |
+
+检测只读取已选时段的原片画面，需要额外解码。每段小图最多 64 MiB，过长或过短的镜头保留中心构图。命令会逐段说明取景依据和角度。运动也可能来自背景，镜头不会跟随主体，请检查整段再确认。若想直接使用看过的机位，选用 `recut` 和预览版本号。重剪和已有序列不会重新判定取景。
 
 ## 从已有预览重剪
 
@@ -233,7 +255,13 @@ uv run vibecut render-sequence ./proj sequence.json final.mp4
 
 每次最多检查 10 个局部窗口，单次提取最多 960 帧，含黑场复核在内累计最多 4,800 帧。帧预算不够时保留原窗口。在分析文件的 `metering.cache` 中，`edge_frames_decoded` 统计局部检查从原片实际提取的总帧数，`edge_black_frames` 是其中为复核黑场提取的帧数，均不含定位时解码器的预读。局部检查时，FFmpeg 通过 `fd:` 从程序已打开的文件定位和读取，请使用支持此协议的构建（可用 `ffmpeg -protocols` 查看）。原片复核结果通过分析结束时的源文件校验后才会写入缓存。再次分析可复用局部结果，无需额外的看图请求。这项检查不能识别所有空镜，也不跟踪主体。
 
-观察缓存与重点无关，改重点/目标时长仅重算选片；源内容、规范资产、工具、采样视图、模型、推理参数和 schema/prompt 版本参与相应缓存身份。结果中的候选、观察和证据保留 source/time/view ID；分析结果 schema v2 的选片只能引用该候选窗口内实际观察的 img_ids；时间/source/view 由应用从已验证图像派生，文字阶段禁止生成 bbox、任意时间或主体精确位置。输出方向明确为 view-center 视图方向，不声称主体定位。观察描述合同/prompt 保持 v1；视觉缓存升为 v2，因为旧毫秒取帧不能证明图片与所记时间等价。采样由真实包 PTS 验证的 CFR 映射到显示帧，时间用精确有理数，重复帧去重；规范资产首 PTS 可非零，输入侧 seek 后按保留的真实 PTS 精确取帧，廉价特征另按 asset_id 隔离；选片 prompt、算法版本及独立 token 预算入选片缓存键。finish_reason=length 明确报告 output-truncated，不接受截断或空白内容为成功。AI 草稿不覆盖工程、人工锁定选择或既有结果文件；`to_edit_plan` 生成 derived 相机路径，导出前仍需用户确认。一个工程从探测到结果提交一直持独占作业锁，提交前复核 revision。
+**修改剪辑重点或升级后，哪些步骤需要重跑？**　画面观察与剪辑重点无关。原片、分析用的资产和工具、采样视图、模型及推理参数都相同时，只改重点或目标时长可以复用已验证的观察。分析中断后，换一个未占用的输出名在原工程重试，已通过校验的批次也能复用。
+
+观察提示已更新为 `observe-v4-brief-scenes`。模型用简短中文词组描述场景，在主体列表中保留颜色、动作和局部入镜等信息。模型漏填人物构图，或生成的观察、选片中同一字段出现两次，程序会请求纠正，最多一次。当前提示下的缓存如果缺少人物构图，会重新分析受影响的批次。服务返回的模型清单或响应本身有重复字段时，会直接停止。升级后首次重新分析会重算旧提示下的画面观察和旧规则下的选片，可能再次花费较长时间。已保存且仍符合当前校验规则的分析可以直接用 `render-sequence --from-analysis --preview` 重放，无需重新推理。分析文件和视觉缓存的格式版本仍为 v2。
+
+选片只能引用候选窗口内实际观察的 `img_ids`。时间、来源和机位由应用从已验证图像派生，文字阶段不能指定边界框、任意时间或主体的精确位置。输出方向取视图中心。视觉缓存 v2 隔离了旧的毫秒取帧结果，因为无法证明画面与记录时间一致。采样使用真实包 PTS 验证的 CFR，将有理数时间映射到显示帧并去重。规范资产首 PTS 可非零，输入侧 seek 后按保留的真实 PTS 精确取帧。廉价特征另按 `asset_id` 隔离。选片缓存还区分选片提示、算法版本和独立的 token 预算。
+
+`finish_reason=length` 会报告 `output-truncated`，截断或空白内容不能视为成功。AI 草稿保留原工程、手工锁定的选择和既有结果文件。`to_edit_plan` 生成 `derived` 相机路径，导出前仍需用户确认。一个工程从探测到结果提交一直持有独占作业锁，提交前复核 revision。
 
 离线诊断先运行 `tests/test_analysis_transport.py`、`tests/test_analysis_model.py` 和 `tests/test_analysis_service.py`：这些只使用回环假服务与合成素材，不证明真实模型语义准确。未启动/未加载/无视觉能力、结构化输出失败、超时、OOM、取消都有 stage/code；断网运行需已就绪的本地模型。提示和 JPEG 仅发往配置的回环服务，禁止外部重定向；计量不记录提示、图像或模型思维文本。结果 JSON 本身含用户重点与内容描述，应由用户保存在本机。
 

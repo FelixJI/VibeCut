@@ -21,7 +21,6 @@ overwritten by a late response, and manual locks stay untouched.
 from __future__ import annotations
 
 import math
-import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass, replace
@@ -448,7 +447,7 @@ def _cheap_features(source, asset, tools, cache, sampling, config, cancel_event,
 
 def _observe(source, asset, tools, cache, client, config, sampling, metering, cancel_event, observations, asset_timing):
     """Per-sample batches of perspective JPEGs; cached per batch (prompt-free)."""
-    from vibecut.analysis.extract import extract_perspective_jpeg
+    from vibecut.analysis.extract import extract_perspective_batch
     from vibecut.analysis.errors import ValidationFailureError
     from vibecut.analysis.validate import observations_for_batch
 
@@ -456,7 +455,6 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
     image_sampling.pop("feature_binning", None)  # the JPEGs depend only on the sampling geometry and time
     hits = misses = 0
     partial_reason: Optional[str] = None
-    out_dir = Path(tempfile.mkdtemp(prefix="vibecut-analysis-views-"))
     try:
         # All batches in this stage use the same tools. Re-probe on the next job.
         build = _tool_identity(tools, config, cancel_event)
@@ -479,7 +477,7 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                 hit = cache.get(key)
                 if hit is not None:
                     try:
-                        cached = observations_for_batch(hit[0], meta)
+                        cached = observations_for_batch(hit[0], meta, require_framing=True)
                     except ValidationFailureError:
                         pass  # Rebuild this derived batch through the normal request budget.
                     else:
@@ -493,13 +491,11 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                 if metering.model_time_s >= config.total_model_budget_s:
                     partial_reason = f"observation skipped: model time budget {config.total_model_budget_s}s reached"
                     continue
-                images: list[tuple[str, bytes]] = []
-                for iid, tt, v in img_metas:
-                    jpeg = extract_perspective_jpeg(
-                        tools, asset.path, tt, v, out_dir,
-                        cancel_event=cancel_event, timing=asset_timing, timeout_s=config.ffmpeg_timeout_s,
-                    )
-                    images.append((iid, jpeg.read_bytes()))
+                jpegs = extract_perspective_batch(
+                    tools, asset.path, t, chunk, cancel_event=cancel_event, timing=asset_timing,
+                    timeout_s=config.ffmpeg_timeout_s, max_input_bytes=config.max_request_input_bytes,
+                )
+                images = list(zip(meta, jpegs, strict=True))
                 obs, _repair = client.observe(images, meta, cancel_event=cancel_event)
                 observations.extend(obs)
                 cache.put_atomic(key, meta={
@@ -507,9 +503,6 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                     "observations": [o.to_json() for o in obs],
                 })
     finally:
-        import shutil
-
-        shutil.rmtree(out_dir, ignore_errors=True)
         # counters survive cancellation/failure: confirmed batches stay
         # observable in the metering report (AC5/AC7)
         metering.cache["observation_batches_hit"] = hits

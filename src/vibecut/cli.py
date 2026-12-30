@@ -189,6 +189,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("output", type=Path, help="新预览 .mp4，旁边同时保存同名 .analysis.json")
     preview.add_argument("--aspect", choices=("16:9", "9:16"), default="16:9", help="预览画幅，默认 16:9")
     preview.add_argument("--source-fps", action="store_true", help="按原片帧率预览，保留既有工程帧率设置")
+    for draft in (preview, p_sequence):
+        draft.add_argument("--portrait-framing", choices=("auto", "center", "wide", "motion"),
+                           help="仅限从分析新建的 9:16。auto 默认保留原构图，空画面尝试取侧景。"
+                                "center 固定原中心，wide 保留横向视野，motion 还可给侧边运动留白")
     preview.add_argument("--cpu", action="store_true", help="只用 CPU 预览")
     preview.add_argument("--render-timeout", type=float, default=600.0, help="预览渲染限时，默认 600 秒")
     p_auto.set_defaults(preview=True, accept_derived=False, unique_suffix=False, json=False)
@@ -666,11 +670,30 @@ def _cmd_sequence(args):
         return _render_plan_locked(args, project, tools, plan)
 
 
+def _report_portrait(plan, reasons):
+    advice = {
+        "center": "沿用原视角中心",
+        "wide": "保留横向视野，边缘可能变形",
+        "side": "原竖版取景没有可见细节，移向单一侧边区域",
+        "motion": "为持续的侧边运动留出空间，运动也可能来自背景",
+        "unchanged": "缺少可靠的改向依据，保留原构图",
+        "limit": "镜头长度超出检测范围，保留原构图",
+        "locked": "沿用既有机位",
+    }
+    print("竖版构图  每段使用固定机位，请预览检查主体是否入镜。")
+    for index, (clip, reason) in enumerate(zip(plan.clips, reasons, strict=True), 1):
+        view = clip.path.evaluate(clip.cut_in_rel)
+        print(f"  第 {index} 段  {advice[reason]}  水平方向 {view.yaw_deg:.1f}°  "
+              f"俯仰 {view.pitch_deg:.1f}°  水平视野 {view.h_fov_deg:.1f}°")
+    if any(reason != "center" for reason in reasons):
+        print("可在竖版离线预览命令中使用 --portrait-framing center 恢复原中心构图。", flush=True)
+
+
 def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
     import vibecut.core.jobs as jobs
     from vibecut.core.cache import Cache
     from vibecut.render.dynamic import render_sequence
-    from vibecut.render.static import StaticRenderConfig
+    from vibecut.render.static import PortraitRequest, StaticRenderConfig
 
     if not (args.preview or args.accept_derived) and any(
         clip.path.camera.provenance == "derived" for clip in plan.clips
@@ -679,8 +702,10 @@ def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
     plan.validate_sources(project.sources)
     job_id = jobs.new_job_id()
 
-    def register():
-        project.sequences[job_id] = plan
+    def register(actual=plan, reasons=()):
+        if reasons:
+            _report_portrait(actual, reasons)
+        project.sequences[job_id] = actual
         project.save()
         for status in ("queued", "running"):
             project.add_job_event(jobs.make_event(job_id, project.revision, status))
@@ -688,7 +713,11 @@ def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
     # Check the media before saving a new draft or revision. Reuse the
     # renderer's source check without another full read of the panorama.
     with _RenderInterrupt() as cancel_event:
-        defer_registration = args.command in ("recut", "autocut") or args.from_analysis
+        new_draft = args.command == "autocut" or getattr(args, "from_analysis", False)
+        defer_registration = new_draft or args.command == "recut"
+        portrait = None
+        if new_draft and plan.aspect == "9:16":
+            portrait = PortraitRequest(args.portrait_framing or "auto", register)
         if not defer_registration:
             register()
         width, height = (640, 360) if args.preview else (1920, 1080)
@@ -702,18 +731,28 @@ def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
                                  protected_paths=_project_media_paths(project), output_folder=output_folder,
                                  cache=Cache(project.path.parent / ".vibecut-cache"), job_id=job_id,
                                  cancel_event=cancel_event,
-                                 accept_derived=args.accept_derived, on_ready=register if defer_registration else None)
+                                 accept_derived=args.accept_derived, portrait=portrait,
+                                 on_ready=register if defer_registration and not portrait else None)
         if job_id not in project.sequences:
             _report_render_events(result)
             return _render_failure(result)
         code = _record_result(project, result, job_id, show_events=True)
-    if code == EXIT_OK and args.command == "autocut":
-        print(f"预览版本  {job_id}")
+    if code == EXIT_OK and args.preview and (args.command == "autocut" or portrait is not None):
         project_arg = _example_path(project.path, "PROJECT")
         command = _cli_command()
-        print(f"查看镜头  {command} shots {project_arg} {job_id}")
-        print(f"重剪预览  {command} recut {project_arg} {job_id} {_preview_target(args)}")
-        print("请先看过预览，确认自动机位后再将 --preview 换成 --accept-derived 导出成片。")
+        print(f"预览版本  {job_id}")
+        if args.command == "autocut":
+            print(f"查看镜头  {command} shots {project_arg} {job_id}")
+            print(f"重剪预览  {command} recut {project_arg} {job_id} {_preview_target(args)}")
+        if portrait is not None:
+            cpu = " --cpu" if args.cpu else ""
+            if project_arg == "PROJECT":
+                print("请把 PROJECT 换成实际工程路径。")
+            print("检查整段预览后，把 FINAL.mp4 换成成片路径。")
+            print(f"确认此版机位后导出  {command} recut {project_arg} {job_id} "
+                  f"FINAL.mp4 --accept-derived --unique-suffix{cpu}")
+        else:
+            print("请先看过预览，确认自动机位后再将 --preview 换成 --accept-derived 导出成片。")
     return code
 
 
@@ -987,9 +1026,12 @@ def _preview_analysis_locked(args, project, tools, payload, draft, folder):
         tip = "示例中的 PROJECT、ANALYSIS.json 和 PREVIEW.mp4 是占位符，请换成实际路径。"
         print(tip if _can_print(tip) else "Replace PROJECT, ANALYSIS.json and PREVIEW.mp4 with the actual paths.")
     fps = " --source-fps" if args.source_fps else ""
+    framing = f" --portrait-framing {args.portrait_framing}" if args.portrait_framing else ""
     print("以下示例在预览目录生成新文件，重名时自动编号。")
     print(f"离线重试或换画幅  {_cli_command()} render-sequence {project_arg} {draft_arg} "
-          f"{target} --from-analysis --aspect {args.aspect}{fps}", flush=True)
+          f"{target} --from-analysis --aspect {args.aspect}{fps}{framing}", flush=True)
+    if framing:
+        print("改为横版时请同时去掉 --portrait-framing 及其参数。")
     print(f"制作平面预览  {args.output}", flush=True)
     return _render_plan_locked(args, project, tools, plan, output_folder=folder)
 
@@ -1242,6 +1284,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "recut": _cmd_sequence,
     }
     try:
+        if getattr(args, "portrait_framing", None) and (
+                args.aspect != "9:16" or (args.command != "autocut" and not args.from_analysis)):
+            raise ValueError("--portrait-framing 仅适用于 autocut 或 render-sequence --from-analysis 的 --aspect 9:16")
         return handlers[args.command](args)
     except ProjectError as exc:
         print(f"error: {exc}", file=sys.stderr)
