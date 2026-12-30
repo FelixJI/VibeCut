@@ -850,7 +850,7 @@ def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monke
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("fault", ["undrained", "damaged", "cancel"])
+@pytest.mark.parametrize("fault", ["undrained", "damaged", "short-scan", "cancel"])
 def test_failed_view_batch_never_reaches_model_and_retry_reuses_prior_batch(
         fault, luma_source, lm, tools, tmp_path, monkeypatch):
     from dataclasses import replace
@@ -878,14 +878,20 @@ def test_failed_view_batch_never_reaches_model_and_retry_reuses_prior_batch(
                 # prevent directory cleanup on Windows.
                 cancel.set()
                 return replace(result, pipes_drained=False)
-            # Keep SOI, EOI and *consistent* packet length while cutting
-            # through the first quantisation table of an actual image.
+            # Return a length-consistent packet with both JPEG markers.
+            # Even valid tables cannot make up for missing picture data.
             data = result.stdout_tail
             start = data.index(b"05dc", data.index(b"movi") + 4)
             size = int.from_bytes(data[start + 4:start + 8], "little")
             image = data[start + 8:start + 8 + size]
             assert len(image) > 64 and image.endswith(b"\xff\xd9")
-            packet = (66).to_bytes(4, "little") + image[:64] + image[-2:]
+            cut = 64
+            if fault == "short-scan":
+                size_field = image.index(b"\xff\xda") + 2
+                start_scan = size_field + int.from_bytes(image[size_field:size_field + 2], "big")
+                cut = start_scan + (len(image) - 2 - start_scan) * 3 // 4
+            short = image[:cut] + image[-2:]
+            packet = len(short).to_bytes(4, "little") + short + bytes(len(short) % 2)
             return replace(result, stdout_tail=data[:start + 4] + packet + data[start + 8 + size + size % 2:])
         return result
 

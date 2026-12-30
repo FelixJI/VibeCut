@@ -269,7 +269,7 @@ def extract_perspective_batch(
         # A saturated tail may already have lost its prefix.
         if len(data) >= limit:
             raise BudgetExhaustedError("request exceeds image/input-byte budget")
-        for image in read_views(data, group):
+        for image in read_views(data, group, check=remaining):
             remaining()
             encoded_bytes += 4 * ((len(image) + 2) // 3)
             if max_input_bytes is not None and encoded_bytes > max_input_bytes:

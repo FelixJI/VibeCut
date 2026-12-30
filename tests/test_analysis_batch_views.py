@@ -97,8 +97,16 @@ def test_packet_identity_and_integrity(tools, tmp_path):
     first, second = (_packet(i, image) for i, image in enumerate(images))
     assert read_views(header + second + first, views) == tuple(images)
 
+    def cancel():
+        raise ModelCancelledError("stop while reading")
+
+    with pytest.raises(ModelCancelledError):
+        read_views(header + second + first, views, check=cancel)
+
     scan = images[1].index(b"\xff\xda") + 2
     end = scan + int.from_bytes(images[1][scan:scan + 2], "big")
+    mid = (end + len(images[1]) - 2) // 2
+
     def without_table(marker):
         pos = images[1].index(marker) + 2
         size = int.from_bytes(images[1][pos:pos + 2], "big")
@@ -114,6 +122,9 @@ def test_packet_identity_and_integrity(tools, tmp_path):
         header + first + _packet(1, images[1][:end] + b"\xff\xd9"),
         header + first + _packet(1, images[1][:end + 1] + b"\xff\xd9"),
         header + first + _packet(1, images[1][:scan - 2] + b"\xff\xd9"),
+        header + first + _packet(1, images[1][:-3] + b"\xff\xd9"),
+        header + first + _packet(1, images[1][:mid] + bytes(len(images[1]) - mid - 2) + b"\xff\xd9"),
+        header + first + _packet(1, images[1][:-2] + b"\0\xff\xd9"),
         header + first + _packet(1, images[1] + images[1]),
     ):
         with pytest.raises(ExtractionError):
