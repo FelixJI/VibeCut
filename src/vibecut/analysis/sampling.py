@@ -1,9 +1,11 @@
 """Full-time-span sampling plan over the canonical panorama asset.
 
-Two planners share one :class:`SamplingPlan` contract:
+The planners share one :class:`SamplingPlan` contract:
 
   * :func:`plan_sampling` - the default, evenly spread bin midpoints snapped
     to verified displayed frames (unchanged default flow);
+  * :func:`include_marked_times` - pin requested source frames inside
+    the standard budget while retaining coverage of the rest of the video;
   * :func:`plan_sampling_with_nominations` - *experiment A* (issue #12): an
     explicit, opt-in planner that fixes the 8 uniform anchors of
     ``plan_sampling(samples=8)`` and adds at most 4 change points from
@@ -17,6 +19,7 @@ Two planners share one :class:`SamplingPlan` contract:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Iterable
@@ -35,11 +38,11 @@ FEATURE_BINNING_NEAREST = "nearest-sample"
 
 @dataclass(frozen=True)
 class SamplingPlan:
-    """Evenly spread sample times x observation views (covers the whole span).
+    """Ordered sample times x observation views over the source timeline.
 
     ``feature_binning`` names the cheap-feature binning rule the plan was
     built for. The default ``"uniform"`` keeps the historical identity and
-    equal-width bins; ``"nearest-sample"`` (experiment A) bins decoded frames
+    equal-width bins; ``"nearest-sample"`` (marked times and experiment A) bins decoded frames
     at the midpoints between the *actual* sample times and is part of the
     cache identity so the two semantics never share an entry.
     """
@@ -81,7 +84,7 @@ class SamplingPlan:
         """Cache-facing identity of the sampling itself (prompt-independent).
 
         Default plans keep the exact historical three-key identity; only the
-        experimental binning rule adds a key, so existing caches stay valid.
+        non-uniform binning rule adds a key, so existing caches stay valid.
         """
         ident = {
             "duration_s": f"{self.duration_s.numerator}/{self.duration_s.denominator}",
@@ -154,6 +157,81 @@ def plan_sampling(duration_s: Fraction, *, samples: int, views: tuple[ViewSpec, 
             raise ValueError("verified CFR duration must contain whole displayed frames")
         times = tuple(sorted({Fraction(min(int(t * fps), int(frame_count) - 1)) / fps for t in times}))
     return SamplingPlan(times=times, views=views, duration_s=duration_s)
+
+
+def parse_sample_time(text: str) -> Fraction:
+    """Read source-relative seconds, MM:SS or HH:MM:SS exactly."""
+    text = text.strip()
+    if len(text) <= 64 and re.fullmatch(r"[0-9]+(?:/[0-9]+|(?::[0-5][0-9]){0,2}(?:\.[0-9]+)?)", text):
+        try:
+            seconds = Fraction(0)
+            for field in text.split(":"):
+                seconds = 60 * seconds + Fraction(field)
+            return seconds
+        except ZeroDivisionError:
+            pass
+    raise ValueError("--at 需要非负秒数或时间码，例如 49.4、1001/30000、00:49.4 或 01:02:03")
+
+
+def include_marked_times(
+    uniform: SamplingPlan, requested: tuple[Fraction, ...], *, verified_fps: Fraction,
+) -> tuple[SamplingPlan, tuple[Fraction, ...]]:
+    """Keep marked frames in the standard sample budget and report their source-relative times."""
+    if not requested:
+        return uniform, ()
+    if uniform.feature_binning != FEATURE_BINNING_UNIFORM:
+        raise ValueError("--at 不能与实验采样混用")
+    fps = Fraction(verified_fps)
+    count = uniform.duration_s * fps
+    if fps <= 0 or count.denominator != 1:
+        raise ValueError("--at 需要已验证的显示帧时钟")
+    baseline = uniform.frame_indices(fps)
+    pinned = set()
+    for t in requested:
+        if type(t) not in (int, Fraction) or not 0 <= t < uniform.duration_s:
+            raise ValueError(f"--at 必须在原片范围内，从 0 秒起且小于 {uniform.duration_s} 秒")
+        # Each verified frame is visible until (but not including) the next PTS.
+        pinned.add(int(t * fps))
+    if len(pinned) > len(baseline):
+        raise ValueError(f"--at 指定了 {len(pinned)} 个不同帧，本次只能采样 {len(baseline)} 个时刻。"
+                         "请减少标记或增加 --samples 和 --max-requests")
+    actual = tuple(Fraction(i) / fps for i in sorted(pinned))
+    frames = sorted(pinned.union(baseline))
+    if len(frames) == len(baseline):
+        return uniform, actual
+
+    def cost(i):
+        # Removing an interior point joins two gaps. At the ends there
+        # is no sample on the far side, so count the entire uncovered
+        # distance instead of half. Break ties near the user's marks.
+        if i == 0:
+            gap = 2 * frames[1]
+        elif i == len(frames) - 1:
+            gap = 2 * (int(count) - 1 - frames[-2])
+        else:
+            gap = frames[i + 1] - frames[i - 1]
+        return gap, min(abs(frames[i] - t) for t in pinned)
+
+    while len(frames) > len(baseline):
+        removable = (i for i, frame in enumerate(frames) if frame not in pinned)
+        frames.pop(min(removable, key=cost))
+    times = tuple(Fraction(frame) / fps for frame in frames)
+    return replace(uniform, times=times, feature_binning=FEATURE_BINNING_NEAREST), actual
+
+
+def observation_slots(
+    plan: SamplingPlan, layout: SamplingPlan, marked: tuple[Fraction, ...], *, verified_fps: Fraction,
+) -> tuple[tuple[Fraction, str], ...]:
+    """Observe marks first without changing the IDs of retained images.
+
+    The model sees only one instant per request. Keep the original slot
+    names for uniform samples and name inserted frames by their verified
+    displayed position. Moving one mark cannot rename another picture.
+    """
+    names = {t: f"s{i:02d}" for i, t in enumerate(layout.times)}
+    slots = [(t, names.get(t, f"f{frame}"))
+             for t, frame in zip(plan.times, plan.frame_indices(verified_fps), strict=True)]
+    return tuple(sorted(slots, key=lambda item: item[0] not in marked))
 
 
 def experiment_baseline(duration_s: Fraction, *, verified_fps: Fraction, samples: int = EXPERIMENT_SAMPLES,
