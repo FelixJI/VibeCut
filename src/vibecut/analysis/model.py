@@ -392,7 +392,9 @@ class ModelClient:
                     isinstance(row, dict) and not row.keys() <= fields.keys() for row in rows
                 ):
                     raise ValidationFailureError("unexpected fields in observation response")
-            return validate.observations_for_batch(raw, {img_id: meta[img_id] for img_id in img_ids})
+            return validate.observations_for_batch(
+                raw, {img_id: meta[img_id] for img_id in img_ids}, require_framing=True,
+            )
 
         return self._chat_with_repair(
             messages, OBSERVE_RESPONSE_SCHEMA, "view_observations",

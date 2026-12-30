@@ -479,7 +479,7 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                 hit = cache.get(key)
                 if hit is not None:
                     try:
-                        cached = observations_for_batch(hit[0], meta)
+                        cached = observations_for_batch(hit[0], meta, require_framing=True)
                     except ValidationFailureError:
                         pass  # Rebuild this derived batch through the normal request budget.
                     else:

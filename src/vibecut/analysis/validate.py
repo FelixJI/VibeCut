@@ -142,10 +142,14 @@ def validate_observations(raw: Any, provided_img_ids: frozenset[str]) -> list[di
     return out
 
 
-def observations_for_batch(raw: Any, frames: dict[str, tuple[Fraction, str]]) -> list[Observation]:
-    """Bind validated descriptions to the times and views of the supplied images."""
+def observations_for_batch(
+    raw: Any, frames: dict[str, tuple[Fraction, str]], *, require_framing: bool = False,
+) -> list[Observation]:
+    """Bind validated descriptions. Only legacy records may omit person framing."""
     observations = []
     for item in validate_observations(raw, frozenset(frames)):
+        if require_framing and item["person_framing"] is None:
+            raise ValidationFailureError("missing required person_framing in observation")
         img_id = item["img_id"]
         time_rel, view_id = frames[img_id]
         observations.append(Observation(

@@ -146,10 +146,12 @@ class OfflineLM:
 
 
 def observe_payload(img_ids: list[str], *, scene: str = "synthetic scene", quality: str = "good",
-                    motion: str = "slight", subjects: list[str] | None = None) -> dict:
-    subjects = subjects if subjects is not None else ["synthetic marker"]
+                    motion: str = "slight", subjects: list[str] | None = None,
+                    framing: str = "primary") -> dict:
+    subjects = subjects if subjects is not None else ["synthetic presenter"]
     return {"observations": [
-        {"img_id": i, "subjects": subjects, "scene": scene, "quality": quality, "motion_hint": motion}
+        {"img_id": i, "subjects": subjects, "scene": scene, "quality": quality,
+         "motion_hint": motion, "person_framing": framing}
         for i in img_ids
     ]}
 
