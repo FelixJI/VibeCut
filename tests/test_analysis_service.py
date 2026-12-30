@@ -850,8 +850,9 @@ def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monke
 
 
 @requires_ffmpeg
+@pytest.mark.parametrize("fault", ["undrained", "damaged", "cancel"])
 def test_failed_view_batch_never_reaches_model_and_retry_reuses_prior_batch(
-        luma_source, lm, tools, tmp_path, monkeypatch):
+        fault, luma_source, lm, tools, tmp_path, monkeypatch):
     from dataclasses import replace
     from vibecut.media.proxy import ensure_proxy
 
@@ -860,34 +861,49 @@ def test_failed_view_batch_never_reaches_model_and_retry_reuses_prior_batch(
     fill_observe_script(lm, 2)
     lm.chat_script.append({"content": {"selections": []}})
     produced = []
+    cancel = threading.Event()
     run = type(tools).run
 
-    def delay_diagnostics(self, argv, **options):
+    def interrupt_second(self, argv, **options):
         result = run(self, argv, **options)
-        paths = [Path(arg) for arg in argv if str(arg).endswith(".jpg")]
-        if paths:
-            assert result.returncode == 0 and all(path.is_file() for path in paths)
-            produced.append(paths)
-            if len(produced) == 2:
+        if argv[-2:] != ("avi", "pipe:1"):
+            return result
+        assert result.returncode == 0 and result.pipes_drained
+        produced.append(argv.count("-map"))
+        if len(produced) == 2:
+            if fault == "undrained":
                 return replace(result, pipes_drained=False)
+            if fault == "cancel":
+                # Even a late stop must win. No temporary JPEG handle can
+                # prevent directory cleanup on Windows.
+                cancel.set()
+                return replace(result, pipes_drained=False)
+            # Keep SOI, EOI and *consistent* packet length while cutting
+            # through the first quantisation table of an actual image.
+            data = result.stdout_tail
+            start = data.index(b"05dc", data.index(b"movi") + 4)
+            size = int.from_bytes(data[start + 4:start + 8], "little")
+            image = data[start + 8:start + 8 + size]
+            assert len(image) > 64 and image.endswith(b"\xff\xd9")
+            packet = (66).to_bytes(4, "little") + image[:64] + image[-2:]
+            return replace(result, stdout_tail=data[:start + 4] + packet + data[start + 8 + size + size % 2:])
         return result
 
     def observe():
         return analyze(luma_source, asset, tools, cache, _config(samples=2), parse_focus("人物优先"),
-                       transport=LoopbackTransport(lm.base_url, request_timeout_s=10.0))
+                       transport=LoopbackTransport(lm.base_url, request_timeout_s=10.0), cancel_event=cancel)
 
-    monkeypatch.setattr(type(tools), "run", delay_diagnostics)
+    monkeypatch.setattr(type(tools), "run", interrupt_second)
     report = observe()
-    assert report.status == "failed" and report.plan is None
-    assert len(report.observations) == 8
-    assert [len(group) for group in produced] == [8, 6]
+    assert report.status == ("cancelled" if fault == "cancel" else "failed")
+    assert report.plan is None and len(report.observations) == 8
+    assert produced == [8, 6]
     assert [r["images"] for r in lm.chat_calls] == [8]
-    assert all(not path.parent.exists() for group in produced for path in group)
 
+    cancel.clear()
     resumed = observe()
     assert resumed.status in ("succeeded", "partial")
     assert len(resumed.observations) == 28 and resumed.observations[:8] == report.observations
     assert resumed.metering.cache["observation_batches_hit"] == 1
-    assert [len(group) for group in produced] == [8, 6, 6, 8, 6]
+    assert produced == [8, 6, 6, 8, 6]
     assert [r["images"] for r in lm.chat_calls] == [8, 6, 8, 6, 0]
-    assert all(not path.parent.exists() for group in produced for path in group)

@@ -152,7 +152,8 @@ def _display_pts(timing: AssetTiming, t_rel: Fraction) -> int:
     return timing.first_pts + int(ticks)
 
 
-def _write_perspectives(tools, media_path, timing, pts, outputs, cancel_event, timeout_s):
+def _project(tools, media_path, timing, pts, views, cancel_event, timeout_s, *,
+             output: Path | None = None, tail_limit: int = 65536):
     from subprocess import TimeoutExpired
 
     from vibecut.core.contracts import CameraView
@@ -161,20 +162,29 @@ def _write_perspectives(tools, media_path, timing, pts, outputs, cancel_event, t
 
     tb = timing.time_base
     seek = max(0, int(pts * tb - timing.timeline_origin) - 1)
-    # One decoder. Repeat every output option, including the exact PTS
-    # gate, so each filter graph sees the very same displayed picture.
     args = [
         "-n", "-xerror", "-abort_on", "empty_output_stream", "-filter_threads", "1",
-        "-copyts", "-ss", str(seek), "-i", str(media_path),
+        "-copyts", "-ss", str(seek), "-i", str(media_path), "-an",
     ]
-    for view, path in outputs:
+    for index, view in enumerate(views):
         camera = CameraView(view.yaw_deg, view.pitch_deg, view.roll_deg, view.h_fov_deg)
         vf = (f"settb=expr={tb.numerator}/{tb.denominator},trim=start_pts={pts}:end_pts={pts + 1},"
               + v360_filter(camera, view.width, view.height))
-        args.extend(["-map", "0:v:0", "-an", "-frames:v", "1", "-fps_mode", "passthrough",
-                     "-vf", vf, "-q:v", "4", str(path)])
+        # Select by the original displayed PTS first. Give each AVI stream
+        # a zero origin so a late sample cannot induce empty padding frames.
+        args.extend(["-map", "0:v:0"])
+        if output is None:
+            args.extend([f"-filter:v:{index}", vf + ",setpts=PTS-STARTPTS"])
+        else:
+            args.extend(["-vf", vf])
+    args.extend(["-frames:v", "1", "-fps_mode", "passthrough", "-q:v", "4"])
+    if output is None:
+        args.extend(["-c:v", "mjpeg", "-f", "avi", "pipe:1"])
+    else:
+        args.append(str(output))
+    options = {"tail_limit": tail_limit} if output is None else {}
     try:
-        res = tools.run(tools.ffmpeg_argv(*args), timeout_s=timeout_s, cancel_event=cancel_event)
+        res = tools.run(tools.ffmpeg_argv(*args), timeout_s=timeout_s, cancel_event=cancel_event, **options)
     except (OSError, ProcessError, TimeoutExpired) as exc:
         if cancel_event is not None and cancel_event.is_set():
             raise ModelCancelledError("perspective extraction cancelled", stage="extraction") from exc
@@ -184,8 +194,7 @@ def _write_perspectives(tools, media_path, timing, pts, outputs, cancel_event, t
     if cancel_event is not None and cancel_event.is_set():
         raise ModelCancelledError("perspective extraction cancelled", stage="extraction")
     _require_ffmpeg_ok(res, f"perspective extraction at PTS {pts}")
-    if any(not path.is_file() or not path.stat().st_size for _, path in outputs):
-        raise ExtractionError("perspective jpeg missing or empty")
+    return res.stdout_tail if output is None else None
 
 
 def extract_perspective_jpeg(
@@ -203,7 +212,9 @@ def extract_perspective_jpeg(
     pts = _display_pts(timing, t_rel)
     safe_view = "".join(c if c.isalnum() or c in "+-._" else "_" for c in view.view_id)
     out = out_dir / f"pts{pts}_v{safe_view}.jpg"
-    _write_perspectives(tools, media_path, timing, pts, [(view, out)], cancel_event, timeout_s)
+    _project(tools, media_path, timing, pts, (view,), cancel_event, timeout_s, output=out)
+    if not out.is_file() or not out.stat().st_size:
+        raise ExtractionError("perspective jpeg missing or empty")
     return out
 
 
@@ -219,6 +230,7 @@ def extract_perspective_batch(
 ) -> tuple[bytes, ...]:
     """Read exactly one observation request, in order, or return no images."""
     from vibecut.analysis.errors import BudgetExhaustedError
+    from vibecut.analysis.view_packets import read_views
 
     deadline = time.monotonic() + timeout_s
 
@@ -236,27 +248,32 @@ def extract_perspective_batch(
     remaining()
     images = []
     encoded_bytes = 0
-    with tempfile.TemporaryDirectory(prefix="vibecut-analysis-views-") as folder:
-        while len(images) < len(views):
-            outputs = []
-            pixels = 0
-            for i in range(len(images), len(views)):
-                view = views[i]
-                pixels += view.width * view.height
-                if outputs and pixels > _MAX_BATCH_PIXELS:
-                    break
-                # Never use a view ID as a filename, even on case-insensitive volumes.
-                outputs.append((view, Path(folder) / f"{i}.jpg"))
-            _write_perspectives(tools, media_path, timing, pts, outputs, cancel_event, remaining())
-            for _, path in outputs:
-                remaining()
-                # Lower bound. ModelClient still checks the entire serialised request.
-                encoded_bytes += 4 * ((path.stat().st_size + 2) // 3)
-                if max_input_bytes is not None and encoded_bytes > max_input_bytes:
-                    raise BudgetExhaustedError("request exceeds image/input-byte budget")
-                image = path.read_bytes()
-                if not image.startswith(b"\xff\xd8\xff") or not image.endswith(b"\xff\xd9"):
-                    raise ExtractionError("incomplete perspective jpeg")
-                images.append(image)
+    while len(images) < len(views):
+        start = len(images)
+        stop = start + 1
+        pixels = views[start].width * views[start].height
+        while stop < len(views):
+            pixels += views[stop].width * views[stop].height
+            if pixels > _MAX_BATCH_PIXELS:
+                break
+            stop += 1
+        group = views[start:stop]
+        # Base64 needs four bytes for each three-byte block. Allow a
+        # separate 64 KiB for at most eight stream headers and padding.
+        available = (max_input_bytes if max_input_bytes is not None else 64_000_000) - encoded_bytes
+        if available < 4:
+            raise BudgetExhaustedError("request exceeds image/input-byte budget")
+        limit = 65536 + 3 * (min(available, 64_000_000) // 4)
+        data = _project(tools, media_path, timing, pts, group, cancel_event, remaining(), tail_limit=limit)
+        remaining()
+        # A saturated tail may already have lost its prefix.
+        if len(data) >= limit:
+            raise BudgetExhaustedError("request exceeds image/input-byte budget")
+        for image in read_views(data, group):
+            remaining()
+            encoded_bytes += 4 * ((len(image) + 2) // 3)
+            if max_input_bytes is not None and encoded_bytes > max_input_bytes:
+                raise BudgetExhaustedError("request exceeds image/input-byte budget")
+            images.append(image)
     remaining()
     return tuple(images)

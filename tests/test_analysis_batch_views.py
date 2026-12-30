@@ -1,7 +1,6 @@
 """An observation batch reuses one displayed frame without sharing output files."""
 
 from fractions import Fraction as F
-from pathlib import Path
 from subprocess import TimeoutExpired
 from types import SimpleNamespace
 import threading
@@ -54,7 +53,10 @@ def test_batch_matches_individual_views_at_fractional_pts(tools, tmp_path):
     actual = extract.extract_perspective_batch(Recording(), path, when, views, timing=timing, cancel_event=None)
     assert tuple(expected) == actual
     assert len(calls) == 1 and calls[0].count("-i") == 1
-    assert all(not Path(name).exists() for name in calls[0] if name.endswith(".jpg"))
+    assert not any(name.endswith(".jpg") for name in calls[0])
+    with pytest.raises(BudgetExhaustedError):
+        extract.extract_perspective_batch(tools, path, when, views, timing=timing, cancel_event=None,
+                                          max_input_bytes=sum(4 * ((len(img) + 2) // 3) for img in actual) - 1)
     assert extract.extract_perspective_batch(
         Recording(), path, when, views[1:2], timing=timing, cancel_event=None,
     ) == (expected[1],)
@@ -68,25 +70,70 @@ TIMING = extract.AssetTiming(0, F(1, 30), F(0), F(30))
 VIEWS = (ViewSpec("east", 90, 0), ViewSpec("west", -90, 0))
 
 
+def _packet(index, image):
+    return f"{index:02d}dc".encode() + len(image).to_bytes(4, "little") + image + bytes(len(image) % 2)
+
+
+@requires_ffmpeg
+def test_packet_identity_and_integrity(tools, tmp_path):
+    from vibecut.analysis.view_packets import read_views
+
+    # Two valid but non-interchangeable JPEGs. Reorder the streams and
+    # inject transport failures without relying on a particular encoder build.
+    views = (ViewSpec("landscape", 90, 0, width=104, height=62),
+             ViewSpec("portrait", -90, 0, width=66, height=94))
+    images = []
+    for view in views:
+        path = tmp_path / f"{view.view_id}.jpg"
+        result = run_ffmpeg(tools, [
+            "-f", "lavfi", "-i", f"testsrc2=size={view.width}x{view.height}",
+            "-frames:v", "1", "-q:v", "4", str(path),
+        ])
+        assert result.returncode == 0, result.stderr
+        images.append(path.read_bytes())
+    sentinel = b"\xff" * 4
+    header = (b"RIFF" + sentinel + b"AVI LIST\x04\0\0\0hdrl"
+              b"JUNK\x05\0\0\0movi!\0LIST" + sentinel + b"movi")
+    first, second = (_packet(i, image) for i, image in enumerate(images))
+    assert read_views(header + second + first, views) == tuple(images)
+
+    scan = images[1].index(b"\xff\xda") + 2
+    end = scan + int.from_bytes(images[1][scan:scan + 2], "big")
+    def without_table(marker):
+        pos = images[1].index(marker) + 2
+        size = int.from_bytes(images[1][pos:pos + 2], "big")
+        return images[1][:pos] + b"\0\2" + images[1][pos + size:]
+
+    for broken in (
+        b"", header + first, header + first + first,
+        header + first + _packet(2, images[1]), header + first + _packet(1, images[0]),
+        header + first + _packet(1, b""), header + first + second[:-1],
+        header + first + second + b"extra", header + first + _packet(1, images[1][:-2]),
+        header + first + _packet(1, without_table(b"\xff\xdb")),
+        header + first + _packet(1, without_table(b"\xff\xc4")),
+        header + first + _packet(1, images[1][:end] + b"\xff\xd9"),
+        header + first + _packet(1, images[1][:end + 1] + b"\xff\xd9"),
+        header + first + _packet(1, images[1][:scan - 2] + b"\xff\xd9"),
+        header + first + _packet(1, images[1] + images[1]),
+    ):
+        with pytest.raises(ExtractionError):
+            read_views(broken, views)
+
+
 @pytest.mark.parametrize("failure", [
-    "missing", "empty", "truncated", "exit", "stderr", "undrained", "timeout", "cancel",
+    "exit", "stderr", "undrained", "timeout", "cancel",
     "late", "late-failure", "process", "io", "expired",
 ])
-def test_incomplete_batch_never_returns_files(failure):
+def test_incomplete_batch_never_returns_images(failure):
     event = threading.Event()
-    paths = []
 
     class Tools:
         def ffmpeg_argv(self, *args):
             return args
 
-        def run(self, argv, *, timeout_s, cancel_event):
+        def run(self, argv, *, timeout_s, cancel_event, tail_limit):
             assert 0 < timeout_s <= 12 and cancel_event is event
-            paths.extend(Path(a) for a in argv if a.endswith(".jpg"))
-            assert len(paths) == 2 and not any(p.exists() for p in paths)
-            paths[0].write_bytes(b"\xff\xd8\xfffirst\xff\xd9")
-            if failure != "missing":
-                paths[1].write_bytes({"empty": b"", "truncated": b"\xff\xd8\xffcut"}.get(failure, paths[0].read_bytes()))
+            assert 0 < tail_limit <= 64_000_000
             if failure in ("late", "late-failure"):
                 event.set()
             if failure == "process":
@@ -103,7 +150,6 @@ def test_incomplete_batch_never_returns_files(failure):
     with pytest.raises(ModelCancelledError if failure in ("cancel", "late", "late-failure") else ExtractionError):
         extract.extract_perspective_batch(Tools(), "input", F(0), VIEWS, timing=TIMING,
                                           cancel_event=event, timeout_s=12)
-    assert paths and all(not p.parent.exists() for p in paths)
 
 
 def test_large_views_never_start_the_next_process_after_exhaustion():
@@ -114,12 +160,11 @@ def test_large_views_never_start_the_next_process_after_exhaustion():
             return args
 
         def run(self, argv, **options):
-            paths = [Path(a) for a in argv if a.endswith(".jpg")]
-            calls.append(paths)
-            for p in paths:
-                p.write_bytes(b"\xff\xd8\xff" + bytes(60) + b"\xff\xd9")
+            calls.append(argv.count("-map"))
+            limit = options["tail_limit"]
+            assert limit < 128 * 1024
             return SimpleNamespace(cancelled=False, timed_out=False, returncode=0,
-                                   stderr_tail=b"", pipes_drained=True)
+                                   stdout_tail=bytes(limit), stderr_tail=b"", pipes_drained=True)
 
     views = tuple(ViewSpec(str(i), 0, 0, width=4096, height=4096) for i in range(8))
     event = threading.Event()
@@ -130,4 +175,4 @@ def test_large_views_never_start_the_next_process_after_exhaustion():
     with pytest.raises(BudgetExhaustedError):
         extract.extract_perspective_batch(Tools(), "input", F(0), views, timing=TIMING,
                                           cancel_event=None, max_input_bytes=32)
-    assert len(calls) == len(calls[0]) == 1 and not calls[0][0].exists()
+    assert calls == [1]
