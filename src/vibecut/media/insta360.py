@@ -18,8 +18,8 @@ from vibecut.core.cache import Cache, CacheError, copy_file_checked, normalized_
 from vibecut.core.contracts import ColorContract, MediaSource, frac_str, parse_frac
 from vibecut.core.proc import run_bounded
 from vibecut.media.probe import (
-    ArtifactValidationError, InvalidMediaError, ProbeCancelledError, ProbeError, ProbeIncompleteError,
-    ProbeTimeoutError, UnsupportedSourceError,
+    ArtifactValidationError, InvalidMediaError, MissingColorInfoError, ProbeCancelledError, ProbeError,
+    ProbeIncompleteError, ProbeTimeoutError, UnsupportedSourceError,
     _check_color, _ffprobe_json, _verify_cfr, _video_packet_pts, content_fingerprint, probe_source,
     reports_invalid_media,
 )
@@ -284,7 +284,19 @@ def _validate_master(path, expected, width, tools, remaining, cancel_event, *, s
     if expected.audio_bounds is not None:
         metadata = _ffprobe_json(tools, path, ["-select_streams", "a", "-show_streams"],
                                  timeout_s=remaining(), cancel_event=cancel_event)
-        audio = _audio_bounds(metadata.get("streams", ()), video.start_pts * video.time_base)
+        streams = metadata.get("streams")
+        # The first probe already established an audio track. A second
+        # probe missing that track cannot prove the master lost its audio.
+        if (not isinstance(streams, list) or not streams
+                or any(not isinstance(s, dict) or s.get("codec_type") != "audio" for s in streams)
+                or streams[0].get("index") != source.audio.index):
+            raise ProbeIncompleteError("incomplete master audio probe。未读全母版音频轨道信息，请重试")
+        try:
+            audio = _audio_bounds(streams, video.start_pts * video.time_base)
+        except X6ImportError as exc:
+            if len(streams) > 1:
+                raise
+            raise ProbeIncompleteError("incomplete master audio bounds。未读全母版音频起止信息，请重试") from exc
         if audio is None or any(abs(actual - wanted) > Fraction(2, 25)
                                 for actual, wanted in zip(audio, expected.audio_bounds)):
             raise X6ImportError("stitched master audio start or end differs by more than 80 ms")
@@ -298,7 +310,7 @@ def _validate_master(path, expected, width, tools, remaining, cancel_event, *, s
     if not decode.pipes_drained:
         raise ProbeIncompleteError("incomplete master decode diagnostics。未读全母版解码信息，请重试")
     if decode.returncode != 0 or decode.stderr_tail:
-        if reports_invalid_media(decode.stderr_tail):
+        if reports_invalid_media(decode.stderr_tail, path):
             raise X6ImportError("stitched master could not be completely decoded")
         raise ProbeIncompleteError("master decode failed。无法确认母版解码结果，请检查工具与读取权限后重试")
     return source
@@ -496,6 +508,8 @@ def ensure_x6_master(
         cached_meta, master = cached
         try:
             result = _validate_master(master, expected, width, tools, remaining, cancel_event)
+        except MissingColorInfoError as exc:
+            raise ProbeIncompleteError("missing master colour information。未读全母版色彩信息，请重试") from exc
         except (X6ImportError, ArtifactValidationError, InvalidMediaError, UnsupportedSourceError):
             remaining()  # Cancellation or expiry must not restart the SDK.
         except (ProbeCancelledError, ProbeTimeoutError, ProbeIncompleteError):

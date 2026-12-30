@@ -534,6 +534,8 @@ def test_probe_default_gives_every_step_its_own_30s_but_an_explicit_deadline_is_
 @pytest.mark.parametrize("failure", [
     "metadata", "launch", "truncated-json", "missing-metadata", "probe-denied", "decode-denied",
     "decode", "timeout", "cancelled",
+    "width", "codec_name", "time_base", "color_space", "pix_fmt", "index",
+    "packet-denied", "empty-denied", "partial-in-bounds", "unknown-format",
 ])
 def test_inconclusive_master_check_does_not_trigger_restitch(tmp_path, tools, monkeypatch, failure):
     from dataclasses import replace
@@ -562,6 +564,16 @@ def test_inconclusive_master_check_does_not_trigger_restitch(tmp_path, tools, mo
                 return replace(result, stdout_tail=result.stdout_tail[:20])
             if failure == "missing-metadata":
                 return replace(result, stdout_tail=b"{}")
+            if failure in ("width", "codec_name", "time_base", "color_space", "pix_fmt", "index"):
+                data = json.loads(result.stdout_tail)
+                del data["streams"][0][failure]
+                return replace(result, stdout_tail=json.dumps(data).encode())
+            if failure == "unknown-format":
+                data = json.loads(result.stdout_tail)
+                data["streams"][0]["pix_fmt"] = "N/A"
+                return replace(result, stdout_tail=json.dumps(data).encode())
+            if failure == "partial-in-bounds":
+                return replace(result, stderr_tail=b"[mov,mp4 @ 1] stream 0, offset 0x1: partial file")
             if failure == "probe-denied":
                 return replace(result, returncode=1, stderr_tail=b"Permission denied")
         if first.path in argv and "null" in argv:
@@ -572,9 +584,20 @@ def test_inconclusive_master_check_does_not_trigger_restitch(tmp_path, tools, mo
                                cancelled=failure == "cancelled")
         return result
 
+    real_packets = probe.run_bounded
+
+    def packets(argv, **kwargs):
+        result = real_packets(argv, **kwargs)
+        if first.path in argv and "-show_packets" in argv and failure in ("packet-denied", "empty-denied"):
+            if failure == "empty-denied":
+                kwargs["stdout_file"].truncate(0)
+            return replace(result, stderr_tail=b"Permission denied")
+        return result
+
     expected = {"timeout": probe.ProbeTimeoutError, "cancelled": probe.ProbeCancelledError}
     with monkeypatch.context() as patch:
         patch.setattr(FFmpegTools, "run", interrupted)
+        patch.setattr(probe, "run_bounded", packets)
         with pytest.raises(expected.get(failure, probe.ProbeIncompleteError)):
             run()
     assert {p.name: p.read_bytes() for p in sdk.cache.root.iterdir()} == before
@@ -583,7 +606,49 @@ def test_inconclusive_master_check_does_not_trigger_restitch(tmp_path, tools, mo
 
 
 @requires_ffmpeg
-def test_unreadable_media_in_cached_master_still_triggers_restitch(tmp_path, tools, monkeypatch):
+def test_incomplete_audio_recheck_preserves_cached_master_and_project(tmp_path, tools, monkeypatch):
+    from dataclasses import replace
+    from vibecut.media.ffmpeg import FFmpegTools
+
+    video = make_luma_step_video(tools, tmp_path / "video.mp4", width=320, height=160,
+                                 fps=F(10), frames=10, step_frame=4)
+    rendered = tmp_path / "with-audio.mp4"
+    result = tools.run(tools.ffmpeg_argv(
+        "-i", str(video), "-f", "lavfi", "-i", "anullsrc=r=48000:d=1",
+        "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", str(rendered),
+    ), timeout_s=15)
+    assert result.returncode == 0
+    sdk = _fake_sdk(tmp_path, monkeypatch, rendered=rendered)
+    expected = insta360._Input(F(10), 10, F(0), (F(0), F(1)), ColorContract("bt709", "bt709", "bt709", "tv", 10))
+    monkeypatch.setattr(insta360, "_raw_input", lambda *_: expected)
+    project = Project.create(sdk.cache.root.parent, fps=F(10))
+    with project.exclusive_lock():
+        project.save()
+    first, _ = insta360.ensure_x6_master(sdk.source, sdk.exe, sdk.models, tools, sdk.cache, width=320)
+    before = {p.name: p.read_bytes() for p in sdk.cache.root.iterdir()}
+    output = tmp_path / "output.mp4"
+    args = ["add-x6", str(project.path), str(sdk.source), str(output), "--sdk-demo", str(sdk.exe),
+            "--model-root", str(sdk.models), "--master-width", "320"]
+    real_run = FFmpegTools.run
+
+    def incomplete(self, argv, **kwargs):
+        result = real_run(self, argv, **kwargs)
+        if first.path in argv and "-select_streams" in argv and "a" in argv:
+            return replace(result, stdout_tail=b"{}")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FFmpegTools, "run", incomplete)
+        assert main(args) == EXIT_RENDER
+    assert not output.exists() and not Project.load(project.path).sources
+    assert {p.name: p.read_bytes() for p in sdk.cache.root.iterdir()} == before
+    assert main(args) == EXIT_OK and len(sdk.invocations) == 1
+    assert output.read_bytes() == rendered.read_bytes()
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("damage", ["unreadable", "missing-packets"])
+def test_unreadable_media_in_cached_master_still_triggers_restitch(tmp_path, tools, monkeypatch, damage):
     rendered = make_luma_step_video(tools, tmp_path / "scene.mp4", width=320, height=160,
                                     fps=F(10), frames=10, step_frame=4)
     sdk = _fake_sdk(tmp_path, monkeypatch, rendered=rendered)
@@ -592,7 +657,19 @@ def test_unreadable_media_in_cached_master_still_triggers_restitch(tmp_path, too
         return insta360.ensure_x6_master(sdk.source, sdk.exe, sdk.models, tools, sdk.cache, width=320)
 
     first, _ = run()
-    Path(first.path).write_bytes(b"broken synthetic master")
+    if damage == "missing-packets":
+        # Preserve the MP4 sample table but cut off the entire mdat payload.
+        faststart = tmp_path / "faststart.mp4"
+        result = tools.run(tools.ffmpeg_argv(
+            "-i", str(rendered), "-c", "copy", "-movflags", "+faststart", str(faststart),
+        ), timeout_s=15)
+        assert result.returncode == 0
+        master = Path(first.path)
+        raw = faststart.read_bytes()
+        assert raw.index(b"moov") < raw.index(b"mdat")
+        master.write_bytes(raw[:raw.index(b"mdat") + 4])
+    else:
+        Path(first.path).write_bytes(b"broken synthetic master")
     second, receipt = run()
     assert second.path != first.path and not receipt["cache_hit"]
     again, hot = run()
