@@ -142,3 +142,32 @@ def test_two_moments_can_be_in_the_same_third_but_cannot_make_two_thirds():
     assert len(choose_coverage("4", F(30), 4, offers)) == 4
     assert len(choose_coverage("4", F(30), 2, offers)) == 2
     assert not choose_coverage("4", F(30), 4, [])
+
+
+def test_separate_citations_from_one_recommendation_only_count_once():
+    from dataclasses import replace
+
+    first = shot("a", 0, 4, 1)
+    second = shot("b", 4, 8, 5)
+    same = replace(second.evidence[0], candidate_id=first.evidence[0].candidate_id)
+    repeated = replace(second, evidence=(same,))
+    plan = SelectionPlan("complete", (first, repeated), F(8), F(8))
+    assert coverage_report("2", F(8), plan)["covered"] == 1
+    # Another decision supports the first picture too. It is needed
+    # there to let the long recommendation count towards the second.
+    other = replace(first.evidence[0], candidate_id="alternative")
+    first = replace(first, evidence=first.evidence + (other,))
+    result = coverage_report("2", F(8), replace(plan, segments=(first, repeated)))
+    assert [m["candidate_id"] for m in result["matches"]] == ["alternative", "ca"]
+
+
+def test_multi_picture_recommendation_can_yield_to_an_overlapping_alternative():
+    from vibecut.analysis.coverage import choose_coverage
+
+    offers = [
+        (F(2), 0.95, (F(0), F(4), "long")),
+        (F(2), 0.80, (F(0), F(4), "alternative")),
+        (F(9), 0.95, (F(7), F(11), "long")),
+    ]
+    result = choose_coverage("2", F(12), 2, offers, candidate_of=lambda cut: cut[2])
+    assert [row[2] for row in result] == ["alternative", "long"]
