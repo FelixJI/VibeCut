@@ -307,6 +307,7 @@ def test_missed_view_reuses_observations_but_not_empty_selection(luma_source, lm
     fill_observe_script(lm, 3)
     for request in lm.chat_script:
         for o in request["content"]["observations"]:
+            o["person_framing"] = "unknown"
             o["quality"] = "acceptable" if o["img_id"] == image else "poor"
     lm.chat_script.append({"content": {"selections": []}})
     control = plan_sampling(Fraction(3), samples=3, verified_fps=Fraction(30))
@@ -335,8 +336,7 @@ def test_missed_view_reuses_observations_but_not_empty_selection(luma_source, lm
     hot = analyze(*args, focus, transport=transport)
     assert hot.plan == new.plan and hot.metering.cache["selection"] == "hit"
     assert hot.metering.request_count == 0 and len(lm.chat_calls) == 8
-    # A legacy person batch without framing does not gain scenery candidates.
-    lm.chat_script.append({"content": {"selections": []}})
+    # A batch with no clear person does not gain scenery candidates.
     people = analyze(*args, parse_focus("人物优先"), transport=transport)
     assert "edge_windows_miss" not in people.metering.cache
     assert people.candidates == old.candidates and people.plan_status == "empty"
@@ -564,7 +564,43 @@ def test_selection_plan_duration_and_evidence(luma_source, lm, tools, tmp_path):
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("damage", ["missing-observations", "invalid-subject"])
+def test_missing_framing_cannot_seed_a_person_cut_or_a_cache_hit(luma_source, lm, tools, tmp_path):
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(luma_source, tools, cache)
+    args = (luma_source, asset, tools, cache, _config(samples=1), parse_focus("人物优先，剪出2秒"))
+    transport = LoopbackTransport(lm.base_url)
+    ids = [f"s00.{v.view_id}" for v in _views()]
+    first, second = [
+        observe_payload(batch, scene="湖面", subjects=[], framing="unknown")
+        for batch in (ids[:8], ids[8:])
+    ]
+    incomplete = observe_payload(ids[8:], scene="湖面", subjects=[], framing="unknown")
+    del incomplete["observations"][-1]["person_framing"]
+    lm.chat_script.extend({"content": batch} for batch in (first, incomplete, incomplete))
+    failed = analyze(*args, transport=transport)
+    assert failed.status == "failed" and failed.plan is None
+    assert [o.img_id for o in failed.observations] == ids[:8]
+    assert failed.metering.retry_count == 1
+    assert [r["images"] for r in lm.chat_calls] == [8, 6, 6]
+
+    lm.chat_script.extend({"content": batch} for batch in (incomplete, second))
+    recovered = analyze(*args, transport=transport)
+    assert recovered.status == "succeeded" and recovered.plan_status == "empty"
+    assert recovered.metering.cache["observation_batches_hit"] == 1
+    assert recovered.metering.retry_count == 1
+    assert [o.img_id for o in recovered.observations] == ids
+    assert all(o.person_framing == "unknown" for o in recovered.observations)
+    assert any(d["code"] == "no-person-framing" for d in recovered.diagnostics)
+    hot = analyze(*args, transport=transport)
+    assert hot.plan == recovered.plan and hot.metering.request_count == 0
+    assert hot.metering.cache["observation_batches_hit"] == 2
+    assert [r["images"] for r in lm.chat_calls] == [8, 6, 6, 6, 6]
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("damage", ["missing-observations", "invalid-subject", "missing-framing"])
 def test_observation_cache_repairs_only_invalid_batch(luma_source, lm, tools, tmp_path, damage):
     import json
     from vibecut.media.proxy import ensure_proxy
@@ -586,6 +622,8 @@ def test_observation_cache_repairs_only_invalid_batch(luma_source, lm, tools, tm
             lm.chat_script.append({"content": observe_payload([row["img_id"] for row in rows])})
             if damage == "missing-observations":
                 del item["observations"]
+            elif damage == "missing-framing":
+                del rows[0]["person_framing"]
             else:
                 rows[0]["subjects"] = [""]
         else:

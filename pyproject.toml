@@ -6,7 +6,7 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.scripts]
-vibecut = "vibecut.cli:main"
+vibecut = "vibecut.cli:console_main"
 
 [build-system]
 requires = ["hatchling"]

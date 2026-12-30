@@ -41,12 +41,13 @@ from vibecut.analysis.errors import (
     ModelOOMError,
     NoVisionError,
     StructuredOutputError,
+    ValidationFailureError,
 )
 from vibecut.analysis.plan import MeteringReport, ModelSelection, Observation
 
-OBSERVE_PROMPT_VERSION = "observe-v3-person-framing"
+OBSERVE_PROMPT_VERSION = "observe-v4-brief-scenes"
 SELECT_PROMPT_VERSION = "select-v9-stable-moments"
-SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v10"
+SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v11"
 
 _CHAT_PATH = "/v1/chat/completions"
 _OOM_MESSAGE = re.compile(r"\b(?:oom|out of memory|not enough memory)\b")
@@ -156,7 +157,10 @@ class ModelClient:
                 code, data = self.transport.post_json(path, payload, cancel_event=cancel_event, timeout_s=timeout)
             if cancel_event is not None and cancel_event.is_set():
                 raise ModelCancelledError(f"cancelled after {kind} response")
-            response_bytes = len(json.dumps(data, ensure_ascii=False).encode("utf-8")) if data is not None else 0
+            try:
+                response_bytes = len(json.dumps(data, ensure_ascii=False).encode("utf-8")) if data is not None else 0
+            except UnicodeEncodeError as exc:
+                raise ModelAPIError("invalid Unicode in model service response", code="bad-json") from exc
             status = f"http-{code}"
             if isinstance(data, dict) and isinstance(data.get("choices"), list) and data["choices"]:
                 choice = data["choices"][0]
@@ -321,12 +325,20 @@ class ModelClient:
         try:
             raw = self._chat(base_messages, schema, schema_name, kind=kind, images=images, max_tokens=max_tokens, cancel_event=cancel_event)
             return validator(raw), []
-        except (validate.ValidationFailureError, StructuredOutputError) as first_error:
+        except (ValidationFailureError, StructuredOutputError) as first_error:
             if self.max_repair_retries == 0:
                 raise
             if cancel_event is not None and cancel_event.is_set():
                 raise ModelCancelledError("cancelled before repair retry") from first_error
-            feedback = f"上一次输出未通过业务验证：{first_error}。请严格修正：只使用已提供的 ID，仅引用本候选提供的 img_ids，禁止框/位置/时间字段；仅输出简短 JSON。"
+            if kind == "observe":
+                feedback = (
+                    f"上一次观察未通过验证：{first_error}。请重新逐图填写 observations，"
+                    "每个已给的 img_id 恰好一次。scene 只写一个简短中文场景词组，"
+                    "尽量在 12 字以内。用 subjects 列出图中可见的主体，"
+                    "每项一个短语，不要写完整句子。只输出符合 schema 的 JSON。"
+                )
+            else:
+                feedback = f"上一次输出未通过业务验证：{first_error}。请严格修正：只使用已提供的 ID，仅引用本候选提供的 img_ids，禁止框/位置/时间字段；仅输出简短 JSON。"
             retry_messages = list(base_messages) + [
                 {"role": "user", "content": [{"type": "text", "text": feedback}]},
             ]
@@ -356,8 +368,10 @@ class ModelClient:
               "primary 表示人物为清晰主体且关键面部或动作完整入镜，清晰背影也可；"
               "partial 表示边缘裁掉主体关键部分或仅见人体局部；secondary 表示人物仅在背景或次要位置；"
               "absent 表示未见人物；证据不足为 unknown。不要借用其他图中的内容。只能使用上面列出的 img_id，不得虚构；"
-              f"subjects 最多 {validate.MAX_SUBJECTS} 项，每项用不超过 {validate.MAX_SUBJECT_LEN} 个字符的短语，"
-              f"没有可见主体时用空列表。scene 用不超过 {validate.MAX_SCENE_LEN} 个字符的非空短句。"
+              "描述用中文短语。subjects 保留可辨认的主体、颜色或动作，局部入镜时请注明，"
+              f"最多 {validate.MAX_SUBJECTS} 项，每项不超过 {validate.MAX_SUBJECT_LEN} 个字符，没有主体用空列表。"
+              "scene 只概括环境，用一个非空中文词组，尽量在 12 字以内，不重复列出主体，"
+              f"最多 {validate.MAX_SCENE_LEN} 个字符。"
               "文本中不要出现 URL、路径或命令。仅输出 JSON。"
         )
         content: list[dict] = [{"type": "text", "text": text}]
@@ -369,7 +383,18 @@ class ModelClient:
         ]
 
         def to_observations(raw):
-            return validate.observations_for_batch(raw, {img_id: meta[img_id] for img_id in img_ids})
+            # Only the application may add source time and view metadata.
+            # The cache reader shares the validator but reads enriched rows.
+            rows = raw.get("observations") if isinstance(raw, dict) else None
+            if isinstance(rows, list):
+                fields = OBSERVE_RESPONSE_SCHEMA["properties"]["observations"]["items"]["properties"]
+                if raw.keys() != {"observations"} or any(
+                    isinstance(row, dict) and not row.keys() <= fields.keys() for row in rows
+                ):
+                    raise ValidationFailureError("unexpected fields in observation response")
+            return validate.observations_for_batch(
+                raw, {img_id: meta[img_id] for img_id in img_ids}, require_framing=True,
+            )
 
         return self._chat_with_repair(
             messages, OBSERVE_RESPONSE_SCHEMA, "view_observations",
@@ -447,8 +472,6 @@ class ModelClient:
                 # every returned item was invalid -> bounded repair retry;
                 # a well-formed EMPTY list is a legitimate "no matches"
                 # answer (zero-match policy, AC4) and is never retried.
-                from vibecut.analysis.errors import ValidationFailureError
-
                 rejected_attempts.extend(dropped)
                 raise ValidationFailureError("no valid selections after validation: " + "; ".join(dropped[:3]))
             return valid, dropped

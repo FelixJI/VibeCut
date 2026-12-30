@@ -870,12 +870,12 @@ def test_render_abort_after_work_cleans_own_temp(tools, tmp_path, monkeypatch, p
     else:
         real_fp = renderer.content_fingerprint
         calls = 0
-        def fingerprint(path):
+        def fingerprint(path, **options):
             nonlocal calls
             calls += 1
             if calls == 2:
                 raise OSError("source disappeared after render")
-            return real_fp(path)
+            return real_fp(path, **options)
         monkeypatch.setattr(renderer, "content_fingerprint", fingerprint)
     result = render_static(make_plan(source), source, tools, tmp_path / "out.mp4",
                            cancel_event=cancel)
