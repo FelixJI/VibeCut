@@ -65,7 +65,7 @@ def _video_sampling(src, clip, start: Fraction, end: Fraction, fps: Fraction) ->
     if delay:
         # Rebase before rescaling to avoid large absolute PTS.
         scale = math.lcm(rate.numerator, origin.denominator)
-        if scale >= 2**31 and clip.path.camera.provenance == "user":
+        if scale >= 2**31 and not clip.selected_automatically:
             # Nearest-tick decisions change only at half output ticks.
             # This grid contains every such boundary AND each input
             # interval. Flooring the nonnegative offset on it cannot
@@ -76,7 +76,7 @@ def _video_sampling(src, clip, start: Fraction, end: Fraction, fps: Fraction) ->
         timing += f",settb=expr=1/{scale},setpts=PTS+{int(delay * scale)}"
     # Manual shots retain nearest-tick sampling. Automatic shots wait
     # for the first tick at or after the PTS, as in analysis.draft.
-    rounding = "up" if clip.path.camera.provenance == "derived" else "near"
+    rounding = "up" if clip.selected_automatically else "near"
     return f"{timing},fps={fps}{pad}:round={rounding}{crop}"
 
 

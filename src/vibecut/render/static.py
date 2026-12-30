@@ -261,7 +261,7 @@ def build_ffmpeg_argv(
 
 
 def _has_automatic_shots(plan: SequencePlan) -> bool:
-    return any(clip.path.camera.provenance == "derived" for clip in plan.clips)
+    return any(clip.selected_automatically for clip in plan.clips)
 
 
 def render_config_identity(config: StaticRenderConfig, plan: EditPlan | SequencePlan) -> dict[str, Any]:
@@ -464,7 +464,7 @@ def render_static(
         except SourceChangedError as exc:
             return _fail(exc)
         except OSError as exc:
-            return _fail(ExportError(f"source unreadable: {exc}"))
+            return _fail(ExportError(f"source unreadable: {exc}。请检查存储设备和读取权限，恢复原片路径后重试"))
         try:
             reserved.update(check_destination())
             out_path.parent.mkdir(parents=True, exist_ok=True)
