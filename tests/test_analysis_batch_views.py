@@ -132,7 +132,7 @@ def test_packet_identity_and_integrity(tools, tmp_path):
 
 
 @pytest.mark.parametrize("failure", [
-    "exit", "stderr", "undrained", "timeout", "cancel",
+    "exit", "stderr", "saturated", "undrained", "timeout", "cancel",
     "late", "late-failure", "process", "io", "expired",
 ])
 def test_incomplete_batch_never_returns_images(failure):
@@ -153,14 +153,18 @@ def test_incomplete_batch_never_returns_images(failure):
                 raise FileNotFoundError("tool disappeared")
             if failure == "expired":
                 raise TimeoutExpired("ffmpeg", timeout_s)
+            if failure == "saturated":
+                return SimpleNamespace(cancelled=False, timed_out=False, returncode=0, pipes_drained=True,
+                                       stderr_tail=b" " * tail_limit, stdout_tail=b"")
             return SimpleNamespace(cancelled=failure == "cancel", timed_out=failure == "timeout",
                                    returncode=1 if failure in ("exit", "late-failure") else 0,
                                    pipes_drained=failure != "undrained",
                                    stderr_tail=b"error" if failure == "stderr" else b"")
 
-    with pytest.raises(ModelCancelledError if failure in ("cancel", "late", "late-failure") else ExtractionError):
+    error = ModelCancelledError if failure in ("cancel", "late", "late-failure") else ExtractionError
+    with pytest.raises(error, match="incomplete FFmpeg" if failure == "saturated" else None):
         extract.extract_perspective_batch(Tools(), "input", F(0), VIEWS, timing=TIMING,
-                                          cancel_event=event, timeout_s=12)
+                                          cancel_event=event, timeout_s=12, max_input_bytes=100_000)
 
 
 def test_large_views_never_start_the_next_process_after_exhaustion():

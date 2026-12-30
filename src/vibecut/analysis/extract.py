@@ -26,18 +26,20 @@ from typing import Optional
 from vibecut.analysis.errors import ExtractionError, ModelCancelledError
 from vibecut.analysis.views import ViewSpec
 from vibecut.core.contracts import NormalizedAsset
+from vibecut.core.proc import DEFAULT_TAIL_LIMIT
+from vibecut.media.ffmpeg import complete_diagnostics
 
 _THUMB_WIDTH = 192
 _THUMB_HEIGHT = 96
 
 
-def _require_ffmpeg_ok(res, what: str) -> None:
+def _require_ffmpeg_ok(res, what: str, *, limit: int = DEFAULT_TAIL_LIMIT) -> None:
     if res.cancelled:
         # user cancellation during ffmpeg is a cancellation, not a failure
         raise ModelCancelledError(f"{what} cancelled")
     if res.timed_out:
         raise ExtractionError(f"{what} timed out", code="timeout")
-    if not res.pipes_drained:
+    if not complete_diagnostics(res, limit=limit):
         raise ExtractionError(f"{what}: incomplete FFmpeg diagnostics")
     tail = res.stderr_tail.decode("utf-8", "replace").strip()[-300:]
     if res.returncode != 0 or tail:
@@ -153,7 +155,7 @@ def _display_pts(timing: AssetTiming, t_rel: Fraction) -> int:
 
 
 def _project(tools, media_path, timing, pts, views, cancel_event, timeout_s, *,
-             output: Path | None = None, tail_limit: int = 65536):
+             output: Path | None = None, tail_limit: int = DEFAULT_TAIL_LIMIT):
     from subprocess import TimeoutExpired
 
     from vibecut.core.contracts import CameraView
@@ -193,7 +195,7 @@ def _project(tools, media_path, timing, pts, views, cancel_event, timeout_s, *,
         raise ExtractionError(f"perspective extraction failed: {exc}") from exc
     if cancel_event is not None and cancel_event.is_set():
         raise ModelCancelledError("perspective extraction cancelled", stage="extraction")
-    _require_ffmpeg_ok(res, f"perspective extraction at PTS {pts}")
+    _require_ffmpeg_ok(res, f"perspective extraction at PTS {pts}", limit=tail_limit)
     return res.stdout_tail if output is None else None
 
 
