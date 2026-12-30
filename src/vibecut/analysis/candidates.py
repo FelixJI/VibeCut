@@ -230,9 +230,11 @@ def _fit_budget(base, additions, alternatives, lookup, slots, allow_coverage_shi
     original = len({c.view_id for c in coverage}) == len(coverage)
     if allow_coverage_shift and original and len(accepted) < len(additions):
         # Shift a camera's poor coverage only if every original instant
-        # still has another camera and no action depends on this interval.
+        # still has another camera. Even a poor image can be the only
+        # record of an action or a clearly framed person in this direction.
         weak = [c for c in coverage if c not in protected and all(
-            o.quality == "poor" for (view, t), o in lookup.items()
+            o.quality == "poor" and o.motion_hint != "strong" and o.person_framing != "primary"
+            for (view, t), o in lookup.items()
             if view == c.view_id and c.start_rel <= t < c.end_rel
         )]
         accepted = _shift_coverage(base, additions, alternatives, slots, shown, weak, retired)

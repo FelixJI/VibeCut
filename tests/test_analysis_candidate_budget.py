@@ -112,6 +112,26 @@ def test_full_long_panorama_keeps_each_camera_and_every_unique_motion():
     assert _offered(base + motion, obs) - _offered(result, obs) == {(F(273), "p+180")}
 
 
+@pytest.mark.parametrize("hint,framing", [("strong", "unknown"), ("static", "primary")])
+def test_poor_picture_can_still_be_the_only_action_or_subject_at_its_camera(hint, framing):
+    plan, base, motion = _crowded_panorama()
+    old = (F(273), "p+180")
+    desired = (F(143), "p+180")
+    obs = [replace(o, motion_hint=hint, person_framing=framing)
+           if (o.time_rel, o.view_id) == old else o for o in _scene(plan, {desired})]
+    candidates = base + motion
+    assert old in _offered(candidates, obs) and desired not in _offered(candidates, obs)
+    assert _choose(candidates, obs, plan) == candidates
+
+    # A strong signal on a different camera at the same time must not
+    # prevent the weak one from moving.
+    other = min(v for t, v in _offered(candidates, obs) if t == old[0] and v != old[1])
+    obs = [replace(o, motion_hint=hint, person_framing=framing)
+           if (o.time_rel, o.view_id) == (old[0], other) else o for o in _scene(plan, {desired})]
+    offered = _offered(_choose(candidates, obs, plan), obs)
+    assert desired in offered and (old[0], other) in offered and old not in offered
+
+
 def test_no_loss_of_good_or_lone_evidence_and_no_change_when_quality_ties():
     plan = plan_sampling(F(24), samples=3, verified_fps=F(4))
     base = (_window(1, "p+180", 8, 16), _window(2, "eq-90", 8, 16))
