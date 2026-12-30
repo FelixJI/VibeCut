@@ -133,6 +133,68 @@ def test_evaluator_binding_cut_seam_and_schema(tmp_path):
 
 
 @requires_ffmpeg
+@pytest.mark.parametrize("stage", ["hardware", "saturated-hardware", "fallback"])
+def test_incomplete_encode_aborts_instead_of_switching_backend_or_publishing(
+    tools, tmp_path, monkeypatch, stage
+):
+    from types import SimpleNamespace
+    from vibecut.media.ffmpeg import FFmpegTools
+    from vibecut.render import dynamic
+
+    src = make_marker_equirect(tools, tmp_path / "scene.mp4", yaw_deg=0, pitch_deg=0, frames=6)
+    source = probe_source(src, tools, declared_projection="equirect")
+    config = StaticRenderConfig(out_width=320, out_height=180, preview=True, backend="auto")
+    cache = Cache(tmp_path / "cache")
+    out = tmp_path / "draft.mp4"
+    real_run = FFmpegTools.run
+    attempts = []
+
+    def run(self, argv, **kwargs):
+        if "-filter_complex" not in argv:
+            return real_run(self, argv, **kwargs)
+        encoder = argv[argv.index("-c:v") + 1]
+        attempts.append(encoder)
+        if encoder == "h264_nvenc":
+            # Simulate hardware failure without requiring a GPU.
+            if stage == "saturated-hardware":
+                return SimpleNamespace(returncode=1, stderr_tail=b" " * 65536, cancelled=False,
+                                       timed_out=False, pipes_drained=True)
+            return SimpleNamespace(returncode=1, stderr_tail=b"encoder failed", cancelled=False,
+                                   timed_out=False, pipes_drained=stage != "hardware")
+        result = real_run(self, argv, **kwargs)
+        assert result.returncode == 0 and not result.stderr_tail
+        return replace(result, pipes_drained=False)
+
+    monkeypatch.setattr(dynamic, "probe_backends", lambda *args: (False, True, []))
+    monkeypatch.setattr(FFmpegTools, "run", run)
+    result = render_sequence(sequence(source), {source.source_id: source}, tools, out, config, cache=cache)
+    assert attempts == (["h264_nvenc"] if stage != "fallback" else ["h264_nvenc", "libx264"])
+    assert result.status == "failed" and "incomplete" in result.error
+    assert not out.exists() and not list(tmp_path.glob("*.partial"))
+    assert not cache.root.exists() or not list(cache.root.iterdir())
+
+
+@pytest.mark.parametrize("saturated", [False, True])
+def test_backend_selection_cannot_use_incomplete_diagnostics(monkeypatch, tmp_path, saturated):
+    from types import SimpleNamespace
+    from vibecut.media.ffmpeg import FFmpegTools
+    from vibecut.render.dynamic import probe_backends
+    from vibecut.render.static import ArtifactProcessError
+
+    tools = FFmpegTools(tmp_path / "ffmpeg", tmp_path / "ffprobe")
+
+    def run(self, argv, **kwargs):
+        inject = "-hwaccel" in argv
+        return SimpleNamespace(returncode=0, cancelled=False, timed_out=False, duration_s=0.01,
+                               stderr_tail=b" " * 65536 if inject and saturated else b"",
+                               pipes_drained=saturated or not inject)
+
+    monkeypatch.setattr(FFmpegTools, "run", run)
+    with pytest.raises(ArtifactProcessError, match="incomplete"):
+        probe_backends(tools, tmp_path, 15, None)
+
+
+@requires_ffmpeg
 def test_dynamic_smoke_backends_and_no_clobber(tools, tmp_path):
     src = make_luma_step_video(tools, tmp_path / "input.mp4", width=320, height=160, fps=F(30), frames=12, step_frame=6)
     source = probe_source(src, tools, declared_projection="equirect")
@@ -753,7 +815,10 @@ def test_preview_cache_hit_skips_cold_path_work_and_reads_tool_identity_once(too
         ("disk-full", "cache-kept"),
         ("remux-disk-full", "cache-kept"),
         ("remux-timeout", None),
+        ("remux-undrained", None),
         ("decode-undrained", None),
+        ("decode-saturated", None),
+        ("remux-saturated", None),
         ("incomplete-count", None),
     ],
 )  # a deadline is no evidence: no attribution at all
@@ -787,6 +852,9 @@ def test_output_side_failures_after_cache_hit_keep_the_good_cache(
 
         def interrupted(self, argv, **kwargs):
             res = real_run(self, argv, **kwargs)
+            if failure in ("decode-saturated", "remux-saturated"):
+                target = "null" if failure == "decode-saturated" else "copy"
+                return replace(res, stderr_tail=b" " * 65536) if target in argv else res
             if failure in ("decode-undrained", "incomplete-count"):
                 if "null" not in argv:
                     return res
@@ -796,6 +864,8 @@ def test_output_side_failures_after_cache_hit_keep_the_good_cache(
                 return replace(res, stdout_tail=b"frame=6\nprogress=continue\nfps=0.00\nprogress=end\n")
             if "copy" not in argv:  # the cached-preview remux only
                 return res
+            if failure == "remux-undrained":
+                return replace(res, pipes_drained=False)
             return (
                 replace(res, timed_out=True)
                 if failure == "remux-timeout"
@@ -879,7 +949,10 @@ def _shorten_video(payload, pictures):
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("missing", ["duration", "color_range", "avg_frame_rate", "pix_fmt", "audio_record"])
+@pytest.mark.parametrize("missing", [
+    "duration", "color_range", "avg_frame_rate", "pix_fmt", "audio_record",
+    "unknown_type", "unknown_video", "unknown_audio", "unknown_colour", "empty_list",
+])
 def test_absent_probe_fields_block_delivery_without_removing_previews(
     cached_preview, tools, tmp_path, monkeypatch, missing
 ):
@@ -896,6 +969,14 @@ def test_absent_probe_fields_block_delivery_without_removing_previews(
                 assert report["format"]["nb_streams"] == 2
                 audio = report["streams"].pop()
                 assert audio["codec_type"] == "audio"
+            elif missing == "empty_list":
+                report["format"]["nb_streams"], report["streams"] = 0, []
+            elif missing.startswith("unknown_"):
+                index, field = {
+                    "unknown_type": (0, "codec_type"), "unknown_video": (0, "codec_name"),
+                    "unknown_audio": (1, "codec_name"), "unknown_colour": (0, "color_primaries"),
+                }[missing]
+                report["streams"][index][field] = "unknown"
             else:
                 section = report["format"] if missing == "duration" else report["streams"][0]
                 section.pop(missing)
@@ -906,7 +987,10 @@ def test_absent_probe_fields_block_delivery_without_removing_previews(
         m.setattr(probe, "_ffprobe_json", incomplete)
         attempt = render(out)
     assert attempt.status == "failed" and "cache-hit" in dict(attempt.events)
-    reason = "stream list" if missing == "audio_record" else missing
+    reason = {
+        "audio_record": "stream list", "empty_list": "stream list", "unknown_type": "stream types",
+        "unknown_video": "codec_name", "unknown_audio": "codec_name", "unknown_colour": "color_primaries",
+    }.get(missing, missing)
     assert reason in attempt.error
     assert not out.exists() and not list(tmp_path.glob("*.partial"))
     assert cache.get(first.cache_key) == entry

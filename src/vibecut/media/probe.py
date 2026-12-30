@@ -36,8 +36,8 @@ from vibecut.core.contracts import (
     VideoStream,
     parse_frac,
 )
-from vibecut.core.proc import ProcessError, run_bounded
-from vibecut.media.ffmpeg import FFmpegTools
+from vibecut.core.proc import DEFAULT_TAIL_LIMIT, ProcessError, run_bounded
+from vibecut.media.ffmpeg import FFmpegTools, complete_diagnostics
 
 PROBE_TIMEOUT_S = 30.0
 
@@ -49,6 +49,28 @@ _STEREO_MONO_VALUES = {"", "none", "2d", "mono"}
 
 class ProbeError(RuntimeError):
     pass
+
+
+class InvalidMediaError(ProbeError):
+    """The tool identified invalid input, not just an unsuccessful probe."""
+
+
+def reports_invalid_media(stderr: bytes, path: Optional[Path] = None) -> bool:
+    """Only explicit demuxer or bitstream diagnostics justify replacing a cache entry."""
+    # MOV can exit successfully with its sample table intact but no packet
+    # bytes. A short read alone is inconclusive unless the offset is past EOF.
+    if path is not None:
+        for match in re.finditer(
+            rb"^\[mov,[^\]\r\n]+\] stream \d+, offset 0x([0-9a-f]{1,16}): partial file\s*$",
+            stderr, re.IGNORECASE | re.MULTILINE,
+        ):
+            if int(match[1], 16) >= path.stat().st_size:
+                return True
+    return bool(re.search(
+        rb"(?:^|: |\] )(?:invalid data found when processing input|moov atom not found|"
+        rb"invalid nal unit size(?: \([^\r\n]*\))?\.?)\s*$",
+        stderr, re.IGNORECASE | re.MULTILINE,
+    ))
 
 
 class ProbeCancelledError(ProbeError):
@@ -70,6 +92,10 @@ def _check_probe_cancel(cancel_event):
 
 class UnsupportedSourceError(RuntimeError):
     pass
+
+
+class MissingColorInfoError(UnsupportedSourceError):
+    """An untagged source is unsupported, but a missing tag cannot prove cache damage."""
 
 
 class VFRDetectedError(UnsupportedSourceError):
@@ -135,23 +161,26 @@ def _ffprobe_json(tools: FFmpegTools, path: Path, argv_extra: list[str], *, time
         raise ProbeTimeoutError("ffprobe did not exit in time") from exc
     except (ProcessError, OSError) as exc:
         _check_probe_cancel(cancel_event)
-        raise ProbeError(f"ffprobe process failed: {exc}") from exc
+        raise ProbeIncompleteError("ffprobe process failed。无法运行媒体探测，请检查工具后重试") from exc
     _check_probe_cancel(cancel_event)
     if res.cancelled:
         raise ProbeCancelledError("ffprobe metadata cancelled")
     if res.timed_out:
         raise ProbeTimeoutError("ffprobe metadata timed out")
-    if not res.pipes_drained:
+    if not complete_diagnostics(res) or len(res.stdout_tail) >= DEFAULT_TAIL_LIMIT:
         raise ProbeIncompleteError("ffprobe metadata incomplete。未能读完媒体探测结果，请重试")
     if res.returncode != 0 or res.stderr_tail.strip():
         tail = res.stderr_tail.decode("utf-8", "replace")[-500:].strip()
-        raise ProbeError(f"ffprobe failed for {path.name} (rc={res.returncode}): {tail}")
+        error = InvalidMediaError if reports_invalid_media(res.stderr_tail, path) else ProbeError
+        raise error(f"ffprobe failed for {path.name} (rc={res.returncode}): {tail}")
     try:
         data = json.loads(res.stdout_tail.decode("utf-8", "replace"))
         _check_probe_cancel(cancel_event)
+        if not isinstance(data, dict):
+            raise ProbeIncompleteError("invalid ffprobe metadata。未能解析媒体探测结果，请重试")
         return data
     except json.JSONDecodeError as exc:
-        raise ProbeError(f"ffprobe produced unparsable JSON for {path.name}: {exc}") from exc
+        raise ProbeIncompleteError("ffprobe produced unparsable JSON。未能解析媒体探测结果，请重试") from exc
 
 
 def _bit_depth(pix_fmt: str) -> int:
@@ -210,6 +239,7 @@ def structured_projection(probe: dict[str, Any]) -> Optional[str]:
 
 def _run_ffprobe_to_tempfile(
     argv: list[str], *, timeout_s: float, cancel_event: Optional[threading.Event] = None,
+    source_path: Optional[Path] = None,
 ) -> Path:
     """Run ffprobe with stdout redirected to a controlled temp file.
 
@@ -232,11 +262,12 @@ def _run_ffprobe_to_tempfile(
             raise ProbeCancelledError("ffprobe packet process cancelled")
         if result.timed_out:
             raise ProbeTimeoutError("ffprobe packet process timed out")
-        if not result.pipes_drained:
+        if not complete_diagnostics(result):
             raise ProbeIncompleteError("ffprobe packet scan incomplete。未读全视频包信息，请重试")
-        if result.returncode != 0:
+        if result.returncode != 0 or result.stderr_tail.strip():
             tail = result.stderr_tail.decode("utf-8", "replace")[-500:].strip()
-            raise ProbeError(
+            error = InvalidMediaError if reports_invalid_media(result.stderr_tail, source_path) else ProbeError
+            raise error(
                 f"ffprobe failed (rc={result.returncode}, timeout={result.timed_out}, "
                 f"cancelled={result.cancelled}): {tail}"
             )
@@ -264,13 +295,16 @@ def _scan_video_packets(tools: FFmpegTools, path: Path, stream_index: int, *,
     """
     argv = list(tools.ffprobe_argv(
         "-of", "compact=p=0:nk=0", "-select_streams", str(stream_index),
-        "-show_packets", "-show_entries", "packet=pts,flags", "-i", str(path),
+        "-show_packets", "-count_packets", "-show_entries",
+        "packet=pts,flags:stream=index,nb_read_packets:stream_side_data=:packet_side_data=:stream_tags=:program=",
+        "-i", str(path),
     ))
     _check_probe_cancel(cancel_event)
     deadline = time.monotonic() + timeout_s
-    tmp = _run_ffprobe_to_tempfile(argv, timeout_s=timeout_s, cancel_event=cancel_event)
+    tmp = _run_ffprobe_to_tempfile(argv, timeout_s=timeout_s, cancel_event=cancel_event, source_path=path)
     pts: list[int] = []
-    leading = 0
+    leading = total = 0
+    complete = False
     try:
         with open(tmp, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:  # streaming: bounded memory per line
@@ -279,9 +313,19 @@ def _scan_video_packets(tools: FFmpegTools, path: Path, stream_index: int, *,
                     raise ProbeTimeoutError("ffprobe packet scan timed out")
                 if not line.strip():
                     continue
+                if complete or not line.endswith("\n"):
+                    raise ProbeIncompleteError("incomplete packet table。视频包记录不完整，请重试")
                 fields = dict(part.split("=", 1) for part in line.strip().split("|") if "=" in part)
-                if "flags" not in fields:
-                    raise ProbeError("ffprobe packet is missing discard flags")
+                # The same scan emits one stream summary after the packets.
+                # Count discarded packets too, never use this as the frame count.
+                if "nb_read_packets" in fields:
+                    if fields.get("index") != str(stream_index) or fields["nb_read_packets"] != str(total):
+                        raise ProbeIncompleteError("packet count mismatch。视频包数量与扫描记录不符，请重试")
+                    complete = True
+                    continue
+                if not re.fullmatch(r"[K_][D_][A-Z_]*", fields.get("flags", "")):
+                    raise ProbeIncompleteError("ffprobe packet is missing discard flags。未读全视频包标记，请重试")
+                total += 1
                 if "D" in fields["flags"]:
                     if not pts:
                         leading += 1
@@ -289,10 +333,12 @@ def _scan_video_packets(tools: FFmpegTools, path: Path, stream_index: int, *,
                 try:
                     pts.append(int(fields["pts"]))
                 except (KeyError, ValueError) as exc:
-                    raise UnsupportedSourceError("displayed packet has no usable PTS") from exc
+                    raise ProbeIncompleteError("displayed packet has no usable PTS。未能读全显示包时间戳，请重试") from exc
     finally:
         tmp.unlink(missing_ok=True)
     _check_probe_cancel(cancel_event)
+    if not complete:
+        raise ProbeIncompleteError("missing packet summary。视频包扫描未读到末尾，请重试")
     pts.sort()
     _check_probe_cancel(cancel_event)
     if time.monotonic() >= deadline:
@@ -347,6 +393,55 @@ def _verify_cfr(pts: list[int], time_base: Fraction, avg_frame_rate: Fraction, s
     return pts[0], exact_fps
 
 
+def _missing_field(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and value.strip().casefold() in ("", "n/a", "unknown", "unspecified"))
+
+
+def _stream_list(probe: dict, *, filtered: bool = False) -> list[dict]:
+    """Missing track information cannot establish a cache or codec mismatch."""
+    streams = probe.get("streams")
+    fmt = probe.get("format")
+    count = fmt.get("nb_streams") if isinstance(fmt, dict) else None
+    if (not isinstance(streams, list) or not streams
+            or (not filtered and (type(count) is not int or count != len(streams)))):
+        raise ProbeIncompleteError("cannot verify complete stream list。未能读全轨道清单，请重试")
+    if any(not isinstance(s, dict) or not isinstance(s.get("codec_type"), str)
+           or _missing_field(s["codec_type"]) for s in streams):
+        raise ProbeIncompleteError("cannot verify stream types。未能读全轨道类型，请重试")
+    # ffprobe numbers the complete stream list from 0. A filtered probe
+    # keeps the original indices, so gaps there are legitimate.
+    indices = [s.get("index") for s in streams]
+    if (any(type(i) is not int or i < 0 for i in indices) or len(set(indices)) != len(indices)
+            or (not filtered and max(indices) >= count)):
+        raise ProbeIncompleteError("invalid stream indices。轨道编号不完整或重复，请重试")
+    if not filtered and (not isinstance(fmt.get("format_name"), str) or _missing_field(fmt["format_name"])):
+        raise ProbeIncompleteError("incomplete source metadata。未能读全容器和轨道清单，请检查探测工具后重试")
+    return streams
+
+
+def _audio_stream(track: dict) -> AudioStream:
+    """Require a usable clock and channel layout before saving a primary track."""
+    error = "incomplete audio metadata。未能读全音频轨道信息，请重试"
+
+    def integer(field: str) -> int:
+        value = track.get(field)
+        if type(value) is int or (isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value)):
+            return int(value)
+        raise ProbeIncompleteError(error)
+
+    try:
+        base = parse_frac(track.get("time_base"), name="audio time_base")
+        channels, rate = integer("channels"), integer("sample_rate")
+        start = None if track.get("start_pts") in (None, "N/A") else integer("start_pts")
+    except (ValueError, OverflowError) as exc:
+        raise ProbeIncompleteError(error) from exc
+    codec = track.get("codec_name")
+    if not isinstance(codec, str) or _missing_field(codec) or base <= 0 or channels <= 0 or rate <= 0:
+        raise ProbeIncompleteError(error)
+    return AudioStream(index=track["index"], codec=codec, channels=channels, sample_rate=rate,
+                       start_pts=start, time_base=base)
+
+
 def _check_color(vs: dict[str, Any]) -> ColorContract:
     """Strict BT.709 SDR gate: unknown or non-709 values are rejected."""
     color = ColorContract(
@@ -367,8 +462,12 @@ def _check_color(vs: dict[str, Any]) -> ColorContract:
         problems.append(f"range {color.range or 'unknown/untagged'!r} (only limited/tv is converted honestly; full/pc would need real range conversion)")
     if color.bit_depth not in (8, 10):
         problems.append(f"bit depth {color.bit_depth} (only 8/10-bit SDR is supported)")
+    if _missing_field(vs.get("pix_fmt")):
+        problems.append("unknown pixel format")
     if problems:
-        raise UnsupportedSourceError(
+        fields = ("color_primaries", "color_transfer", "color_space", "color_range", "pix_fmt")
+        error = MissingColorInfoError if any(_missing_field(vs.get(field)) for field in fields) else UnsupportedSourceError
+        raise error(
             "source colour contract is not tagged BT.709/tv/8/10-bit SDR: " + "; ".join(problems)
             + ". VibeCut does not silently relabel colour it did not convert; establish the input colour space and perform a real BT.709 SDR conversion first."
         )
@@ -395,6 +494,23 @@ def probe_source(
     the fingerprints are only cancel-checked: hashing a large source takes
     as long as the disk needs and nothing is shared or counted.
     """
+    source, _ = _probe_source_and_streams(
+        path, tools, declared_projection=declared_projection, timeout_s=timeout_s, cancel_event=cancel_event,
+    )
+    _check_audio_codec(source.audio)
+    return source
+
+
+def _check_audio_codec(audio: Optional[AudioStream]) -> None:
+    if audio is not None and not audio.codec.startswith(_ALLOWED_AUDIO_CODECS_PREFIX):
+        raise UnsupportedSourceError(f"audio codec {audio.codec!r} cannot be cut precisely on the shared timeline")
+
+
+def _probe_source_and_streams(
+    path: Path, tools: FFmpegTools, *, declared_projection: Optional[str],
+    timeout_s: Union[float, object], cancel_event: Optional[threading.Event],
+) -> tuple[MediaSource, list[dict]]:
+    """Keep the original inventory for X6 checks without changing the saved source schema."""
     path = Path(path)
     if not path.is_file():
         raise ProbeError(f"source file not found: {path}")
@@ -421,19 +537,22 @@ def probe_source(
     fingerprint = fingerprint_step()
     probe = _ffprobe_json(tools, path, ["-show_format", "-show_streams"],
                           timeout_s=remaining(), cancel_event=cancel_event)
-    fmt = probe.get("format", {})
-    container = str(fmt.get("format_name", ""))
+    streams = _stream_list(probe)
+    fmt = probe["format"]
+    container = str(fmt["format_name"])
     if not any(c in container for c in ("mp4", "mov")):
         raise UnsupportedSourceError(f"container {container!r} is not supported (need MP4/MOV)")
 
-    streams = probe.get("streams", [])
     video_streams = [s for s in streams if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")]
     if not video_streams:
         raise UnsupportedSourceError("no displayable video stream found")
     if len(video_streams) > 1:
         raise UnsupportedSourceError("multiple displayable video streams are not supported")
     vs = video_streams[0]
-    codec = str(vs.get("codec_name", ""))
+    if (any(_missing_field(vs.get(k)) for k in ("codec_name", "time_base"))
+            or any(type(vs.get(dim)) is not int or vs[dim] <= 0 for dim in ("width", "height"))):
+        raise ProbeIncompleteError("incomplete video metadata。未能读全视频轨道信息，请重试")
+    codec = str(vs["codec_name"])
     if codec not in _ALLOWED_VIDEO_CODECS:
         raise UnsupportedSourceError(f"video codec {codec!r} is not supported (need H.264/HEVC)")
 
@@ -452,9 +571,9 @@ def probe_source(
                     or sd.get("view") not in (None, "packed")):
                 raise UnsupportedSourceError("stereoscopic 3D side data detected; only planar mono video is supported")
 
-    time_base = parse_frac(vs.get("time_base") or "0", name="time_base")
+    time_base = parse_frac(vs["time_base"], name="time_base")
     if time_base <= 0:
-        raise UnsupportedSourceError("stream time_base missing")
+        raise ProbeIncompleteError("stream time_base missing。无法确认视频时基，请重试")
     avg_rate = parse_frac(vs.get("avg_frame_rate") or "0", name="avg_frame_rate")
 
     # Verify the display geometry independently of the encoded dimensions.
@@ -463,6 +582,8 @@ def probe_source(
     # frame timing verified from real packet PTS (not rate metadata alone)
     packet_pts = _video_packet_pts(tools, path, int(vs["index"]), timeout_s=remaining(),
                                    cancel_event=cancel_event)
+    if not packet_pts:
+        raise ProbeIncompleteError("missing video packets。未读到显示包信息，请重试")
     stream_start_pts = int(vs["start_pts"]) if vs.get("start_pts") not in (None, "N/A") else None
     first_display_pts, exact_fps = _verify_cfr(packet_pts, time_base, avg_rate, stream_start_pts,
                                               cancel_event=cancel_event, timeout_s=remaining())
@@ -482,20 +603,9 @@ def probe_source(
 
     audio: Optional[AudioStream] = None
     for s in streams:
-        if s.get("codec_type") != "audio":
-            continue
-        acodec = str(s.get("codec_name", ""))
-        if not acodec.startswith(_ALLOWED_AUDIO_CODECS_PREFIX):
-            raise UnsupportedSourceError(f"audio codec {acodec!r} cannot be cut precisely on the shared timeline")
-        audio = AudioStream(
-            index=int(s["index"]),
-            codec=acodec,
-            channels=int(s.get("channels") or 2),
-            sample_rate=int(s.get("sample_rate") or 48000),
-            start_pts=int(s["start_pts"]) if s.get("start_pts") not in (None, "N/A") else None,
-            time_base=parse_frac(s.get("time_base") or "0", name="audio time_base"),
-        )
-        break
+        if s.get("codec_type") == "audio":
+            audio = _audio_stream(s)
+            break
 
     video = VideoStream(
         index=int(vs["index"]),
@@ -536,7 +646,7 @@ def probe_source(
         declared=declared,
         stabilization_provenance="none",
         timeline_origin=origin,
-    )
+    ), streams
 
 
 _CROP_FIELDS = ("crop_left", "crop_top", "crop_right", "crop_bottom")
@@ -571,7 +681,7 @@ def _sps_block_size(path: Path, tools: FFmpegTools, index: int, codec: str, dead
         raise ProbeTimeoutError(f"{label} header probe timed out") from exc
     except (ProcessError, OSError) as exc:
         _check_probe_cancel(cancel_event)
-        raise ProbeError(f"{label} header probe failed: {exc}") from exc
+        raise ProbeIncompleteError(f"{label} header probe failed。无法探测视频编码头，请检查工具后重试") from exc
     _check_probe_cancel(cancel_event)
     if res.cancelled:
         raise ProbeCancelledError(f"{label} header probe cancelled")
@@ -624,6 +734,8 @@ def _check_coded_window(stream: dict[str, Any], frames: list[dict[str, Any]], *,
         # AVC map units are 16x16 or 16x32. HEVC coding trees are square
         # with sides 16, 32 or 64. Only the middle case needs an SPS.
         codec = stream.get("codec_name")
+        if not isinstance(codec, str) or _missing_field(codec):
+            raise ProbeIncompleteError("missing codec for padding check。无法判断编码补齐，请重试")
         if not ((codec == "h264" and fits(16, 32)) or (codec == "hevc" and fits(64, 64))):
             raise UnsupportedSourceError(message)
         index = stream.get("index")
@@ -654,6 +766,8 @@ def _display_axes(stream: dict[str, Any]) -> tuple[int, int] | None:
     # Without a declared pixel aspect ratio the existing 2:1 contract
     # treats pixels as square. An explicit stretch changes that geometry.
     sar = stream.get("sample_aspect_ratio")
+    if sar not in (None, "N/A") and _missing_field(sar):
+        raise ProbeIncompleteError("incomplete pixel aspect ratio。无法确认像素比例，请重试")
     if sar not in (None, "N/A", "0:1", "1:1"):
         raise UnsupportedSourceError(
             f"unsupported display geometry: need square pixels, got {sar!r}。请使用方形像素的画面"
@@ -670,7 +784,7 @@ def _display_axes(stream: dict[str, Any]) -> tuple[int, int] | None:
         # An empty record can be a display matrix with all its requested
         # fields missing, not evidence that the frame has no transform.
         kind = side.get("side_data_type") if isinstance(side, dict) else None
-        if not isinstance(kind, str) or not kind.strip():
+        if not isinstance(kind, str) or _missing_field(kind):
             raise ProbeIncompleteError(incomplete_side)
         if kind == "Frame Cropping" or any(key in side for key in _CROP_FIELDS):
             if any(type(side.get(key)) is not int for key in _CROP_FIELDS):
@@ -747,7 +861,7 @@ def _preroll_frame(path: Path, tools: FFmpegTools, stream: dict[str, Any], *,
                 raise ProbeCancelledError("preroll probe cancelled")
             if res.timed_out:
                 raise ProbeTimeoutError("preroll probe timed out")
-            if res.returncode != 0 or res.stderr_tail.strip() or not res.pipes_drained:
+            if not complete_diagnostics(res) or res.returncode != 0 or res.stderr_tail.strip():
                 raise ProbeIncompleteError(error)
             report = _ffprobe_json(tools, packet, [
                 "-f", codec, "-apply_cropping", "0", "-read_intervals", "%+#1", "-show_frames",
@@ -791,7 +905,8 @@ def probe_display_transform(path: Path, tools: FFmpegTools, index: int, *, timeo
                          f":stream_side_data={_DISPLAY_SIDE_FIELDS}:{_FRAME_ENTRIES}",
     ], timeout_s=timeout_s, cancel_event=cancel_event)
     streams = report.get("streams", [])
-    if len(streams) != 1 or streams[0].get("index") != index or streams[0].get("codec_type") != "video":
+    if (not isinstance(streams, list) or len(streams) != 1 or not isinstance(streams[0], dict)
+            or streams[0].get("index") != index or streams[0].get("codec_type") != "video"):
         raise ProbeIncompleteError("cannot verify video display transform。未读全视频轨道的显示信息，请检查探测工具后重试")
     axes = _display_axes(streams[0])
     frames = report.get("frames", [])
@@ -930,11 +1045,7 @@ def _probe_rendered_video(
         "-read_intervals", f"%+#{_START_PACKETS}", "-show_packets", "-show_frames",
         "-show_entries", f"format:stream:{_START_ENTRIES}",
     ], timeout_s=timeout_s, cancel_event=cancel_event)
-    streams = probe.get("streams", [])
-    if not video_only and probe.get("format", {}).get("nb_streams") != len(streams):
-        raise ProbeIncompleteError("cannot verify complete output stream list")
-    if any(stream.get("codec_type") in (None, "", "N/A") for stream in streams):
-        raise ProbeIncompleteError("cannot verify output stream types")
+    streams = _stream_list(probe, filtered=video_only)
     video = [s for s in streams if s.get("codec_type") == "video"]
     if len(video) != 1:
         raise ArtifactValidationError(f"expected exactly 1 video stream, found {len(video)}")
@@ -942,7 +1053,7 @@ def _probe_rendered_video(
     if not video_only:
         # A wrong codec can prevent MP4 stream copy entirely. It is
         # independently verifiable even if no picture was sampled.
-        if v.get("codec_name") in (None, "", "N/A"):
+        if _missing_field(v.get("codec_name")):
             raise ProbeIncompleteError("missing output video codec_name")
         if v["codec_name"] != "h264":
             raise ArtifactValidationError(f"video codec {v['codec_name']!r} != h264")
@@ -980,7 +1091,7 @@ def validate_output(
     probe, v = _probe_rendered_video(path, tools, timeout_s=timeout_s, cancel_event=cancel_event)
     audio = [s for s in probe["streams"] if s.get("codec_type") == "audio"]
     for field in ("pix_fmt", "avg_frame_rate", "color_primaries", "color_transfer", "color_space", "color_range"):
-        if v.get(field) in (None, "", "N/A"):
+        if _missing_field(v.get(field)):
             raise ProbeIncompleteError(f"missing output video {field}")
     if int(v["width"]) != expected_width or int(v["height"]) != expected_height:
         raise ArtifactValidationError(f"resolution {v['width']}x{v['height']} != {expected_width}x{expected_height}")
@@ -989,7 +1100,7 @@ def validate_output(
     if expect_audio:
         if len(audio) != 1:
             raise ArtifactValidationError("audio stream missing but was expected")
-        if audio[0].get("codec_name") in (None, "", "N/A"):
+        if _missing_field(audio[0].get("codec_name")):
             raise ProbeIncompleteError("missing output audio codec_name")
         if str(audio[0].get("codec_name")) != "aac":
             raise ArtifactValidationError(f"audio codec {audio[0].get('codec_name')!r} != aac")
