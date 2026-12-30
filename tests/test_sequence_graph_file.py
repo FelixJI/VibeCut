@@ -1,0 +1,114 @@
+"""Long sequence commands must keep the same media, timing and publication checks."""
+
+import errno
+import threading
+from dataclasses import replace
+from fractions import Fraction as F
+from pathlib import Path
+
+import pytest
+
+from conftest import decode_gray_frames, make_luma_step_video, requires_ffmpeg
+from test_sequence import sequence
+from vibecut.core.output_paths import OutputDirectory
+from vibecut.core.proc import ProcResult
+from vibecut.media.probe import probe_source
+from vibecut.render import dynamic
+from vibecut.render.static import ArtifactProcessError, StaticRenderConfig
+
+
+def _result(command, error=b""):
+    return ProcResult(command, int(bool(error)), False, False, False, True, 0, b"", error)
+
+
+@requires_ffmpeg
+def test_long_command_keeps_the_cut_and_cpu_fallback(tools, tmp_path, monkeypatch):
+    directory = tmp_path / "湖边 '清晨', 图[1]"
+    directory.mkdir()
+    src = make_luma_step_video(tools, directory / "全景 片.mp4", width=320, height=160,
+                               fps=F(10), frames=10, step_frame=5)
+    source = probe_source(src, tools, declared_projection="equirect")
+    shot = sequence(source, audio=False).clips[0]
+    plan = replace(sequence(source, audio=False), clips=(
+        replace(shot, cut_in_rel=F(1, 2)), replace(shot, cut_out_rel=F(1, 2)),
+    ))
+    out = directory / "先亮后暗.mp4"
+    config = StaticRenderConfig(out_width=160, out_height=90, backend="auto")
+    original = type(tools).run
+    attempted = []
+    graphs = []
+
+    def constrained(self, command, **options):
+        if "-filter_complex" in command:
+            graphs.append(command[command.index("-filter_complex") + 1])
+            raise OSError(errno.E2BIG, "argument list too long")
+        for option in ("-/filter_complex", "-filter_complex_script"):
+            if option not in command:
+                continue
+            script = Path(command[command.index(option) + 1])
+            assert script.read_bytes() == graphs[-1].encode("utf-8")
+            if "h264_nvenc" in command:
+                attempted.append(script)
+                return _result(command, b"hardware failed")
+            assert script != attempted[0]
+        return original(self, command, **options)
+
+    monkeypatch.setattr(dynamic, "probe_backends", lambda *args: (True, True, []))
+    monkeypatch.setattr(type(tools), "run", constrained)
+    result = dynamic.render_sequence(plan, {source.source_id: source}, tools, out, config)
+    assert result.status == "succeeded", result.error
+    assert len(graphs) == 2 and len(attempted) == 1
+    frames = decode_gray_frames(tools, out, 160, 90)
+    assert [frame[45 * 160 + 80] > 110 for frame in frames] == [True] * 5 + [False] * 5
+    assert not list(directory.glob(".vibecut-camera-*")) and not list(directory.glob("*.partial"))
+
+
+def test_only_an_unsupported_option_allows_an_older_file_syntax(tmp_path):
+    folder = OutputDirectory(tmp_path)
+    cmd = ("ffmpeg", "-i", "a b.mp4", "-filter_complex", "滤镜", "-map", "[v]")
+    attempts = []
+    unsupported = b"Unrecognized option '/filter_complex'.\r\nError splitting the argument list: Option not found\r\n"
+
+    def launch(command):
+        if command == cmd:
+            failure = OSError("command too long")
+            failure.winerror = 206
+            raise failure
+        attempts.append(command)
+        assert command[:3] == cmd[:3] and command[-2:] == cmd[-2:]
+        assert Path(command[4]).read_text(encoding="utf-8") == "滤镜"
+        if command[3] == "-/filter_complex":
+            return replace(_result(command, error), pipes_drained=drained)
+        return _result(command)
+
+    for error, drained in ((b"decoder error", True), (unsupported, False), (unsupported, True)):
+        attempts.clear()
+        result = dynamic.run_sequence_command(cmd, folder, launch, None)
+        if error == unsupported and drained:
+            assert result.returncode == 0
+            assert [c[3] for c in attempts] == ["-/filter_complex", "-filter_complex_script"]
+        else:
+            assert result.stderr_tail == error and len(attempts) == 1
+
+
+@pytest.mark.parametrize("problem", ["permissions", "cancel", "too-long"])
+def test_file_retry_is_bounded_and_does_not_hide_other_errors(tmp_path, problem):
+    folder = OutputDirectory(tmp_path)
+    cancel = threading.Event()
+    attempted = []
+
+    def blocked(command):
+        attempted.append(command)
+        if problem == "permissions":
+            raise PermissionError("cannot start process")
+        if problem == "cancel":
+            cancel.set()
+        raise OSError(errno.E2BIG, "argument list too long")
+
+    expected = PermissionError if problem == "permissions" else ArtifactProcessError
+    message = {"permissions": "cannot start", "cancel": "cancelled", "too-long": "--keep"}[problem]
+    with pytest.raises(expected, match=message):
+        dynamic.run_sequence_command(("ffmpeg", "-filter_complex", "graph"), folder, blocked, cancel)
+    assert len(attempted) == (2 if problem == "too-long" else 1)
+    if len(attempted) == 1:
+        assert not list(tmp_path.iterdir())

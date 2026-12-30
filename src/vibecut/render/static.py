@@ -582,7 +582,7 @@ def render_static(
             events.append(("cache-hit", cache_key))
             events.append(("backend", "cached-preview remux=cpu-copy; no projection/encoding"))
         elif dynamic:
-            from vibecut.render.dynamic import build_sequence_argv, probe_backends
+            from vibecut.render.dynamic import build_sequence_argv, probe_backends, run_sequence_command
             _check_output_folder(folder)
             # A finalizer must not recursively clean a different directory
             # that took over this pathname during a lengthy encode.
@@ -611,12 +611,17 @@ def render_static(
             _check_staged(staged, tmp_out)
             return result
 
-        res = run_encoder(argv)
+        def encode(command):
+            if camera_folder is None:
+                return run_encoder(command)
+            return run_sequence_command(command, camera_folder, run_encoder, cancel_event)
+
+        res = encode(argv)
         if dynamic and (nvdec or nvenc) and not res.cancelled and not res.timed_out and (res.returncode != 0 or res.stderr_tail.strip()):
             events.append(("cpu-fallback", res.stderr_tail.decode("utf-8", "replace")[:1200]))
             _check_output_folder(camera_folder)
             argv = tools.ffmpeg_argv(*build_sequence_argv(sources, plan, config, tmp_out, Path(command_dir.name), cancel_event=cancel_event))
-            res = run_encoder(argv)
+            res = encode(argv)
             events.append(("backend", "decode=cpu projection=cpu-v360 encode=libx264"))
         if res.cancelled:
             events.append(("cancelled", f"duration={res.duration_s:.2f}s"))
