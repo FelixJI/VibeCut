@@ -139,7 +139,11 @@ def test_shots_lists_original_numbers_without_model_render_or_source_files(origi
     edited = capsys.readouterr().out
     assert "输出帧 [0, 48)" in edited and "yaw 15" in edited
     assert shots("--keys", "1") == 2 and "版本" in capsys.readouterr().err
-    assert shots(first, "--keys", "4") == 2
+    assert shots(first, "--keys", "4") == 2 and "编号" in capsys.readouterr().err
+    for earlier in ("99", "1", "2"):
+        assert shots(first, "--keys", earlier, "--keys", "2") == 2
+        response = capsys.readouterr()
+        assert not response.out and "--keys 只能指定一次" in response.err
     assert shots(second, "--keys", "1") == 0
     keys = capsys.readouterr().out
     assert "帧 0  跳切  yaw 15" in keys and "帧 47  实际机位" in keys

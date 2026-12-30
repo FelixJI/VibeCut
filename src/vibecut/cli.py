@@ -144,8 +144,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_shots = sub.add_parser("shots", help="查看最近的镜头版本或指定版本逐镜头信息",
                              epilog=f"示例  {command} shots my-project 8d46f21a")
     p_shots.add_argument("project", type=Path)
-    p_shots.add_argument("--keys", type=int, metavar="SHOT",
-                         help="在指定版本中，查看一个镜头的实际首末机位、关键帧和跳切")
+    p_shots.add_argument("--keys", type=int, action="append", metavar="SHOT",
+                         help="在指定版本中查看一个镜头的实际首末机位、关键帧和跳切，每次只能指定一次")
     p_shots.add_argument("job", nargs="?", help="完整任务编号或至少 8 位的唯一前缀")
     p_recut = sub.add_parser("recut", help="从已保存的镜头版本重剪或重新输出，无需模型",
                              epilog=f"示例  {command} recut my-project 8d46f21a edit.mp4 "
@@ -598,7 +598,10 @@ def _display_yaw(yaw):
 def _cmd_shots(args):
     from vibecut.editing import resolve_sequence
 
-    if args.keys is not None and args.job is None:
+    if args.keys and len(args.keys) > 1:
+        raise ValueError("--keys 只能指定一次，请每次查看一个镜头")
+    key_shot = args.keys[0] if args.keys else None
+    if key_shot is not None and args.job is None:
         raise ValueError("查看机位时请先指定 shots 列出的版本编号")
     project = _load_project(args.project)
     # Job events are chronological, but the project stores sequences by
@@ -611,7 +614,7 @@ def _cmd_shots(args):
         versions = sorted(project.sequences.items(), key=lambda item: recent.get(item[0], -1), reverse=True)
     else:
         versions = [resolve_sequence(project.sequences, args.job)]
-        if args.keys is not None and not 1 <= args.keys <= len(versions[0][1].clips):
+        if key_shot is not None and not 1 <= key_shot <= len(versions[0][1].clips):
             raise ValueError(f"镜头编号须为 1 到 {len(versions[0][1].clips)} 的整数")
 
     for job_id, plan in versions:
@@ -640,7 +643,7 @@ def _cmd_shots(args):
                   f"[{clip.cut_in_rel}, {clip.cut_out_rel}) 秒  {origin}  "
                   f"起始 yaw {_display_yaw(camera.yaw_deg):g}° pitch {camera.pitch_deg:g}° "
                   f"roll {camera.roll_deg:g}° hFOV {camera.h_fov_deg:g}°")
-            if args.keys == number:
+            if key_shot == number:
                 _show_camera_keys(clip, plan.project_fps)
             start = stop
     return EXIT_OK
