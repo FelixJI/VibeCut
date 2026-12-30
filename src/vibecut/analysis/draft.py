@@ -75,10 +75,11 @@ def _observations(data: dict, source: MediaSource, duration: Fraction):
     for name, image in images.items():
         if expected.get(name) != (image.get("view_id"), _time(image, "time_rel")):
             raise ValueError("观察图像与采样时刻或视角不一致")
-    return {v.view_id: v for v in sampling.views}, images
+    return {v.view_id: v for v in sampling.views}, images, bool(marked)
 
 
-def _evidence(segment, view: ViewSpec, candidates, images, start, end) -> list[Fraction]:
+def _evidence(segment, view: ViewSpec, candidates, images, start, end, *, marked, person) -> list[Fraction]:
+    samples = {_time(o, "time_rel"): o for o in images.values() if o["view_id"] == view.view_id}
     times = []
     seen = set()
     for ref in _rows(segment, "evidence"):
@@ -99,11 +100,18 @@ def _evidence(segment, view: ViewSpec, candidates, images, start, end) -> list[F
         lo, hi = _time(candidate, "start_rel"), _time(candidate, "end_rel")
         if not (t == _time(image, "time_rel") and start <= t < end and lo <= t < hi):
             raise ValueError("证据时刻不匹配或在镜头、候选窗口之外")
+        if marked:
+            # Reconstruct the selector's two endpoints for this candidate,
+            # before trimming. In person mode they are the first and last
+            # primary views, which may be interior samples of the same shot.
+            offered = [when for when, o in samples.items() if lo <= when < hi
+                       and (not person or o.get("person_framing") == "primary")]
+            if not offered or t not in (min(offered), max(offered)):
+                raise ValueError("镜头证据并未提供给该候选的选片请求")
         times.append(t)
     # Selection merges windows before cutting, then keeps at most four
     # references *inside* the cut. A neighbouring window's own sample can
     # be outside the cut, so check continuity using all observed windows.
-    samples = [_time(o, "time_rel") for o in images.values() if o["view_id"] == view.view_id]
     ranges = [(_time(c, "start_rel"), _time(c, "end_rel")) for c in candidates.values()
               if c["view_id"] == view.view_id]
     covered = start
@@ -149,7 +157,11 @@ def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_
     if use_source_fps:
         project_fps = source.video.fps
     duration = Fraction(source.video.nb_frames) / source.video.fps
-    views, images = _observations(data, source, duration)
+    views, images, marked = _observations(data, source, duration)
+    focus = data.get("focus")
+    if not isinstance(focus, dict):
+        raise ValueError("分析文件缺少剪辑重点")
+    person = focus.get("priority") == "person"
     candidates = _index(data, "candidates", "candidate_id")
     for candidate in candidates.values():
         if (candidate.get("source_id") != source_id or _id(candidate, "view_id") not in views
@@ -172,7 +184,7 @@ def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_
             raise ValueError("镜头顺序、范围或时长无效，请检查重叠和越界")
         previous_end = end
         total += end - start
-        times = _evidence(segment, view, candidates, images, start, end)
+        times = _evidence(segment, view, candidates, images, start, end, marked=marked, person=person)
         left, right = _whole_frames(start, end, project_fps, times, source)
         fov = view.h_fov_deg if aspect == "16:9" else view.vfov_deg()
         held = CameraView(view.yaw_deg, view.pitch_deg, view.roll_deg, fov)
@@ -181,8 +193,7 @@ def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_
         clips.append(SequenceClip(source_id, left, right, path))
 
     target = _time(plan, "target_duration_s")
-    if (not 1 <= target <= 600 or not isinstance(data.get("focus"), dict)
-            or target != _time(data["focus"], "target_duration_s")
+    if (not 1 <= target <= 600 or target != _time(focus, "target_duration_s")
             or total != _time(plan, "total_duration_s") or total > target
             or (target - total > limits.tolerance_s) != (plan["status"] == "short")):
         raise ValueError("选片时长、目标与短缺状态不一致")

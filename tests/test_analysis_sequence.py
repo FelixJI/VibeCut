@@ -90,6 +90,34 @@ def test_rejects_invalid_saved_marks_even_when_an_original_sample_still_fits(dra
         sequence_from_analysis(data, sources, F(30))
 
 
+@pytest.mark.parametrize(("priority", "roles", "eligible"), [
+    ("scenery", ["absent"] * 3, {2, 6}),
+    ("person", ["absent", "primary", "absent"], {4}),
+    ("person", ["primary"] * 3, {2, 6}),
+    ("person", ["absent", "unknown", "absent"], set()),
+])
+def test_marked_draft_only_accepts_images_offered_for_its_candidate(draft, priority, roles, eligible):
+    data, sources = draft
+    data["focus"]["priority"] = priority
+    ref = data["plan"]["segments"][0]["evidence"][0]
+    # Three marks in one view and one window. A middle image may be a
+    # valid observation but unavailable as evidence for that candidate.
+    times = [frac_str(F(frame, 30)) for frame in (2, 4, 6)]
+    data["metering"]["budget"].update(effective_samples=3, marked_times=times)
+    data["observations"] = [
+        dict(img_id=f"f{frame}.eq-90", view_id="eq-90", time_rel=t,
+             person_framing=role, subjects=[], scene="湖面", quality="good", motion_hint="static")
+        for frame, t, role in zip((2, 4, 6), times, roles, strict=True)
+    ]
+    for frame, image in zip((2, 4, 6), data["observations"], strict=True):
+        ref.update(img_id=image["img_id"], time_rel=image["time_rel"])
+        if frame in eligible:
+            assert sequence_from_analysis(data, sources, F(30)).duration_rel == 1
+        else:
+            with pytest.raises(ValueError, match="选片"):
+                sequence_from_analysis(data, sources, F(30))
+
+
 def test_adjacent_same_view_windows_are_allowed_but_a_gap_is_not(draft):
     data, sources = draft
     shot = data["plan"]["segments"][0]
