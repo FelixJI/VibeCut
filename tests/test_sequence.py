@@ -938,7 +938,10 @@ def _shorten_video(payload, pictures):
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("missing", ["duration", "color_range", "avg_frame_rate", "pix_fmt", "audio_record"])
+@pytest.mark.parametrize("missing", [
+    "duration", "color_range", "avg_frame_rate", "pix_fmt", "audio_record",
+    "unknown_type", "unknown_video", "unknown_audio", "unknown_colour", "empty_list",
+])
 def test_absent_probe_fields_block_delivery_without_removing_previews(
     cached_preview, tools, tmp_path, monkeypatch, missing
 ):
@@ -955,6 +958,14 @@ def test_absent_probe_fields_block_delivery_without_removing_previews(
                 assert report["format"]["nb_streams"] == 2
                 audio = report["streams"].pop()
                 assert audio["codec_type"] == "audio"
+            elif missing == "empty_list":
+                report["format"]["nb_streams"], report["streams"] = 0, []
+            elif missing.startswith("unknown_"):
+                index, field = {
+                    "unknown_type": (0, "codec_type"), "unknown_video": (0, "codec_name"),
+                    "unknown_audio": (1, "codec_name"), "unknown_colour": (0, "color_primaries"),
+                }[missing]
+                report["streams"][index][field] = "unknown"
             else:
                 section = report["format"] if missing == "duration" else report["streams"][0]
                 section.pop(missing)
@@ -965,7 +976,10 @@ def test_absent_probe_fields_block_delivery_without_removing_previews(
         m.setattr(probe, "_ffprobe_json", incomplete)
         attempt = render(out)
     assert attempt.status == "failed" and "cache-hit" in dict(attempt.events)
-    reason = "stream list" if missing == "audio_record" else missing
+    reason = {
+        "audio_record": "stream list", "empty_list": "stream list", "unknown_type": "stream types",
+        "unknown_video": "codec_name", "unknown_audio": "codec_name", "unknown_colour": "color_primaries",
+    }.get(missing, missing)
     assert reason in attempt.error
     assert not out.exists() and not list(tmp_path.glob("*.partial"))
     assert cache.get(first.cache_key) == entry

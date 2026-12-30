@@ -944,6 +944,31 @@ def test_edit_list_preroll_is_not_display_duration(tools, tmp_path, offset):
     assert content_fingerprint(trimmed) == before
 
 
+@pytest.mark.parametrize("damage", ["prefix", "missing-row", "flags", "count", "stream", "truncated-count"])
+def test_incomplete_packet_table_cannot_supply_display_timing(tmp_path, monkeypatch, damage):
+    from vibecut.media import probe
+
+    table = tmp_path / "packets.txt"
+    rows = ["pts=0|flags=KD", "pts=10|flags=K_", "pts=20|flags=__"]
+    summary = "index=2|nb_read_packets=3"
+    if damage == "prefix":
+        summary = ""
+    elif damage == "missing-row":
+        rows.pop(0)  # Even a missing decoder-only record must be noticed.
+    elif damage == "flags":
+        rows[-1] = "pts=20|flags="
+    elif damage == "count":
+        summary = "index=2|nb_read_packets=4"
+    elif damage == "stream":
+        summary = "index=1|nb_read_packets=3"
+    ending = "" if damage == "truncated-count" else "\n"
+    table.write_text("\n".join([*rows, summary]) + ending, encoding="utf-8")
+    monkeypatch.setattr(probe, "_run_ffprobe_to_tempfile", lambda *a, **k: table)
+    with pytest.raises(probe.ProbeIncompleteError):
+        probe._video_packet_pts(FFmpegTools(Path("ffmpeg"), Path("ffprobe")), tmp_path / "input.mp4", 2)
+    assert not table.exists()
+
+
 @requires_ffmpeg
 @pytest.mark.parametrize("entry", ["probe", "render", "proxy"])
 def test_corrupt_packet_never_becomes_success(tools, tmp_path, entry):

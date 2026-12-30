@@ -536,6 +536,7 @@ def test_probe_default_gives_every_step_its_own_30s_but_an_explicit_deadline_is_
     "decode", "timeout", "cancelled",
     "width", "codec_name", "time_base", "color_space", "pix_fmt", "index",
     "packet-denied", "empty-denied", "partial-in-bounds", "unknown-format",
+    "packet-prefix", "unknown-container", "unknown-track", "empty-streams",
 ])
 def test_inconclusive_master_check_does_not_trigger_restitch(tmp_path, tools, monkeypatch, failure):
     from dataclasses import replace
@@ -572,6 +573,15 @@ def test_inconclusive_master_check_does_not_trigger_restitch(tmp_path, tools, mo
                 data = json.loads(result.stdout_tail)
                 data["streams"][0]["pix_fmt"] = "N/A"
                 return replace(result, stdout_tail=json.dumps(data).encode())
+            if failure in ("unknown-container", "unknown-track", "empty-streams"):
+                data = json.loads(result.stdout_tail)
+                if failure == "unknown-container":
+                    data["format"]["format_name"] = "unknown"
+                elif failure == "unknown-track":
+                    data["streams"][0]["codec_type"] = "unknown"
+                else:
+                    data["format"]["nb_streams"], data["streams"] = 0, []
+                return replace(result, stdout_tail=json.dumps(data).encode())
             if failure == "partial-in-bounds":
                 return replace(result, stderr_tail=b"[mov,mp4 @ 1] stream 0, offset 0x1: partial file")
             if failure == "probe-denied":
@@ -583,6 +593,16 @@ def test_inconclusive_master_check_does_not_trigger_restitch(tmp_path, tools, mo
                 return replace(result, pipes_drained=False, timed_out=failure == "timeout",
                                cancelled=failure == "cancelled")
         return result
+
+    scan = probe._run_ffprobe_to_tempfile
+
+    def short_table(argv, **kwargs):
+        path = scan(argv, **kwargs)
+        if failure == "packet-prefix" and first.path in argv:
+            rows = path.read_bytes().splitlines(keepends=True)
+            assert len(rows) >= 10
+            path.write_bytes(b"".join(rows[:9]))
+        return path
 
     real_packets = probe.run_bounded
 
@@ -598,6 +618,7 @@ def test_inconclusive_master_check_does_not_trigger_restitch(tmp_path, tools, mo
     with monkeypatch.context() as patch:
         patch.setattr(FFmpegTools, "run", interrupted)
         patch.setattr(probe, "run_bounded", packets)
+        patch.setattr(probe, "_run_ffprobe_to_tempfile", short_table)
         with pytest.raises(expected.get(failure, probe.ProbeIncompleteError)):
             run()
     assert {p.name: p.read_bytes() for p in sdk.cache.root.iterdir()} == before
