@@ -6,18 +6,21 @@ from fractions import Fraction
 
 from vibecut.analysis.frames import fit_frame_window
 from vibecut.analysis.plan import ANALYSIS_SCHEMA_VERSION
-from vibecut.analysis.sampling import plan_sampling
+from vibecut.analysis.sampling import include_marked_times, observation_slots, plan_sampling
 from vibecut.analysis.select import SelectionParams
 from vibecut.analysis.views import ViewSpec
 from vibecut.core.contracts import CONTRACT_VERSION, CameraPath, CameraView, MediaSource, parse_frac
 from vibecut.core.sequence import BoundCameraPath, SequenceClip, SequencePlan
 
 
-def _time(row: dict, key: str) -> Fraction:
-    value = row.get(key)
+def _saved_time(value, key: str) -> Fraction:
     if not isinstance(value, str) or not all(n.isdecimal() for n in value.split("/")) or value.count("/") != 1:
         raise ValueError(f"{key} 需要精确的非负分数时间")
     return parse_frac(value, name=key)
+
+
+def _time(row: dict, key: str) -> Fraction:
+    return _saved_time(row.get(key), key)
 
 
 def _rows(row: dict, key: str) -> list[dict]:
@@ -50,12 +53,24 @@ def _observations(data: dict, source: MediaSource, duration: Fraction):
     if not isinstance(budget, dict) or type(budget.get("effective_samples")) is not int:
         raise ValueError("分析文件缺少有效采样数")
     if "sampling_plan" in budget or "observation_views" in budget:
-        raise ValueError("仅支持 analyze 生成的标准均匀采样和默认视图")
-    sampling = plan_sampling(duration, samples=budget["effective_samples"], verified_fps=source.video.fps)
-    if len(sampling.times) != budget["effective_samples"]:
+        raise ValueError("仅支持 analyze 生成的标准采样和默认视图")
+    fps = source.video.fps
+    layout = plan_sampling(duration, samples=budget["effective_samples"], verified_fps=fps)
+    if len(layout.times) != budget["effective_samples"]:
         raise ValueError("采样点数超过素材的可显示帧数")
-    expected = {f"s{i:02d}.{v.view_id}": (v.view_id, t)
-                for i, t in enumerate(sampling.times) for v in sampling.views}
+    marked = ()
+    if "marked_times" in budget:
+        raw = budget["marked_times"]
+        if not isinstance(raw, list) or not 1 <= len(raw) <= len(layout.times):
+            raise ValueError("分析文件的标记时刻列表无效")
+        marked = tuple(_saved_time(t, "marked_times") for t in raw)
+
+    # The file records the displayed times, not the user's unsnapped requests.
+    sampling, actual = include_marked_times(layout, marked, verified_fps=fps)
+    if actual != marked:
+        raise ValueError("标记时刻必须是按时间排序且不重复的原片显示帧")
+    slots = observation_slots(sampling, layout, actual, verified_fps=fps)
+    expected = {f"{slot}.{v.view_id}": (v.view_id, t) for t, slot in slots for v in sampling.views}
     images = _index(data, "observations", "img_id")
     for name, image in images.items():
         if expected.get(name) != (image.get("view_id"), _time(image, "time_rel")):

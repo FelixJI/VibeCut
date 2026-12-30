@@ -52,6 +52,44 @@ def test_partial_can_keep_last_evidence_without_padding_or_stepping_outside(draf
     assert clip.path.evaluate(F(11, 15)) == CameraView(-90, 0, 0, default_view_set()[1].vfov_deg())
 
 
+def test_replay_uses_the_marked_display_frame_instead_of_the_displaced_sample(draft):
+    data, sources = draft
+    budget = data["metering"]["budget"]
+    budget["marked_times"] = ["1/2"]
+    shot = data["plan"]["segments"][0]
+    # Non-zero source PTS. Frame 15 replaces uniform sample s00 (frame 22).
+    with pytest.raises(ValueError, match="观察图像"):
+        sequence_from_analysis(data, sources, F(30))
+    image, = data["observations"]
+    image.update(img_id="f15.eq-90", time_rel="1/2", person_framing="absent",
+                 subjects=["帆船"], scene="湖面", quality="good", motion_hint="slight")
+    shot["evidence"][0].update(img_id=image["img_id"], time_rel=image["time_rel"])
+    plan = sequence_from_analysis(data, sources, F(24), "9:16", use_source_fps=True)
+    clip, = plan.clips
+    assert plan.project_fps == 30 and clip.cut_in_rel <= F(1, 2) < clip.cut_out_rel
+    assert clip.path.camera.provenance == "derived" and clip.path.evaluate(F(1, 2)).yaw_deg == -90
+
+    for key, value in (("sampling_plan", "explicit"), ("observation_views", [])):
+        budget[key] = value
+        with pytest.raises(ValueError):
+            sequence_from_analysis(data, sources, F(30))
+        del budget[key]
+    # Changing both references together must still fail against the verified source grid.
+    image["time_rel"] = shot["evidence"][0]["time_rel"] = "8/15"
+    with pytest.raises(ValueError, match="观察图像"):
+        sequence_from_analysis(data, sources, F(30))
+
+
+@pytest.mark.parametrize("marks", [
+    [], "11/15", [True], ["11/15", "11/15"], ["67/30", "11/15"], ["11/15", "3/1"], ["111/150"],
+])
+def test_rejects_invalid_saved_marks_even_when_an_original_sample_still_fits(draft, marks):
+    data, sources = draft
+    data["metering"]["budget"]["marked_times"] = marks
+    with pytest.raises(ValueError):
+        sequence_from_analysis(data, sources, F(30))
+
+
 def test_adjacent_same_view_windows_are_allowed_but_a_gap_is_not(draft):
     data, sources = draft
     shot = data["plan"]["segments"][0]
