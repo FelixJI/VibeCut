@@ -210,3 +210,24 @@ def test_source_fps_advice_must_work_for_the_entire_saved_sequence():
         with pytest.raises(ValueError, match="图像证据") as error:
             sequence_from_analysis(data, {source.source_id: source}, F(30), use_source_fps=use_source)
         assert "--source-fps" not in str(error.value)
+
+
+def test_fractional_remainder_still_displays_the_last_picture_of_an_earlier_shot():
+    rate, fps = F(24), F(30000, 1001)
+    source = make_source(fps=rate)
+    early = CandidateWindow("first", source.source_id, F(11, 24), F(3, 2), "p+180", "coverage", 0.3)
+    later = CandidateWindow("later", source.source_id, F(37, 6), F(49, 6), "eq+30", "coverage", 0.3)
+    times = (F(17, 12), F(149, 24))
+    choices = (decision(later, times[1], image="s06.eq+30"), decision(early, times[0], 0.9, "s01.p+180"))
+    # The higher-ranked shot uses two seconds. The remaining 1.04 s
+    # right-aligned to the earlier shot would lose its cited picture.
+    focus = replace(parse_focus("风景优先"), target_duration_s=F(76, 25))
+    result = build_selection_plan((early, later), choices, focus, F(23, 2),
+                                  verified_fps=rate, project_fps=fps)
+    assert result.status == "complete" and result.total_duration_s <= focus.target_duration_s
+    for segment, candidate, t in zip(result.segments, (early, later), times, strict=True):
+        assert candidate.start_rel <= segment.cut_in_rel <= t < segment.cut_out_rel <= candidate.end_rel
+        assert segment.evidence[0].time_rel == t
+        for clock in (fps, rate):
+            left, right = _whole_frames(segment.cut_in_rel, segment.cut_out_rel, clock, [t], source)
+            assert left <= t < right
