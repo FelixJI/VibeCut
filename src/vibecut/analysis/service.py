@@ -42,7 +42,7 @@ from vibecut.analysis.plan import ANALYSIS_SCHEMA_VERSION, AnalysisResult, Candi
 from vibecut.analysis.sampling import SamplingPlan, plan_sampling
 from vibecut.analysis.select import SelectionParams, build_selection_plan
 from vibecut.analysis.transport import LoopbackTransport, validate_endpoint
-from vibecut.core.cache import Cache
+from vibecut.core.cache import Cache, CacheError
 from vibecut.core.contracts import MediaSource, NormalizedAsset
 from vibecut.core.proc import ProcessError
 
@@ -180,7 +180,8 @@ def analyze(
                 try:
                     asset = ensure_proxy(source, tools, cache, cancel_event=cancel_event,
                                          timeout_s=config.ffmpeg_timeout_s)
-                except (ExportError, ArtifactValidationError, ProbeError, ProcessError, TimeoutExpired, OSError) as exc:
+                except (CacheError, ExportError, ArtifactValidationError, ProbeError, ProcessError,
+                        TimeoutExpired, OSError) as exc:
                     if cancel_event.is_set():
                         raise ModelCancelledError("cancelled while preparing proxy") from exc
                     raise ExtractionError(f"proxy unavailable: {exc}") from exc

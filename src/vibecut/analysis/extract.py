@@ -132,7 +132,7 @@ def probe_asset_timing(tools, media_path, *, expected_fps, expected_frames, canc
         return AssetTiming(first, time_base, origin, fps)
     except ArtifactValidationError as exc:
         raise ExtractionError(
-            f"全景代理或母版的登记、显示方向或比例有误，请恢复原文件或在新工程重新生成（{exc}）",
+            f"全景代理或母版的登记、显示方向或比例有误，请核对原文件和制作记录（{exc}）",
             stage="asset-geometry",
         ) from exc
     except ProbeCancelledError as exc:

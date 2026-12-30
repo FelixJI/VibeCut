@@ -1,0 +1,182 @@
+"""Recover a single proxy without discarding older edits or observations."""
+
+import json
+from dataclasses import replace
+from fractions import Fraction
+from pathlib import Path
+
+import pytest
+from conftest import make_marker_equirect, requires_ffmpeg
+from test_analysis_service import fill_observe_script, lm
+from test_autocut import recommend, run
+from test_contracts import make_source
+
+from vibecut import cli
+from vibecut.core.contracts import CONTRACT_VERSION, NormalizedAsset, TimeMap
+from vibecut.core.project import PROJECT_FILENAME, Project, ProjectError, StaleRevisionError
+
+
+@requires_ffmpeg
+def test_rebuild_replaces_only_the_registered_proxy_and_its_cached_observations(
+        lm, tools, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_resolve_tools", lambda: tools)
+    src = make_marker_equirect(tools, tmp_path / "原片.mp4", yaw_deg=-90, pitch_deg=0, span_deg=9, frames=120)
+    root = tmp_path / "工程"
+    assert run("init", root, "--fps", "30") == 0
+    register = ("add-source", root, src, "--projection", "equirect", "--make-proxy")
+    assert run(*register) == 0
+    project = root / PROJECT_FILENAME
+    before = Project.load(project)
+    old, = before.assets
+    key = old.source_id
+    analyze = ("analyze", root, src, "--projection", "equirect", "--endpoint", lm.base_url,
+               "--samples", "2", "--focus", "风景优先，剪出4秒")
+
+    def check(name, calls):
+        output = tmp_path / name
+        requests = len(lm.chat_calls)
+        if calls:
+            fill_observe_script(lm, 2)
+            recommend(lm)
+        assert run(*analyze, "--out", output) == 0
+        report = json.loads(output.read_bytes())
+        assert len(lm.chat_calls) == requests + calls
+        assert report["metering"]["cache"]["observation_batches_hit"] == (0 if calls else 4)
+        return report
+
+    cold = check("old.json", 5)
+    original = (tmp_path / "old.json").read_bytes()
+    proxy = Path(old.path)
+    proxy.write_bytes(b"damaged test payload")
+    capsys.readouterr()
+    assert run(*analyze) == 4
+    assert f"rebuild-proxy PROJECT {key}" in capsys.readouterr().err
+    assert len(lm.chat_calls) == 5
+    assert run("rebuild-proxy", root, key) == 0
+    new = Project.load(project)
+    current, = new.assets
+    assert new.revision == before.revision + 1 and before.sources == new.sources
+    assert replace(current, path=old.path) == old and Path(current.path) != proxy
+    assert Path(current.path).is_file() and len(lm.chat_calls) == 5
+    fresh = check("new.json", 5)
+    assert fresh["plan"] == cold["plan"]
+    assert run(*register) == 0
+    assert Project.load(project).assets == [current]
+    assert check("hot.json", 0)["observations"] == fresh["observations"]
+    assert proxy.read_bytes() == b"damaged test payload"
+    assert (tmp_path / "old.json").read_bytes() == original
+
+
+@pytest.mark.parametrize("failure,expected", [
+    ("write", 4), ("cancel", 4), ("invalid", 4), ("disk", 4), ("stale", 5),
+    ("foreign", 4), ("after-save", 0), ("uncertain", 5),
+])
+def test_failed_rebuild_keeps_the_last_project_and_only_removes_owned_files(
+        tmp_path, monkeypatch, capsys, failure, expected):
+    from vibecut.analysis import extract
+    from vibecut.analysis.errors import ExtractionError
+    from vibecut.media import proxy
+
+    active = tmp_path / "source.mp4"
+    active.write_bytes(b"original")
+    project = Project.create(tmp_path / "edit")
+    source = replace(make_source(), path=str(active))
+    project.add_source(source)
+    base = project.path.parent / ".vibecut-cache"
+    base.mkdir(parents=True)
+    old = base / "kept.bin"
+    old.write_bytes(b"prior proxy")
+    original = NormalizedAsset(CONTRACT_VERSION, "proxy-id", "proxy", source.source_id, str(old),
+                               TimeMap(Fraction(0), source.video.fps), source.color,
+                               source.stabilization_provenance)
+    project.assets = [original]
+    project.save()
+    before = project.path.read_bytes()
+
+    def produce(source, tools, cache, **kwargs):
+        if failure == "write":
+            raise OSError("disk full")
+        path = cache.put_atomic("test-proxy", {}, payload_writer=lambda p: p.write_bytes(b"replacement"))
+        return replace(original, path=str(path))
+
+    def validate(tools, path, **kwargs):
+        assert path.read_bytes() == b"replacement"
+        if failure == "foreign":
+            (path.parent / "keep.txt").write_bytes(b"other writer")
+            raise ExtractionError("unreadable")
+        if failure == "invalid":
+            raise ExtractionError("wrong timing")
+        if failure == "cancel":
+            kwargs["cancel_event"]._request(None, None)
+
+    save, load = Project.save, Project.load
+
+    def persist(current, **kwargs):
+        if failure == "disk":
+            raise OSError("cannot save")
+        if failure == "stale":
+            raise StaleRevisionError("changed while encoding")
+        save(current, **kwargs)
+        if failure == "uncertain":
+            def unavailable(path):
+                raise ProjectError("cannot reopen")
+            monkeypatch.setattr(Project, "load", staticmethod(unavailable))
+            raise OSError("interrupted")
+        if failure == "after-save":
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    monkeypatch.setattr(proxy, "ensure_proxy", produce)
+    monkeypatch.setattr(extract, "probe_asset_timing", validate)
+    monkeypatch.setattr(Project, "save", persist)
+    assert run("rebuild-proxy", project.path, source.source_id) == expected
+    latest = load(project.path)
+    assert latest.sources == project.sources and active.read_bytes() == b"original"
+    assert old.read_bytes() == b"prior proxy"
+    created = list(base.glob("rebuilt-*"))
+    if failure in ("after-save", "uncertain"):
+        asset, = latest.assets
+        assert latest.revision == project.revision + 1
+        assert [Path(asset.path).parent] == created
+        assert Path(asset.path).read_bytes() == b"replacement"
+        if failure == "uncertain":
+            assert "重开工程" in capsys.readouterr().err
+    else:
+        assert project.path.read_bytes() == before and latest.assets == [original]
+        if failure == "foreign":
+            root, = created
+            remaining, = root.iterdir()
+            assert remaining.read_bytes() == b"other writer"
+        else:
+            assert not created
+
+
+def test_damaged_implicit_proxy_manifest_can_be_diagnosed_without_contacting_a_model(
+        tmp_path, monkeypatch, capsys):
+    from vibecut.core.cache import Cache
+    from vibecut.media import proxy
+
+    media = tmp_path / "input.mp4"
+    media.write_bytes(b"source")
+    source = replace(make_source(), path=str(media))
+    project = Project.create(tmp_path / "project")
+    project.add_source(source)
+    project.save()
+    base = project.path.parent / ".vibecut-cache"
+    base.mkdir()
+    manifest = base / "implicit.json"
+    invalid = b'{"has_payload":true,"payload_name":"unrelated.bin"}'
+    manifest.write_bytes(invalid)
+    assert not project.assets
+
+    def from_cache(source, tools, cache, **kwargs):
+        assert isinstance(cache, Cache) and cache.root == base
+        cache.get("implicit")
+        pytest.fail("bad cache record accepted")
+
+    monkeypatch.setattr(proxy, "ensure_proxy", from_cache)
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    monkeypatch.setattr(cli, "_probe_or_exit", lambda *a: (source, 0))
+    assert run("analyze", project.path, media, "--projection", "equirect", "--focus", "风景优先，剪出4秒") == 4
+    assert f"rebuild-proxy PROJECT {source.source_id}" in capsys.readouterr().err
+    assert manifest.read_bytes() == invalid and not Project.load(project.path).assets
