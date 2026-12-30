@@ -22,6 +22,7 @@ import os
 import threading
 import tempfile
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -83,6 +84,13 @@ class StaticRenderConfig:
             "backend": self.backend,
             "preview": self.preview,
         }
+
+
+@dataclass(frozen=True)
+class PortraitRequest:
+    """Register the exact camera choices made during portrait preflight."""
+    mode: str
+    register: Callable[[SequencePlan, tuple[str, ...]], None]
 
 
 @dataclass(frozen=True)
@@ -353,6 +361,7 @@ def render_static(
     job_id: Optional[str] = None,
     accept_derived: bool = False,
     on_ready: Callable[[], None] | None = None,
+    portrait: PortraitRequest | None = None,
     protected_paths: tuple[Path, ...] = (),
     output_folder: OutputDirectory | None = None,
 ) -> RenderResult:
@@ -426,43 +435,73 @@ def render_static(
         if all(os.path.lexists(candidate) for candidate in _unique_candidates(out_path, reserved)):
             return _fail(_no_free_name(out_path))
 
-    def _source_unchanged(item):
-        return content_fingerprint(Path(item.path), cancel_event=cancel_event) == item.content_fingerprint
+    def _source_unchanged(item, inputs=None):
+        if inputs is not None:
+            from vibecut.media.probe import stream_fingerprint
 
-    # 1. source immutability (pre) - also the anchor for cache identity
-    try:
-        for item in sources.values():
-            if not _source_unchanged(item):
-                raise SourceChangedError(f"source content changed on disk since ingest: {item.path}")
-    except ProbeCancelledError as exc:
-        return _fail(exc, "cancelled")
-    except SourceChangedError as exc:
-        return _fail(exc)
-    except OSError as exc:
-        return _fail(ExportError(f"source unreadable: {exc}"))
-    try:
-        reserved.update(check_destination())
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        _check_output_folder(folder)
-    except RuntimeError as exc:
-        return _fail(exc)
-    except OSError as exc:
-        return _fail(ExportError(f"output directory unavailable: {exc}"))
+            # Check exactly the open file that will supply the pictures.
+            current = stream_fingerprint(inputs.rewind(item.path), cancel_event=cancel_event)
+        else:
+            current = content_fingerprint(Path(item.path), cancel_event=cancel_event)
+        return current == item.content_fingerprint
 
-    transformed = False
-    try:
-        for item in sources.values():
-            if probe_display_transform(Path(item.path), tools, item.video.index,
-                                       timeout_s=config.timeout_s, cancel_event=cancel_event):
-                transformed = True
-        reserved.update(check_destination())
-    except (OSError, ProbeError, UnsupportedSourceError, RuntimeError) as exc:
-        return _fail(exc)
+    if portrait is not None and (not dynamic or not automatic or plan.aspect != "9:16" or on_ready is not None):
+        return _fail(ExportError("portrait framing requires a new automatic vertical draft"))
+    with ExitStack() as resources:
+        inputs = None
+        # 1. source immutability (pre) - also the anchor for cache identity
+        try:
+            if portrait is not None:
+                from vibecut.analysis.edge_inputs import EdgeInputs
 
-    if cancel_event is not None and cancel_event.is_set():
-        return _fail(ExportError("cancelled before registration"), "cancelled")
-    if on_ready is not None:
-        on_ready()
+                inputs = EdgeInputs()
+                resources.callback(inputs.close)
+            for item in sources.values():
+                if not _source_unchanged(item, inputs):
+                    raise SourceChangedError(f"source content changed on disk since ingest: {item.path}")
+        except ProbeCancelledError as exc:
+            return _fail(exc, "cancelled")
+        except SourceChangedError as exc:
+            return _fail(exc)
+        except OSError as exc:
+            return _fail(ExportError(f"source unreadable: {exc}"))
+        try:
+            reserved.update(check_destination())
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            _check_output_folder(folder)
+        except RuntimeError as exc:
+            return _fail(exc)
+        except OSError as exc:
+            return _fail(ExportError(f"output directory unavailable: {exc}"))
+
+        transformed = False
+        try:
+            for item in sources.values():
+                if probe_display_transform(Path(item.path), tools, item.video.index,
+                                           timeout_s=config.timeout_s, cancel_event=cancel_event):
+                    transformed = True
+            reserved.update(check_destination())
+            if portrait is not None:
+                from vibecut.analysis.errors import SourceUnavailableError
+                from vibecut.analysis.portrait_checks import frame_portrait
+
+                try:
+                    plan, reasons = frame_portrait(plan, sources, tools, inputs, mode=portrait.mode,
+                                                   timeout_s=config.timeout_s, cancel_event=cancel_event)
+                except SourceUnavailableError as exc:
+                    raise SourceChangedError("竖版取景时原片已变化") from exc
+                reserved.update(check_destination())
+                if on_exists != "unique" and os.path.lexists(out_path):
+                    raise OutputExistsError(f"output already exists: {out_path}")
+        except (OSError, ProbeError, UnsupportedSourceError, RuntimeError, ValueError) as exc:
+            return _fail(exc)
+
+        if cancel_event is not None and cancel_event.is_set():
+            return _fail(ExportError("cancelled before registration"), "cancelled")
+        if portrait is not None:
+            portrait.register(plan, reasons)
+        elif on_ready is not None:
+            on_ready()
 
     # 2. build argv; temp file in the OUTPUT directory (same volume -> atomic).
     # The temp name carries the FULL job_id (uuid) and is exclusively ours:
