@@ -51,6 +51,19 @@ class ProbeError(RuntimeError):
     pass
 
 
+class InvalidMediaError(ProbeError):
+    """The tool identified invalid input, not just an unsuccessful probe."""
+
+
+def reports_invalid_media(stderr: bytes) -> bool:
+    """Only explicit demuxer or bitstream diagnostics justify replacing a cache entry."""
+    return bool(re.search(
+        rb"(?:^|: |\] )(?:invalid data found when processing input|moov atom not found|"
+        rb"invalid nal unit size(?: \([^\r\n]*\))?\.?)\s*$",
+        stderr, re.IGNORECASE | re.MULTILINE,
+    ))
+
+
 class ProbeCancelledError(ProbeError):
     pass
 
@@ -135,7 +148,7 @@ def _ffprobe_json(tools: FFmpegTools, path: Path, argv_extra: list[str], *, time
         raise ProbeTimeoutError("ffprobe did not exit in time") from exc
     except (ProcessError, OSError) as exc:
         _check_probe_cancel(cancel_event)
-        raise ProbeError(f"ffprobe process failed: {exc}") from exc
+        raise ProbeIncompleteError("ffprobe process failed。无法运行媒体探测，请检查工具后重试") from exc
     _check_probe_cancel(cancel_event)
     if res.cancelled:
         raise ProbeCancelledError("ffprobe metadata cancelled")
@@ -145,13 +158,16 @@ def _ffprobe_json(tools: FFmpegTools, path: Path, argv_extra: list[str], *, time
         raise ProbeIncompleteError("ffprobe metadata incomplete。未能读完媒体探测结果，请重试")
     if res.returncode != 0 or res.stderr_tail.strip():
         tail = res.stderr_tail.decode("utf-8", "replace")[-500:].strip()
-        raise ProbeError(f"ffprobe failed for {path.name} (rc={res.returncode}): {tail}")
+        error = InvalidMediaError if reports_invalid_media(res.stderr_tail) else ProbeError
+        raise error(f"ffprobe failed for {path.name} (rc={res.returncode}): {tail}")
     try:
         data = json.loads(res.stdout_tail.decode("utf-8", "replace"))
         _check_probe_cancel(cancel_event)
+        if not isinstance(data, dict):
+            raise ProbeIncompleteError("invalid ffprobe metadata。未能解析媒体探测结果，请重试")
         return data
     except json.JSONDecodeError as exc:
-        raise ProbeError(f"ffprobe produced unparsable JSON for {path.name}: {exc}") from exc
+        raise ProbeIncompleteError("ffprobe produced unparsable JSON。未能解析媒体探测结果，请重试") from exc
 
 
 def _bit_depth(pix_fmt: str) -> int:
@@ -236,7 +252,8 @@ def _run_ffprobe_to_tempfile(
             raise ProbeIncompleteError("ffprobe packet scan incomplete。未读全视频包信息，请重试")
         if result.returncode != 0:
             tail = result.stderr_tail.decode("utf-8", "replace")[-500:].strip()
-            raise ProbeError(
+            error = InvalidMediaError if reports_invalid_media(result.stderr_tail) else ProbeError
+            raise error(
                 f"ffprobe failed (rc={result.returncode}, timeout={result.timed_out}, "
                 f"cancelled={result.cancelled}): {tail}"
             )
@@ -421,12 +438,16 @@ def probe_source(
     fingerprint = fingerprint_step()
     probe = _ffprobe_json(tools, path, ["-show_format", "-show_streams"],
                           timeout_s=remaining(), cancel_event=cancel_event)
-    fmt = probe.get("format", {})
-    container = str(fmt.get("format_name", ""))
+    fmt = probe.get("format")
+    streams = probe.get("streams")
+    if (not isinstance(fmt, dict) or not fmt.get("format_name") or not isinstance(streams, list)
+            or fmt.get("nb_streams") != len(streams)
+            or any(not isinstance(s, dict) or not s.get("codec_type") for s in streams)):
+        raise ProbeIncompleteError("incomplete source metadata。未能读全容器和轨道清单，请检查探测工具后重试")
+    container = str(fmt["format_name"])
     if not any(c in container for c in ("mp4", "mov")):
         raise UnsupportedSourceError(f"container {container!r} is not supported (need MP4/MOV)")
 
-    streams = probe.get("streams", [])
     video_streams = [s for s in streams if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")]
     if not video_streams:
         raise UnsupportedSourceError("no displayable video stream found")
@@ -571,7 +592,7 @@ def _sps_block_size(path: Path, tools: FFmpegTools, index: int, codec: str, dead
         raise ProbeTimeoutError(f"{label} header probe timed out") from exc
     except (ProcessError, OSError) as exc:
         _check_probe_cancel(cancel_event)
-        raise ProbeError(f"{label} header probe failed: {exc}") from exc
+        raise ProbeIncompleteError(f"{label} header probe failed。无法探测视频编码头，请检查工具后重试") from exc
     _check_probe_cancel(cancel_event)
     if res.cancelled:
         raise ProbeCancelledError(f"{label} header probe cancelled")

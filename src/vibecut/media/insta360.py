@@ -18,9 +18,10 @@ from vibecut.core.cache import Cache, CacheError, copy_file_checked, normalized_
 from vibecut.core.contracts import ColorContract, MediaSource, frac_str, parse_frac
 from vibecut.core.proc import run_bounded
 from vibecut.media.probe import (
-    ArtifactValidationError, ProbeCancelledError, ProbeError, ProbeIncompleteError,
+    ArtifactValidationError, InvalidMediaError, ProbeCancelledError, ProbeError, ProbeIncompleteError,
     ProbeTimeoutError, UnsupportedSourceError,
     _check_color, _ffprobe_json, _verify_cfr, _video_packet_pts, content_fingerprint, probe_source,
+    reports_invalid_media,
 )
 from vibecut.media.proxy import estimate_proxy_bytes, proxy_is_cached
 
@@ -297,7 +298,9 @@ def _validate_master(path, expected, width, tools, remaining, cancel_event, *, s
     if not decode.pipes_drained:
         raise ProbeIncompleteError("incomplete master decode diagnostics。未读全母版解码信息，请重试")
     if decode.returncode != 0 or decode.stderr_tail:
-        raise X6ImportError("stitched master could not be completely decoded")
+        if reports_invalid_media(decode.stderr_tail):
+            raise X6ImportError("stitched master could not be completely decoded")
+        raise ProbeIncompleteError("master decode failed。无法确认母版解码结果，请检查工具与读取权限后重试")
     return source
 
 
@@ -493,11 +496,13 @@ def ensure_x6_master(
         cached_meta, master = cached
         try:
             result = _validate_master(master, expected, width, tools, remaining, cancel_event)
-        except (ProbeCancelledError, ProbeTimeoutError, ProbeIncompleteError):
-            # An interrupted check is not a reason to replace a cached master.
-            raise
-        except (X6ImportError, ArtifactValidationError, ProbeError, UnsupportedSourceError):
+        except (X6ImportError, ArtifactValidationError, InvalidMediaError, UnsupportedSourceError):
             remaining()  # Cancellation or expiry must not restart the SDK.
+        except (ProbeCancelledError, ProbeTimeoutError, ProbeIncompleteError):
+            raise
+        except ProbeError as exc:
+            # A failed probe alone cannot establish that the cached input is bad.
+            raise ProbeIncompleteError("master probe failed。无法确认母版，请检查工具与读取权限后重试") from exc
         else:
             # The proxy need follows the real cache: a validated hot master may already have one.
             plan = preflight(True, build_proxy and not proxy_is_cached(

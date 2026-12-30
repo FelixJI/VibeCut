@@ -531,7 +531,10 @@ def test_probe_default_gives_every_step_its_own_30s_but_an_explicit_deadline_is_
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("failure", ["metadata", "decode", "timeout", "cancelled"])
+@pytest.mark.parametrize("failure", [
+    "metadata", "launch", "truncated-json", "missing-metadata", "probe-denied", "decode-denied",
+    "decode", "timeout", "cancelled",
+])
 def test_inconclusive_master_check_does_not_trigger_restitch(tmp_path, tools, monkeypatch, failure):
     from dataclasses import replace
     from vibecut.media.ffmpeg import FFmpegTools
@@ -548,14 +551,25 @@ def test_inconclusive_master_check_does_not_trigger_restitch(tmp_path, tools, mo
     real_run = FFmpegTools.run
 
     def interrupted(self, argv, **kwargs):
+        metadata = first.path in argv and argv[0] == str(self.ffprobe) and "-show_format" in argv
+        if metadata and failure == "launch":
+            raise PermissionError("cannot start ffprobe")
         result = real_run(self, argv, **kwargs)
-        if first.path not in argv:
-            return result
-        if failure == "metadata":
-            return replace(result, pipes_drained=False) if argv[0] == str(self.ffprobe) else result
-        if "null" in argv:
-            return replace(result, pipes_drained=False, timed_out=failure == "timeout",
-                           cancelled=failure == "cancelled")
+        if metadata:
+            if failure == "metadata":
+                return replace(result, pipes_drained=False)
+            if failure == "truncated-json":
+                return replace(result, stdout_tail=result.stdout_tail[:20])
+            if failure == "missing-metadata":
+                return replace(result, stdout_tail=b"{}")
+            if failure == "probe-denied":
+                return replace(result, returncode=1, stderr_tail=b"Permission denied")
+        if first.path in argv and "null" in argv:
+            if failure == "decode-denied":
+                return replace(result, returncode=1, stderr_tail=b"Permission denied")
+            if failure in ("decode", "timeout", "cancelled"):
+                return replace(result, pipes_drained=False, timed_out=failure == "timeout",
+                               cancelled=failure == "cancelled")
         return result
 
     expected = {"timeout": probe.ProbeTimeoutError, "cancelled": probe.ProbeCancelledError}
@@ -566,6 +580,23 @@ def test_inconclusive_master_check_does_not_trigger_restitch(tmp_path, tools, mo
     assert {p.name: p.read_bytes() for p in sdk.cache.root.iterdir()} == before
     again, receipt = run()
     assert again.path == first.path and receipt["cache_hit"] and len(sdk.invocations) == 1
+
+
+@requires_ffmpeg
+def test_unreadable_media_in_cached_master_still_triggers_restitch(tmp_path, tools, monkeypatch):
+    rendered = make_luma_step_video(tools, tmp_path / "scene.mp4", width=320, height=160,
+                                    fps=F(10), frames=10, step_frame=4)
+    sdk = _fake_sdk(tmp_path, monkeypatch, rendered=rendered)
+
+    def run():
+        return insta360.ensure_x6_master(sdk.source, sdk.exe, sdk.models, tools, sdk.cache, width=320)
+
+    first, _ = run()
+    Path(first.path).write_bytes(b"broken synthetic master")
+    second, receipt = run()
+    assert second.path != first.path and not receipt["cache_hit"]
+    again, hot = run()
+    assert again.path == second.path and hot["cache_hit"] and len(sdk.invocations) == 2
 
 
 @requires_ffmpeg

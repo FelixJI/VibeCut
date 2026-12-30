@@ -40,7 +40,7 @@ from vibecut.media.ffmpeg import FFmpegTools
 from vibecut.media.probe import (
     ArtifactTimingError, ArtifactValidationError, ProbeCancelledError, ProbeError,
     ProbeTimeoutError, UnsupportedSourceError,
-    content_fingerprint, probe_display_transform, validate_output,
+    content_fingerprint, probe_display_transform, reports_invalid_media, validate_output,
 )
 
 
@@ -340,8 +340,7 @@ def _check_cached_preview(payload: Path, validate, decode_to_eof, failure: Excep
         diagnostic = decoded.stderr_tail.decode("utf-8", "replace").strip()
         # FFmpeg also exits nonzero for filesystem and runtime failures. Evict
         # only for explicit MP4/H.264 or invalid-input diagnostics.
-        media_errors = ("invalid data found when processing input", "invalid nal unit size", "moov atom not found")
-        event = "cache-corrupt" if any(error in diagnostic.lower() for error in media_errors) else "cache-unverified"
+        event = "cache-corrupt" if reports_invalid_media(decoded.stderr_tail) else "cache-unverified"
         return event, probe_note + "cached payload did not completely decode: " + diagnostic[-400:]
     if count_note:
         return "cache-unverified", count_note + " but full decode had the expected count"
