@@ -182,8 +182,10 @@ def test_short_export_requires_verified_metadata(tools, tmp_path, monkeypatch, f
     source = probe_source(src, tools, declared_projection="equirect")
     original_probe = probe._ffprobe_json
 
-    def incomplete_probe(*args, **kwargs):
-        report = original_probe(*args, **kwargs)
+    def incomplete_probe(tools, path, *args, **kwargs):
+        report = original_probe(tools, path, *args, **kwargs)
+        if path == src:  # inject failure only in the exported artifact
+            return report
         section = report["format"] if field == "duration" else report["streams"][0]
         if value is None:
             section.pop(field)
@@ -698,9 +700,14 @@ def test_disk_full_fails_cleanly(tools, tmp_path, monkeypatch, stage):
     existing.write_bytes(b"keep existing artifact")
     out = tmp_path / "out.mp4"
 
+    real_run = FFmpegTools.run
+
     def full(*args, **kwargs):
         if stage == "process":
-            Path(args[1][-1]).write_bytes(b"partial")
+            tool, argv = args
+            if str(argv[0]) != str(tool.ffmpeg) or not str(argv[-1]).endswith(".partial"):
+                return real_run(*args, **kwargs)
+            Path(argv[-1]).write_bytes(b"partial")
         raise OSError(errno.ENOSPC, "injected disk full")
 
     if stage == "process":
@@ -774,7 +781,9 @@ def test_proxy_abort_never_commits_or_leaves_temps(tools, tmp_path, monkeypatch,
     real_run = FFmpegTools.run
 
     def run(self, argv, **kwargs):
-        generating = str(argv[-1]).endswith(".mp4")
+        generating = str(argv[0]) == str(self.ffmpeg) and str(argv[-1]).endswith(".mp4")
+        if generating:
+            assert Path(argv[-1]).parent == cache.root
         if generating and failure == "exception":
             Path(argv[-1]).write_bytes(b"partial")
             raise OSError("injected process launch failure")
@@ -847,7 +856,8 @@ def test_render_abort_after_work_cleans_own_temp(tools, tmp_path, monkeypatch, p
         real_run = FFmpegTools.run
         def run(self, argv, **kwargs):
             result = real_run(self, argv, **kwargs)
-            cancel.set()
+            if str(argv[0]) == str(self.ffmpeg) and str(argv[-1]).endswith(".partial"):
+                cancel.set()
             return result
         monkeypatch.setattr(FFmpegTools, "run", run)
     elif phase == "validated":
@@ -860,12 +870,12 @@ def test_render_abort_after_work_cleans_own_temp(tools, tmp_path, monkeypatch, p
     else:
         real_fp = renderer.content_fingerprint
         calls = 0
-        def fingerprint(path):
+        def fingerprint(path, **options):
             nonlocal calls
             calls += 1
             if calls == 2:
                 raise OSError("source disappeared after render")
-            return real_fp(path)
+            return real_fp(path, **options)
         monkeypatch.setattr(renderer, "content_fingerprint", fingerprint)
     result = render_static(make_plan(source), source, tools, tmp_path / "out.mp4",
                            cancel_event=cancel)

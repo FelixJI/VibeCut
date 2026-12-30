@@ -458,3 +458,14 @@ def test_posix_sigterm_ignoring_tree_is_killed(tmp_path):
     while pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.02)
     assert not pid_alive(pid)
+
+
+def test_bounded_child_can_seek_on_a_caller_owned_input(tmp_path):
+    path = tmp_path / "input.bin"
+    path.write_bytes(b"omit\x00\xffdata")
+    with path.open("rb") as stream:
+        cmd = [PY, "-c", "import sys; s=sys.stdin.buffer; s.seek(4); sys.stdout.buffer.write(s.read())"]
+        result = run_bounded(cmd, timeout_s=10, stdin_file=stream)
+        assert result.returncode == 0 and result.stdout_tail == b"\x00\xffdata"
+        stream.seek(0)
+        assert stream.read(4) == b"omit"
