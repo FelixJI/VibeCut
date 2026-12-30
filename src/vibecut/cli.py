@@ -8,6 +8,7 @@ Commands:
   autocut     analyze a panorama and create an editable preview
   shots       list versions and inspect their shots
   recut       re-render or edit a saved version
+  assemble    combine shots from saved versions
 
 Exit codes:
   0 success | 2 usage/unsupported source | 3 ffmpeg/ffprobe missing
@@ -154,14 +155,24 @@ def _build_parser() -> argparse.ArgumentParser:
                          help="依次保留的原镜头编号，从 1 开始，默认全部")
     p_recut.add_argument("--trim", type=int, nargs=3, action="append", metavar=("SHOT", "HEAD", "TAIL"),
                          help="从原编号镜头的开头、结尾分别去掉多少个输出帧。不同镜头可重复指定此选项")
-    for p_render in (p_sequence, p_recut):
+    p_assemble = sub.add_parser(
+        "assemble", help="从同一工程的多个版本挑镜头，按指定顺序混剪，无需模型",
+        description="用 shots 查看版本和各自的镜头编号。请选择画幅和输出帧率相同的版本。",
+        epilog=f"示例\n  {command} assemble trip mix.mp4 --preview --take 8d46f21a 2 --take eb45ad70 1",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_assemble.add_argument("project", type=Path)
+    p_assemble.add_argument("--take", nargs=2, action="append", required=True, metavar=("VERSION", "SHOT"),
+                            help="版本号（或至少 8 位的唯一前缀）及原镜头编号（从 1 开始）。可重复选择")
+    p_assemble.add_argument("--mute", action="store_true", help="整片静音。混用静音与保声版本时必须明确指定")
+    for p_render in (p_sequence, p_recut, p_assemble):
         p_render.add_argument("output", type=Path, help="新 .mp4 文件，不覆盖已有成片")
-        p_render.add_argument("--preview", action="store_true", help="same evaluator, 640x360 / 360x640")
-        p_render.add_argument("--cpu", action="store_true", help="disable actual NVDEC/NVENC probes")
+        p_render.add_argument("--preview", action="store_true", help="输出 640×360 或 360×640 的预览")
+        p_render.add_argument("--cpu", action="store_true", help="只用 CPU，跳过硬件加速探测")
         p_render.add_argument("--unique-suffix", action="store_true", help="重名时在文件名后自动加编号")
         p_render.add_argument("--timeout", type=float, default=600.0)
         p_render.add_argument("--accept-derived", action="store_true",
-                              help="explicitly allow a director draft in a full render")
+                              help="确认自动机位，允许导出成片")
     p_track = sub.add_parser("track-subject", help="track one seeded subject on a canonical shot")
     p_track.add_argument("project", type=Path)
     p_track.add_argument("source_id")
@@ -610,14 +621,25 @@ def _cmd_shots(args):
 def _sequence_input(args, project):
     from vibecut.core.sequence import SequencePlan
 
-    if args.command == "recut":
-        from vibecut.editing import recut_sequence, resolve_sequence
+    if args.command in ("recut", "assemble"):
+        from vibecut.editing import assemble_sequence, recut_sequence, resolve_sequence
 
-        _, original = resolve_sequence(project.sequences, args.job)
-        edited = recut_sequence(original, keep=args.keep, trims=args.trim)
+        if args.command == "assemble":
+            takes = []
+            for position, (version, shot) in enumerate(args.take, 1):
+                if not shot.isdecimal():
+                    raise ValueError(f"第 {position} 个 --take 需要版本号和从 1 开始的镜头编号，请用 shots 核对")
+                takes.append((version, int(shot)))
+            edited = assemble_sequence(project.sequences, takes, mute=args.mute)
+            audio = "保留声音" if edited.audio else "静音"
+            heading = f"混剪计划  {audio}  {len(edited.clips)} 段  "
+        else:
+            _, original = resolve_sequence(project.sequences, args.job)
+            edited = recut_sequence(original, keep=args.keep, trims=args.trim)
+            heading = (f"重剪计划  {len(original.clips)} 段 → {len(edited.clips)} 段  "
+                       f"{_sequence_seconds(original.duration_rel)} → ")
         summary = (
-            f"重剪计划  {len(original.clips)} 段 → {len(edited.clips)} 段  "
-            f"{_sequence_seconds(original.duration_rel)} → {_sequence_seconds(edited.duration_rel)}  "
+            f"{heading}{_sequence_seconds(edited.duration_rel)}  "
             f"{int(edited.duration_rel * edited.project_fps)} 帧  {edited.project_fps} fps  {edited.aspect}"
         )
         try:
@@ -688,7 +710,7 @@ def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
     # Check the media before saving a new draft or revision. Reuse the
     # renderer's source check without another full read of the panorama.
     with _RenderInterrupt() as cancel_event:
-        defer_registration = args.command in ("recut", "autocut") or args.from_analysis
+        defer_registration = args.command != "render-sequence" or args.from_analysis
         if not defer_registration:
             register()
         width, height = (640, 360) if args.preview else (1920, 1080)
@@ -707,6 +729,8 @@ def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
             _report_render_events(result)
             return _render_failure(result)
         code = _record_result(project, result, job_id, show_events=True)
+    if code == EXIT_OK and args.command == "assemble":
+        print(f"混剪版本  {job_id}")
     if code == EXIT_OK and args.command == "autocut":
         print(f"预览版本  {job_id}")
         project_arg = _example_path(project.path, "PROJECT")
@@ -1240,6 +1264,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "render-sequence": _cmd_sequence,
         "shots": _cmd_shots,
         "recut": _cmd_sequence,
+        "assemble": _cmd_sequence,
     }
     try:
         return handlers[args.command](args)

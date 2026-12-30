@@ -34,6 +34,57 @@ def check_recut(tools, path, size):
 
 
 @requires_ffmpeg
+def test_assemble_offline_from_trimmed_versions_and_mute(tools, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tools.ffmpeg))
+    monkeypatch.setenv("VIBECUT_FFPROBE", str(tools.ffprobe))
+    fps = F(5)
+    levels = [20 + 15 * i for i in range(14)]
+    frames = [bytes([v]) * (160 * 80) for v in levels]
+    video = _encode_gray_video(tools, tmp_path / "gray.mp4", frames, 160, 80, fps)
+    tone = make_tone_audio(tools, tmp_path / "signal.m4a", seconds=3, onset_s=0.1)
+    src = mux_av(tools, video, tone, tmp_path / "旅行.mp4", audio_offset_s=0)
+    source = probe_source(src, tools, declared_projection="equirect")
+    project = Project.create(tmp_path / "剪辑")
+    project.add_source(source)
+    keys = ((F(0), CameraView()), (14 / fps, CameraView(90)))
+    sid = source.source_id
+
+    def version(start, kind, audio):
+        path = BoundCameraPath(sid, "16:9", CameraPath(CONTRACT_VERSION, keys, kind),
+                               schema_version=2 if kind == "derived" else 1)
+        clip = SequenceClip(sid, start / fps, (start + 7) / fps, path)
+        return recut_sequence(SequencePlan((clip,), fps, audio=audio), trims=[(1, 1, 1)])
+
+    first, second = "0000aaaa00", "0000bbbb00"
+    project.sequences[first] = version(0, "derived", False)
+    project.sequences[second] = version(7, "user", True)
+    project.save()
+    before = project.path.read_bytes()
+    output = tmp_path / "混剪.mp4"
+    args = ["assemble", project.path, output, "--take", second[:8], 1, "--take", first, 1, "--cpu"]
+    assert cli(*args, "--preview") == 2 and "--mute" in capsys.readouterr().err
+    assert cli(*args, "--mute") == 2 and "--accept-derived" in capsys.readouterr().err
+    assert not output.exists() and project.path.read_bytes() == before
+    output.write_bytes(b"taken")
+    assert cli(*args, "--mute", "--preview") == 5
+    assert output.read_bytes() == b"taken" and project.path.read_bytes() == before
+    assert cli(*args, "--mute", "--preview", "--unique-suffix") == 0
+    new = tmp_path / "混剪-1.mp4"
+    expected = levels[8:13] + levels[1:6]
+    assert list(center_pixels(tools, new)) == pytest.approx(expected, abs=10)
+    assert [s["codec_type"] for s in run_ffprobe_json(tools, new)["streams"]] == ["video"]
+    saved = Project.load(project.path)
+    job, = saved.sequences.keys() - project.sequences.keys()
+    assert job in capsys.readouterr().out
+    assert saved.sequences.items() >= project.sequences.items()
+    assert not saved.sequences[job].audio
+    final = tmp_path / "成片.mp4"
+    assert cli("recut", project.path, job, final, "--trim", 2, 1, 0, "--accept-derived", "--cpu") == 0
+    assert list(center_pixels(tools, final)) == pytest.approx(expected[:5] + expected[6:], abs=10)
+    assert [s["codec_type"] for s in run_ffprobe_json(tools, final)["streams"]] == ["video"]
+
+
+@requires_ffmpeg
 def test_recut_saved_analysis_reopen_confirm_and_restore_original(tools, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("VIBECUT_FFMPEG", str(tools.ffmpeg))
     monkeypatch.setenv("VIBECUT_FFPROBE", str(tools.ffprobe))
