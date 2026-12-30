@@ -30,7 +30,9 @@ from vibecut.analysis.errors import (
     ModelAPIError,
     ModelCancelledError,
     ModelTimeoutError,
+    StructuredOutputError,
 )
+from vibecut.analysis.validate import parse_json_strict
 
 ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
@@ -39,6 +41,18 @@ _CONNECT_TIMEOUT_S = 0.5
 _CHUNK = 65536
 
 ForbiddenRedirect = EndpointError  # readability alias
+
+
+def _decode_reply(raw: bytes) -> object:
+    if not raw:
+        return None
+    try:
+        return parse_json_strict(raw.decode("utf-8"))
+    except (StructuredOutputError, UnicodeDecodeError) as exc:
+        # An ambiguous service envelope is not a model answer to retry.
+        raise ModelAPIError(
+            f"invalid JSON response from model service ({len(raw)} bytes)", code="bad-json"
+        ) from exc
 
 
 def validate_endpoint(base_url: str) -> str:
@@ -205,11 +219,12 @@ class LoopbackTransport:
 
     def get_json(self, path: str, *, cancel_event: threading.Event | None = None, timeout_s: float | None = None) -> tuple[int, object]:
         status, _headers, body = self.request("GET", path, cancel_event=cancel_event, timeout_s=timeout_s)
-        if not body:
-            return status, None
         try:
-            return status, json.loads(body.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
+            return status, _decode_reply(body)
+        except ModelAPIError:
+            # A missing optional inventory endpoint may serve an HTML 404.
+            if status == 200:
+                raise
             return status, {"_raw": body[:200].decode("utf-8", "replace")}
 
     def post_json(
@@ -217,9 +232,4 @@ class LoopbackTransport:
     ) -> tuple[int, object]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         status, _headers, raw = self.request("POST", path, body, cancel_event=cancel_event, timeout_s=timeout_s)
-        try:
-            return status, (json.loads(raw.decode("utf-8")) if raw else None)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise ModelAPIError(
-                f"non-JSON response from model service ({len(raw)} bytes)", code="bad-json"
-            ) from exc
+        return status, _decode_reply(raw)

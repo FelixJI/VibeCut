@@ -39,14 +39,21 @@ _WIN_PATH_RE = __import__("re").compile(r"[A-Za-z]:[\\\\/]")
 
 
 def parse_json_strict(text: str) -> Any:
-    """json.loads that rejects NaN/Infinity/-Infinity constants."""
+    """Reject non-finite constants and ambiguous fields before validation."""
 
     def _reject(value: str) -> float:
         raise ValueError(f"non-finite JSON constant {value!r}")
 
+    def _unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            # Never echo an unvalidated key in repair instructions.
+            raise ValueError("duplicate JSON field")
+        return fields
+
     try:
-        return json.loads(text, parse_constant=_reject)
-    except (json.JSONDecodeError, ValueError) as exc:
+        return json.loads(text, parse_constant=_reject, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError) as exc:
         raise StructuredOutputError(f"model content is not strict JSON: {exc}") from exc
 
 
@@ -56,6 +63,11 @@ def sanitize_text(value: Any, *, max_len: int = MAX_REASON_LEN) -> str | None:
         return None
     s = value.strip()
     if not s or len(s) > max_len:
+        return None
+    # JSON escapes may leave a lone surrogate that cannot be saved in UTF-8.
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:
         return None
     low = s.lower()
     for marker in _URL_MARKERS:
@@ -130,10 +142,14 @@ def validate_observations(raw: Any, provided_img_ids: frozenset[str]) -> list[di
     return out
 
 
-def observations_for_batch(raw: Any, frames: dict[str, tuple[Fraction, str]]) -> list[Observation]:
-    """Bind validated descriptions to the times and views of the supplied images."""
+def observations_for_batch(
+    raw: Any, frames: dict[str, tuple[Fraction, str]], *, require_framing: bool = False,
+) -> list[Observation]:
+    """Bind validated descriptions. Only legacy records may omit person framing."""
     observations = []
     for item in validate_observations(raw, frozenset(frames)):
+        if require_framing and item["person_framing"] is None:
+            raise ValidationFailureError("missing required person_framing in observation")
         img_id = item["img_id"]
         time_rel, view_id = frames[img_id]
         observations.append(Observation(
