@@ -347,10 +347,19 @@ class Editor(QMainWindow):
                 message = "磁盘空间不足，请释放空间或选择有足够空间的输出目录后重试。"
             elif code == 3:
                 message = "请检查本机 FFmpeg 和 ffprobe 的位置与运行权限。"
+            elif command == "add-x6" and "configure local mediasdktest" in low:
+                message = "未找到 MediaSDKTest 或它的模型目录。请重新选择本机 SDK，或直接导入已拼接全景。"
+            elif command == "add-x6" and "sdk process did not exit successfully" in low:
+                message = "SDK 拼接进程异常退出。请检查设备与任务记录后重试，或导入已拼接全景。"
             elif command == "add-x6":
                 message = "请检查 MediaSDKTest、模型目录、双轨 X6 原片及可用空间。仍可直接导入已拼接全景。"
+            elif command == "add-source" and "source colour contract" in low:
+                reason = "原片标为 HDR" if "smpte2084" in low or "arib-std-b67" in low else "原片色彩未标明或不支持"
+                message = f"{reason}。请先将原片转换为 BT.709 限幅 SDR，再导入转换后的文件。"
             elif command == "add-source":
                 message = "请检查文件可读性和方向，选择 2:1、恒定帧率、BT.709 限幅 SDR 的全景 MP4 或 MOV。"
+            elif command == "autocut" and ("'code': 'timeout'" in low or "model request deadline exceeded" in low):
+                message = "本地模型请求超时。请检查服务负载与模型状态，再点“生成初剪”。已有分析记录会保留。"
             elif command == "autocut":
                 message = "请检查原片和本地视觉模型的服务地址、模型名称与加载状态，再按下方记录重试。"
             else:

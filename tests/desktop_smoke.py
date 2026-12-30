@@ -232,3 +232,48 @@ def test_failed_import_and_cancel_do_not_lose_the_project(editor, tmp_path, tool
         choose(editor, editor.export, "getSaveFileName", output, 5)
         assert "重新打开" in editor.info.text() and not output.exists()
         assert project.read_bytes() == modified
+
+
+def test_hdr_and_model_timeout_leave_a_retry_path(editor, tmp_path, tools):
+    from conftest import run_ffmpeg
+
+    pane = editor.input
+    hdr = tmp_path / "hdr.mp4"
+    result = run_ffmpeg(tools, [
+        "-f", "lavfi", "-i", "color=black:size=384x192:rate=30:duration=1",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p10le",
+        "-vf", "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
+        str(hdr),
+    ])
+    assert result.returncode == 0
+    assert run_ffprobe_json(tools, hdr)["streams"][0]["color_transfer"] == "smpte2084"
+    before = editor.project.path.read_bytes()
+    choose(editor, pane.standard, "getOpenFileName", hdr, 2)
+    assert "HDR" in editor.info.text() and editor.project.path.read_bytes() == before
+
+    src = make_marker_equirect(tools, tmp_path / "standard.mp4", yaw_deg=-90, pitch_deg=0, frames=120)
+    choose(editor, pane.standard, "getOpenFileName", src)
+    model = OfflineLM().start()
+    try:
+        configure(editor, model)
+        model.chat_script.extend([{"delay": 4, "raw": "{}"}] * 3)
+        draft = editor.root / "试剪.mp4"
+        args = [*pane.options(), "--timeout", "0.7", "--model-budget", "1.5"]
+        with patch.object(editor, "_draft", return_value=draft), patch.object(pane, "options", return_value=args):
+            run(editor, pane.autocut, 4)
+        assert "超时" in editor.info.text() and not draft.exists() and model.chat_calls
+        diagnostic = draft.with_suffix(".analysis.json")
+        record = diagnostic.read_bytes()
+        assert not Project.load(editor.project.path).sequences
+    finally:
+        model.stop()
+
+    model = OfflineLM().start()
+    try:
+        configure(editor, model)
+        fill_observe_script(model, 2)
+        recommend(model)
+        run(editor, pane.autocut)
+        assert editor.version.path.is_file() and diagnostic.read_bytes() == record
+    finally:
+        model.stop()
