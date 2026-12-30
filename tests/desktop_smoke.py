@@ -1,0 +1,220 @@
+"""Optional Windows desktop check. Run explicitly with PySide6 and FFmpeg installed.
+
+Drive a real hidden window, player, worker and CLI. Only the file chooser
+answers, confirmation answers and loopback model responses are scripted.
+"""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from analysis_offline_server import OfflineLM
+from conftest import audio_onset_seconds, make_marker_equirect, make_tone_audio, mux_av, run_ffprobe_json
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QFileDialog, QPushButton
+from test_analysis_service import fill_observe_script
+from test_autocut import recommend
+
+from vibecut.core.project import PROJECT_FILENAME, Project
+from vibecut.ui.window import Editor
+
+
+def wait_for(editor, ready, limit=60):
+    deadline = time.monotonic() + limit
+    while not ready():
+        if time.monotonic() >= deadline:
+            pytest.fail(editor.log.toPlainText()[-600:])
+        QTest.qWait(25)
+
+
+def click(button):
+    assert button.isEnabled(), button.text()
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+
+
+def run(editor, button, code=0):
+    finished = []
+
+    def done(status, message):
+        finished.append(status)
+
+    editor.runner.completed.connect(done)
+    try:
+        click(button)
+        assert editor.runner.busy and not editor.open.isEnabled() and not editor.new.isEnabled()
+        wait_for(editor, lambda: finished and not editor.runner.busy)
+        assert finished == [code], editor.log.toPlainText()[-600:]
+    finally:
+        editor.runner.completed.disconnect(done)
+
+
+def choose(editor, button, method, path, code=0):
+    result = str(path) if method == "getExistingDirectory" else (str(path), "")
+    with patch.object(QFileDialog, method, return_value=result):
+        run(editor, button, code)
+
+
+@pytest.fixture
+def editor(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    window = Editor()
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.show()
+    app.processEvents()
+    try:
+        root = tmp_path / "剪辑 工程"
+        root.mkdir()
+        choose(window, window.new, "getExistingDirectory", root)
+        yield window
+    finally:
+        if window.runner.busy:
+            window.runner.cancel()
+            wait_for(window, lambda: not window.runner.busy, 12)
+        with patch.object(window, "_ask", return_value=True):
+            window.close()
+        QTest.qWait(100)
+
+
+def picture(editor, frame, width, bright):
+    preview = editor.preview
+    wait_for(editor, lambda: preview.frame == frame, 10)
+    image = preview.picture.image
+    assert image.width() == width
+    red = image.pixelColor(width // 2, image.height() // 2).red()
+    assert red > 180 if bright else red < 30
+
+
+def configure(editor, model):
+    pane = editor.input
+    pane.brief.setPlainText("风景优先，剪出4秒")
+    pane.duration.setValue(4)
+    pane.samples.setValue(2)
+    pane.endpoint.setText(model.base_url)
+    pane.cpu.setChecked(True)
+
+
+def test_import_preview_compare_reopen_and_export(editor, tmp_path, tools):
+    pane = editor.input
+    marker = make_marker_equirect(tools, tmp_path / "marker.mp4", yaw_deg=-90, pitch_deg=0, span_deg=9, frames=120)
+    tone = make_tone_audio(tools, tmp_path / "tone.m4a", seconds=4, onset_s=2.5)
+    source = mux_av(tools, marker, tone, tmp_path / "原片 1.mp4", audio_offset_s=0)
+    choose(editor, pane.standard, "getOpenFileName", source)
+    model = OfflineLM().start()
+    try:
+        fill_observe_script(model, 2)
+        recommend(model)
+        configure(editor, model)
+        run(editor, pane.autocut)
+        assert [row["images"] for row in model.chat_calls] == [8, 6, 8, 6, 0]
+        assert editor.analysis.reasons and editor.shots.items.count() == 2
+    finally:
+        model.stop()
+
+    first, original = editor.version.key, editor.version.path
+    before = original.read_bytes()
+    picture(editor, 0, 640, True)
+    click(editor.preview.play)
+    wait_for(editor, lambda: editor.preview.frame >= 12, 8)
+    editor.preview.pause()
+
+    # Importing a new panorama must not reset the requested inputs to
+    # those from the old preview, or reuse its analysis for the new source.
+    second = make_marker_equirect(tools, tmp_path / "原片 2.mp4", yaw_deg=90, pitch_deg=0, frames=120)
+    pane.brief.setPlainText("只看第二条")
+    pane.duration.setValue(3)
+    pane.aspect.setCurrentIndex(pane.aspect.findData("9:16"))
+    choose(editor, pane.standard, "getOpenFileName", second)
+    assert Path(editor.source.path) == second and editor.version.key == first
+    assert pane.brief.toPlainText() == "只看第二条" and pane.duration.value() == 3
+    assert pane.aspect.currentData() == "9:16" and not pane.other.isEnabled()
+    pane.source.setCurrentIndex(pane.source.findData(editor.analysis.source_id))
+    assert Path(editor.source.path) == source
+
+    run(editor, pane.other)
+    portrait = editor.version.path
+    picture(editor, 0, 360, True)
+    editor.history.setCurrentIndex(1)
+    editor.history.setCurrentIndex(0)
+    picture(editor, 0, 360, True)
+    assert editor.version.path == portrait
+    editor.preview.seek(75)
+    wait_for(editor, lambda: editor.preview.frame >= 74, 8)
+    assert editor.preview.picture.image.pixelColor(180, 320).red() < 30
+
+    editor.history.setCurrentIndex(1)
+    picture(editor, 0, 640, True)
+    assert editor.version.key == first
+    editor.shots.items.setCurrentRow(1)
+    editor.shots.head.setValue(3)
+    editor.shots.items.item(0).setCheckState(Qt.CheckState.Unchecked)
+    assert editor.shots.dirty and not editor.export.isEnabled()
+    save, = [b for b in editor.shots.findChildren(QPushButton) if b.text() == "保存为新预览"]
+    run(editor, save)
+    trimmed = editor.version
+    assert not editor.shots.dirty and editor.history.count() == 3
+    with patch.object(QFileDialog, "getExistingDirectory", return_value=str(editor.root)):
+        click(editor.open)
+    picture(editor, 0, 640, False)
+    assert editor.version.key == trimmed.key
+    final = tmp_path / "成片.mp4"
+    with patch.object(editor, "_ask", return_value=False):
+        click(editor.export)
+        assert not editor.runner.busy
+    with patch.object(editor, "_ask", return_value=True):
+        choose(editor, editor.export, "getSaveFileName", final)
+    picture(editor, 0, 1920, False)
+    for path, count, cue in ((original, 120, 2.5), (portrait, 120, 2.5), (trimmed.path, 57, .4), (final, 57, .4)):
+        video, audio = run_ffprobe_json(tools, path)["streams"]
+        assert int(video["nb_frames"]) == count and audio["codec_name"] == "aac"
+        assert audio_onset_seconds(tools, path) == pytest.approx(cue, abs=.02)
+    saved = Project.load(editor.root / PROJECT_FILENAME)
+    assert saved.sequences[first].aspect == "16:9" and saved.sequences[trimmed.key] == editor.version.plan
+    assert original.read_bytes() == before and not list(tmp_path.rglob("*.partial"))
+
+
+def test_failed_import_and_cancel_do_not_lose_the_project(editor, tmp_path, tools):
+    pane = editor.input
+    project = editor.root / PROJECT_FILENAME
+    before = project.read_bytes()
+    with patch.object(QFileDialog, "getOpenFileName", return_value=("", "")):
+        click(pane.x6)
+    assert "SDK" in editor.info.text()
+    damaged = tmp_path / "damaged.mp4"
+    damaged.write_bytes(b"not a movie")
+    choose(editor, pane.standard, "getOpenFileName", damaged, 4)
+    assert project.read_bytes() == before
+    source = make_marker_equirect(tools, tmp_path / "source.mp4", yaw_deg=-90, pitch_deg=0, frames=120)
+    choose(editor, pane.standard, "getOpenFileName", source)
+    model = OfflineLM().start()
+    try:
+        configure(editor, model)
+        model.chat_script.append({"delay": 15, "raw": "{}"})
+        click(pane.autocut)
+        wait_for(editor, lambda: bool(model.chat_calls))
+        assert not pane.autocut.isEnabled() and not editor.open.isEnabled()
+        started = time.monotonic()
+        click(editor.stop)
+        assert time.monotonic() - started < 1 and "正在取消" in editor.info.text()
+        wait_for(editor, lambda: not editor.runner.busy, 10)
+        assert "取消" in editor.info.text() and not Project.load(project).sequences
+        assert not list(tmp_path.rglob("*.partial"))
+        fill_observe_script(model, 2)
+        recommend(model)
+        run(editor, pane.autocut)
+    finally:
+        model.stop()
+    picture(editor, 0, 640, True)
+    preview = editor.version.path
+    saved = preview.read_bytes()
+    with patch.object(editor, "_ask", return_value=True):
+        choose(editor, editor.export, "getSaveFileName", preview, 5)
+        assert "同名文件" in editor.info.text() and preview.read_bytes() == saved
+        Project.load(project).save()
+        modified = project.read_bytes()
+        output = tmp_path / "stale.mp4"
+        choose(editor, editor.export, "getSaveFileName", output, 5)
+        assert "重新打开" in editor.info.text() and not output.exists()
+        assert project.read_bytes() == modified

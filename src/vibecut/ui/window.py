@@ -160,7 +160,10 @@ class Editor(QMainWindow):
         self.input.relink.setEnabled(selected)
         self.input.rebuild.setEnabled(selected)
         self.input.autocut.setEnabled(selected)
-        self.input.other.setEnabled(opened and self.analysis is not None)
+        reuse = selected and self.analysis is not None and self.analysis.source_id == self.source.source_id
+        self.input.other.setEnabled(bool(reuse))
+        self.input.other.setToolTip("使用当前版本的分析，无需重新推理" if reuse else
+                                    "请选中有分析记录的初剪版本及其对应原片")
         self.stop.setEnabled(not free and not self.closing)
         self.export.setToolTip("先将当前修改保存为新预览" if self.shots.dirty else "确认所选版本后另存成片")
 
@@ -233,7 +236,9 @@ class Editor(QMainWindow):
         index = next((i for i, record in enumerate(self.records) if record.key == prefer), 0)
         self.history.setCurrentIndex(index)
         self.history.blockSignals(False)
-        self._show_record(index if self.records else -1)
+        # A media operation can select a new source while the user is
+        # still reviewing an older cut. Do not copy the old brief back.
+        self._show_record(index if self.records else -1, restore_inputs=source not in project.sources)
         return True
 
     def _source(self):
@@ -242,6 +247,8 @@ class Editor(QMainWindow):
             self.input.path.setToolTip(f"{src.source_id}\n{path}")
             hint = f"{src.video.fps} fps   ·   {src.color.bit_depth} 位 SDR"
             self.input.path.setText(hint if path.is_file() else "原片缺失，请选择“重连原片”核对副本。")
+            if not self.analysis or src.source_id != self.analysis.source_id:
+                self.input.ready.setText("生成初剪使用上方所选原片。重剪和导出使用右侧已存版本。")
         else:
             self.input.path.setText("先导入标准 2:1 全景，或使用本机 SDK 拼接 X6。")
         self._enable()
@@ -254,7 +261,7 @@ class Editor(QMainWindow):
             self.history.setCurrentIndex(self.records.index(self.version))
             self.history.blockSignals(False)
 
-    def _show_record(self, index):
+    def _show_record(self, index, *, restore_inputs=True):
         self.preview.clear()
         self.version = record = self.records[index] if index >= 0 else None
         self.analysis = selection(self.project, record) if record else None
@@ -263,14 +270,14 @@ class Editor(QMainWindow):
             self.summary.setText("还没有保存的版本，生成初剪后可在这里播放和调整。")
             return
         plan = record.plan
-        self.input.aspect.setCurrentIndex(self.input.aspect.findData(plan.aspect))
-        if len({c.source_id for c in plan.clips}) == 1:
-            self.input.source.setCurrentIndex(self.input.source.findData(plan.clips[0].source_id))
-        reasons = {}
-        if self.analysis:
-            reasons = self.analysis.reasons
-            self.input.brief.setPlainText(self.analysis.text)
-            self.input.duration.setValue(round(self.analysis.seconds))
+        if restore_inputs:
+            self.input.aspect.setCurrentIndex(self.input.aspect.findData(plan.aspect))
+            if len({c.source_id for c in plan.clips}) == 1:
+                self.input.source.setCurrentIndex(self.input.source.findData(plan.clips[0].source_id))
+            if self.analysis:
+                self.input.brief.setPlainText(self.analysis.text)
+                self.input.duration.setValue(round(self.analysis.seconds))
+        reasons = self.analysis.reasons if self.analysis else {}
         self.shots.load(plan, self.project.sources, reasons)
         self.preview.load(record.path, plan)
         frames = int(plan.duration_rel * plan.project_fps)
@@ -332,7 +339,7 @@ class Editor(QMainWindow):
             if command != "init" and current.project_id != self.project.project_id:
                 raise ProjectError("工程已切换，请重新打开核对")
             preferred = previous.key if previous and command != "init" else None
-            source = self.input.source.currentData()
+            source = None if artifact or command == "init" else self.input.source.currentData()
             if artifact:
                 result = next((v for v in versions(current) if v.path == artifact), None)
                 if not artifact.is_file() or not result:
