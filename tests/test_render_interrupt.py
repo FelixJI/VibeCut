@@ -73,6 +73,47 @@ def test_cancel_before_publication_and_retry_same_name(saved, tools, tmp_path, m
     assert int(run_ffprobe_json(tools, dest)["streams"][0]["nb_frames"]) == 12
 
 
+@pytest.mark.parametrize("numbered", [False, True])
+def test_cancel_during_last_destination_check(saved, tmp_path, monkeypatch, numbered):
+    project, _, job = saved
+    dest = tmp_path / "preview.mp4"
+    options = []
+    if numbered:
+        dest.write_bytes(b"previous")
+        options = ["--unique-suffix"]
+
+    reserve = static._reserved_outputs
+    check = static._check_output_folder
+    commit = static.commit_artifact
+    attempts = []
+
+    def interrupt_reserve(*args):
+        result = reserve(*args)
+        if not numbered and list(tmp_path.glob("*.partial")):
+            _thread.interrupt_main()
+        return result
+
+    def try_commit(tmp, path):
+        attempts.append(path)
+        return commit(tmp, path)
+
+    def interrupt_retry(folder):
+        check(folder)
+        if numbered and attempts == [dest]:
+            _thread.interrupt_main()
+
+    monkeypatch.setattr(static, "_reserved_outputs", interrupt_reserve)
+    monkeypatch.setattr(static, "commit_artifact", try_commit)
+    monkeypatch.setattr(static, "_check_output_folder", interrupt_retry)
+    assert cli("recut", project, job, dest, "--preview", "--cpu", *options) == 4
+    _history(project, "cancelled")
+    assert not list(tmp_path.glob("*.partial")) and not (tmp_path / "preview-1.mp4").exists()
+    if numbered:
+        assert attempts == [dest] and dest.read_bytes() == b"previous"
+    else:
+        assert not attempts and not dest.exists()
+
+
 @pytest.mark.parametrize("moment", ["link", "cache", "copy"])
 def test_interrupt_after_commit_records_actual_suffix(saved, tools, tmp_path, monkeypatch, moment, capsys):
     project, _, job = saved
