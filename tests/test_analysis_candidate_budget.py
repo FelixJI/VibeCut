@@ -262,3 +262,37 @@ def test_every_offered_endpoint_can_preserve_a_time_without_hiding_a_better_view
     assert all(c in result for c in base if c.origin == "motion")
     assert _choose(result, obs, plan) == result
     assert _choose(base, list(reversed(obs)), plan) == result
+
+
+def test_tied_endpoints_can_split_between_cameras_to_make_room_for_unique_view():
+    plan = plan_sampling(F(6), samples=12, verified_fps=F(4))
+    base = _motion_at(plan, {1, 11})
+    t = plan.times
+    clear = {(t[3], "eq+90")}
+    fair = {(t[5], "p-090L"), (t[5], "p+180"), (t[6], "p-090L"),
+            (t[6], "p+090L"), (t[8], "p-090L")}
+    obs = _scene(plan, clear, fair)
+    # One shot can show samples 5 and 6, but that camera alone can show
+    # sample 8. Two other cameras can cover 5 and 6 separately.
+    result = _choose(base, obs, plan)
+    offered = _offered(result, obs)
+    assert clear <= offered
+    assert {t[5], t[6], t[8]} <= {at for at, _ in offered & fair}
+    assert all(c in result for c in base if c.origin == "motion")
+    assert _choose(base, list(reversed(obs)), plan) == result
+    assert _choose(result, obs, plan) == result
+
+
+def test_saturated_long_plan_can_keep_all_old_times_amid_many_ties():
+    plan = plan_sampling(F(312), samples=64, verified_fps=F(4))
+    base = discover_candidates((), plan, source_id="pano")
+    original = _offered(base, _scene(plan, set()))
+    # At each instant most cameras have tied best pictures. The original
+    # camera slots are all weak, but their original times are still needed.
+    clear = {(t, v.view_id) for i, t in enumerate(plan.times) for j, v in enumerate(plan.views)
+             if i % len(plan.views) != j} - original
+    obs = _scene(plan, clear)
+    result = _choose(base, obs, plan)
+    usable = _offered(result, obs) & clear
+    assert len({t for t, _ in usable}) == len(base)
+    assert _choose(result, obs, plan) == result

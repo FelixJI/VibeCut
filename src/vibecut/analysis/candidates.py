@@ -152,71 +152,131 @@ def _dense_take(t, views, lookup, duration, minimum):
     return None
 
 
-def _shift_coverage(base, additions, alternatives, slots, shown, weak, retired):
-    """Fit tied best views to weak coverage slots without losing a sample time."""
-    assigned = {}
-    # An endpoint from an accepted window preserves the time even if
-    # it is not the best picture. Exclude the unconfirmed proposal.
-    confirmed = {t for shot in additions[:-1] for t in shown[shot]}
-
-    def can_spare(camera):
-        return all(t in confirmed or any(
-            other not in retired and other not in assigned
-            and other.view_id != camera.view_id and t in shown[other]
-            for other in base
-        ) for t in shown[camera])
-
-    def move(offer, tried):
-        # Give a tied earlier offer another camera if a later one has
-        # no such choice. Only the newly freed slot changes time coverage.
-        # Keep a proven assignment when possible. An unnecessary
-        # camera change can remove a neighbouring sample.
-        cameras = weak if offer == additions[-1] else sorted(weak, key=lambda c: c.view_id != offer.view_id)
-        for c in cameras:
-            if c in tried or c.view_id not in alternatives[offer.candidate_id]:
+def _fit_coverage(candidates, options, shown, lookup, weak, free, slots, plan_duration):
+    """Fit actual endpoint pictures to vacant or replaceable camera slots."""
+    movable = {c.view_id: c for c in weak}
+    if not movable and not free:
+        return (), set()
+    # Prefer a camera whose old images also appear in retained motion.
+    cost = {}
+    for view, shot in movable.items():
+        same = {t for c in candidates if c != shot and c.view_id == view for t in shown[c]}
+        cost[view] = len(shown[shot] - same)
+    fixed = {t for c in candidates if c not in weak for t in shown[c]}
+    # A retired time needs any actual endpoint. A new clear picture needs
+    # a best camera at that time. One shot can meet either or both needs.
+    original = {t for c in weak for t in shown[c]} - fixed
+    wanted = {t: views for t, _, views, *_ in options}
+    choices = {t: [] for t in wanted}
+    witnesses = {t: [] for t in original}
+    clear = {}
+    per_view = {}
+    for key, observation in lookup.items():
+        per_view.setdefault(key[0], {})[key] = observation
+    for t, _, views, view, start, end in options:
+        for camera in [view, *sorted(views - {view})]:
+            if not free and camera not in movable:
                 continue
-            tried.add(c)
-            if c in assigned:
-                if not move(assigned[c], tried):
-                    continue
-            elif not can_spare(c):
-                # A different camera may already have spent this time's
-                # last spare slot. Reassign its offer first, so it can
-                # witness exactly the same instants in place of c.
-                for previous in weak:
-                    if previous in tried or previous not in assigned or shown[previous] != shown[c]:
-                        continue
-                    tried.add(previous)
-                    if move(assigned[previous], tried):
-                        del assigned[previous]
-                        break
-                else:
-                    continue
-            assigned[c] = offer
-            return True
-        return False
+            shot = CandidateWindow("", candidates[0].source_id, start, end, camera, "coverage", 0.3)
+            if shot in clear:
+                continue
+            times = {o.time_rel for o in candidate_observations(shot, per_view[camera])}
+            if t not in times:
+                continue
+            shown[shot] = times
+            clear[shot] = {at for at in times if camera in wanted.get(at, ())}
+            for at in clear[shot]:
+                choices[at].append(shot)
+            for at in times & original:
+                witnesses[at].append(shot)
 
-    for count, offer in enumerate(additions, 1):
-        if not move(offer, set()) and count - len(assigned) > slots:
+    # Retain the priority order for sparse opportunities. If a camera
+    # changes, its old endpoints can be split among independent offers.
+    chosen = []
+    required = set()
+    assigned = ()
+    removed = set()
+    # Bound ambiguous tie searches per analysis. On exhaustion retain
+    # the last verified assignment, never an incomplete branch.
+    remaining = 4096
+    tried = set()
+    paired = {at for times in shown.values() if len(times) == 2 for at in times}
+
+    def minimum_slots(need):
+        # A selection request includes at most two endpoints per shot.
+        return len(need) - len(need & paired) // 2
+
+    def fit(need, times, available, vacancies, limit):
+        nonlocal remaining
+        # Even if every unspent camera keeps its original window, the
+        # old and new instants must fit in the total remaining slots.
+        if remaining <= 0 or minimum_slots(need | times) > len(available) + vacancies:
             return None
+        state = (need, times, available, vacancies, limit)
+        if state in tried:
+            return None
+        lost = times - {t for v in available for t in shown[movable[v]]}
+        if not need and not lost:
+            return (), set(movable) - available
+        if minimum_slots(need | lost) > limit:
+            return None
+        remaining -= 1
+        # Spending the only witness of an old time immediately creates
+        # an obligation. Do not branch on unrelated cameras first.
+        table = witnesses if lost else choices
+        at = min(lost or need, key=lambda t: (len(table[t]), t))
 
-    # Prefer using vacancies and duplicate motion over moving even a
-    # poor picture. Undo any shifts that turned out to be unnecessary.
-    needed = len(additions) - slots
-    cameras = {}
-    for c, offer in list(assigned.items())[:needed]:
-        retired.add(c)
-        cameras[offer] = c.view_id
-    result = [replace(c, view_id=cameras[c]) if c in cameras else c for c in additions]
-    # A reassignment can also change which old instants a shot covers.
-    # Validate every displaced camera against the actual final views.
-    kept = [c for c in base if c not in retired] + result
-    # An unchanged (camera, time) keeps the original image itself.
-    # Otherwise a different camera has to cover that time.
-    remaining = {t for shot in kept for t in shown[shot]}
-    if any(not shown[c] <= remaining for c in weak if c in retired):
+        def rank(c):
+            return c not in assigned, -len(need & clear[c]), 0 if vacancies else cost[c.view_id]
+
+        feasible = (c for c in table[at] if vacancies or c.view_id in available)
+        for shot in sorted(feasible, key=rank):
+            still = need - clear[shot]
+            old = times - shown[shot]
+            if vacancies:
+                rest = fit(still, old, available, vacancies - 1, limit - 1)
+                if rest is not None:
+                    return (shot,) + rest[0], rest[1]
+            if shot.view_id in available:
+                rest = fit(still, old, available - {shot.view_id}, vacancies, limit - 1)
+                if rest is not None:
+                    return (shot,) + rest[0], rest[1]
+        tried.add(state)
         return None
-    return result
+
+    # Preserve the widely spaced picks first, then use a spare endpoint.
+    def priority(item):
+        t, value = item[:2]
+        if not chosen:
+            return value, -abs(t - plan_duration / 2) if slots <= 1 else -t
+        return min(abs(t - previous) for previous in chosen), value
+
+    while options and remaining:
+        item = max(options, key=priority)
+        options.remove(item)
+        t = item[0]
+        if t in required or not choices[t]:
+            continue
+        if len(assigned) < free:
+            shot = max(choices[t], key=lambda c: len(clear[c] - required))
+            assigned += (shot,)
+            required.update(clear[shot])
+            chosen.append(t)
+            continue
+        need = frozenset(required | {t})
+        # Prefer vacancies and duplicates over changing an old time.
+        for limit in range(minimum_slots(need), free + len(weak) + 1):
+            trial = fit(need, frozenset(original), frozenset(movable), free, limit)
+            if trial is not None:
+                assigned, removed = trial
+                required = {at for shot in assigned for at in clear[shot]}
+                chosen.append(t)
+                break
+    # A feasible search can have used a weak camera while leaving a
+    # vacancy. Keep its original window as well whenever there is room.
+    count = max(0, len(assigned) - free)
+    shifted = {movable[v] for v in sorted(removed, key=lambda v: (cost[v], v))[:count]}
+    return assigned, shifted
 
 
 def _replaceable(base, shown, lookup, allow_coverage_shift):
@@ -326,69 +386,14 @@ def observed_candidates(
         return candidates
     duplicates, weak = _replaceable(candidates, shown, lookup, allow_coverage_shift)
     free = slots + len(duplicates)
-    wanted = {t: views for t, _, views, *_ in options}
-    result = candidates
-    additions = []
-    alternatives = {}
-    deferred = []
+    additions, retired = _fit_coverage(candidates, options, shown, lookup, weak, free, slots, plan.duration_s)
+    retired.update(duplicates[:max(0, len(additions) - slots)])
     ids = {c.candidate_id for c in candidates}
     next_id = len(candidates) + 1
-    chosen = []
-
-    # Prefer the largest uncovered time gap. With just one free slot
-    # prefer a high-quality moment near the middle over a prefix bias.
-    def priority(item):
-        t, value = item[:2]
-        if not chosen:
-            return value, -abs(t - plan.duration_s / 2) if slots <= 1 else -t
-        return min(abs(t - previous) for previous in chosen), value
-
-    while options and len(additions) < free + len(weak):
-        item = max(options, key=priority)
-        options.remove(item)
-        t, _, views, view, start, end = item
-        # Only a tied best view can make this nomination redundant.
-        if any(c.view_id in views and t in shown[c] for c in additions):
-            continue
+    result = [c for c in candidates if c not in retired]
+    for c in additions:
         while f"c{next_id:04d}" in ids:
             next_id += 1
-        added = CandidateWindow(f"c{next_id:04d}", candidates[0].source_id,
-                                start, end, view, "coverage", 0.3)
-        # A dense window may show two clear instants. Count only images
-        # at the actual selector endpoints, including tied cameras.
-        cameras = set()
-        for camera in (views if weak else (view,)):
-            option = replace(added, view_id=camera)
-            shown[option] = {o.time_rel for o in candidate_observations(option, lookup)}
-            if t in shown[option]:
-                cameras.add(camera)
-        if view not in cameras:
-            continue
-        alternatives[added.candidate_id] = cameras
-        trial = additions + [added]
-        retired = set(duplicates[:max(0, len(trial) - slots)])
-        if len(trial) > free:
-            trial = _shift_coverage(candidates, trial, alternatives, free, shown, weak, retired)
-            if trial is None:
-                # An accepted image in a later window may free a camera
-                # that currently has to witness its old time.
-                deferred.append(item)
-                continue
-
-        # Earlier shots can switch cameras. Keep the complete assignment
-        # and protect all of its clear endpoints in subsequent trades.
-        additions = trial
-        for shot in additions:
-            key = shot.candidate_id
-            if len(alternatives[key]) > 1:
-                clear = {at for at in shown[shot] if shot.view_id in wanted.get(at, ())}
-                alternatives[key] = {
-                    v for v in alternatives[key]
-                    if all(v in wanted[at] and at in shown[replace(shot, view_id=v)] for at in clear)
-                }
-        chosen.append(t)
+        result.append(replace(c, candidate_id=f"c{next_id:04d}"))
         next_id += 1
-        result = tuple(c for c in candidates if c not in retired) + tuple(trial)
-        options.extend(deferred)
-        deferred.clear()
-    return result
+    return tuple(result)
