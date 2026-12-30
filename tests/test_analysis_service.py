@@ -415,7 +415,7 @@ def test_zero_request_budget_reuses_complete_and_sparse_cache(luma_source, lm, t
     def unexpected_extract(*args, **kwargs):
         pytest.fail("exhausted budget should not extract a model input")
 
-    monkeypatch.setattr(extract, "extract_perspective_jpeg", unexpected_extract)
+    monkeypatch.setattr(extract, "extract_perspective_batch", unexpected_extract)
     config = _config(samples=1, max_model_requests=0)
     hot = analyze(luma_source, asset, tools, cache, config, focus, transport=transport)
     assert hot.status == "succeeded" and hot.plan == cold.plan
@@ -847,3 +847,69 @@ def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monke
     assert (retry.candidates[-1].start_rel, retry.candidates[-1].end_rel) == (11, 15)
     hot = analyze(*args, transport=transport)
     assert hot.candidates == retry.candidates and hot.metering.cache["edge_frames_decoded"] == 0
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("fault", ["undrained", "damaged", "short-scan", "cancel"])
+def test_failed_view_batch_never_reaches_model_and_retry_reuses_prior_batch(
+        fault, luma_source, lm, tools, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(luma_source, tools, cache)
+    fill_observe_script(lm, 2)
+    lm.chat_script.append({"content": {"selections": []}})
+    produced = []
+    cancel = threading.Event()
+    run = type(tools).run
+
+    def interrupt_second(self, argv, **options):
+        result = run(self, argv, **options)
+        if argv[-2:] != ("avi", "pipe:1"):
+            return result
+        assert result.returncode == 0 and result.pipes_drained
+        produced.append(argv.count("-map"))
+        if len(produced) == 2:
+            if fault == "undrained":
+                return replace(result, pipes_drained=False)
+            if fault == "cancel":
+                # Even a late stop must win. No temporary JPEG handle can
+                # prevent directory cleanup on Windows.
+                cancel.set()
+                return replace(result, pipes_drained=False)
+            # Return a length-consistent packet with both JPEG markers.
+            # Even valid tables cannot make up for missing picture data.
+            data = result.stdout_tail
+            start = data.index(b"05dc", data.index(b"movi") + 4)
+            size = int.from_bytes(data[start + 4:start + 8], "little")
+            image = data[start + 8:start + 8 + size]
+            assert len(image) > 64 and image.endswith(b"\xff\xd9")
+            cut = 64
+            if fault == "short-scan":
+                size_field = image.index(b"\xff\xda") + 2
+                start_scan = size_field + int.from_bytes(image[size_field:size_field + 2], "big")
+                cut = start_scan + (len(image) - 2 - start_scan) * 3 // 4
+            short = image[:cut] + image[-2:]
+            packet = len(short).to_bytes(4, "little") + short + bytes(len(short) % 2)
+            return replace(result, stdout_tail=data[:start + 4] + packet + data[start + 8 + size + size % 2:])
+        return result
+
+    def observe():
+        return analyze(luma_source, asset, tools, cache, _config(samples=2), parse_focus("人物优先"),
+                       transport=LoopbackTransport(lm.base_url, request_timeout_s=10.0), cancel_event=cancel)
+
+    monkeypatch.setattr(type(tools), "run", interrupt_second)
+    report = observe()
+    assert report.status == ("cancelled" if fault == "cancel" else "failed")
+    assert report.plan is None and len(report.observations) == 8
+    assert produced == [8, 6]
+    assert [r["images"] for r in lm.chat_calls] == [8]
+
+    cancel.clear()
+    resumed = observe()
+    assert resumed.status in ("succeeded", "partial")
+    assert len(resumed.observations) == 28 and resumed.observations[:8] == report.observations
+    assert resumed.metering.cache["observation_batches_hit"] == 1
+    assert produced == [8, 6, 6, 8, 6]
+    assert [r["images"] for r in lm.chat_calls] == [8, 6, 8, 6, 0]
