@@ -101,9 +101,12 @@ class Editor(QMainWindow):
         self.info = caption("准备就绪")
         self.info.setMaximumHeight(58)
         self.timer = QLabel()
+        self.reload = QPushButton("重新载入")
+        self.reload.hide()
         self.stop = QPushButton("取消任务")
         footer.addWidget(self.info, 1)
         footer.addWidget(self.timer)
+        footer.addWidget(self.reload)
         footer.addWidget(self.stop)
         box.addLayout(footer)
         self.setStyleSheet("""
@@ -131,6 +134,7 @@ class Editor(QMainWindow):
         self.open.clicked.connect(self._open)
         self.export.clicked.connect(self._export)
         self.stop.clicked.connect(self.runner.cancel)
+        self.reload.clicked.connect(self._reload)
         self.input.standard.clicked.connect(self._add)
         self.input.x6.clicked.connect(self._x6)
         self.input.autocut.clicked.connect(self._cut)
@@ -153,6 +157,7 @@ class Editor(QMainWindow):
         selected = opened and self.source is not None
         self.new.setEnabled(free)
         self.open.setEnabled(free)
+        self.reload.setEnabled(opened)
         self.input.setEnabled(opened)
         self.history.setEnabled(opened and bool(self.history.count()))
         self.export.setEnabled(opened and self.version is not None and not self.shots.dirty)
@@ -206,13 +211,29 @@ class Editor(QMainWindow):
         if path:
             self._load(Path(path))
 
-    def _load(self, root, *, prefer=None, source=None):
+    def _reload(self):
+        key = self.version.key if self.version else None
+        if self._load(self.root, prefer=key, source=self.input.source.currentData(), resume=True):
+            self._note("已重新载入工程，保留当前操作。请核对后重试。")
+
+    def _load(self, root, *, prefer=None, source=None, resume=False):
         try:
             project = Project.load(root / PROJECT_FILENAME)
         except (OSError, ProjectError) as exc:
             self._note(f"无法打开工程，请检查文件或备份。  {exc}")
             return False
-        self.preview.clear()
+        records = list(versions(project))
+        if resume:
+            # Keep unsaved controls only if they apply to the same frames.
+            previous = self.project
+            if (previous.project_id != project.project_id or previous.fps != project.fps
+                    or previous.sources != project.sources
+                    or (self.version is not None and self.version not in records)):
+                self._note("工程、素材或当前版本已改变。请用“打开工程”重新核对后再编辑。")
+                return False
+        else:
+            self.preview.clear()
+        self.reload.hide()
         if self.project is None or self.project.project_id != project.project_id:
             self.input.brief.clear()
             self.input.duration.setValue(30)
@@ -230,7 +251,7 @@ class Editor(QMainWindow):
         self._source()
         self.history.blockSignals(True)
         self.history.clear()
-        self.records = list(versions(project))
+        self.records = records
         for record in self.records:
             self.history.addItem(record.label, record.key)
         index = next((i for i, record in enumerate(self.records) if record.key == prefer), 0)
@@ -238,7 +259,9 @@ class Editor(QMainWindow):
         self.history.blockSignals(False)
         # A media operation can select a new source while the user is
         # still reviewing an older cut. Do not copy the old brief back.
-        self._show_record(index if self.records else -1, restore_inputs=source not in project.sources)
+        if not resume or self.version is None:
+            self._show_record(index if self.records else -1, restore_inputs=source not in project.sources)
+        self._enable()
         return True
 
     def _source(self):
@@ -332,6 +355,15 @@ class Editor(QMainWindow):
                 message = "请检查原片和本地视觉模型的服务地址、模型名称与加载状态，再按下方记录重试。"
             else:
                 message = "未能确认完成，请查看任务记录后重试。"
+            if command != "init":
+                try:
+                    latest = Project.load(root / PROJECT_FILENAME)
+                except (OSError, ProjectError):
+                    message += " 请重新打开工程，检查保存位置。"
+                else:
+                    if (latest.project_id, latest.revision) != (self.project.project_id, self.project.revision):
+                        self.reload.show()
+                        message += " 工程记录已更新，可重新载入后再试。"
             self._note(message)
             return
         try:

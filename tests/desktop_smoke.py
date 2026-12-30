@@ -154,6 +154,18 @@ def test_import_preview_compare_reopen_and_export(editor, tmp_path, tools):
     editor.shots.items.item(0).setCheckState(Qt.CheckState.Unchecked)
     assert editor.shots.dirty and not editor.export.isEnabled()
     save, = [b for b in editor.shots.findChildren(QPushButton) if b.text() == "保存为新预览"]
+    # A late save must not consume the pending edit. Resume only after
+    # explicitly re-reading the same source and saved shot version.
+    current = Project.load(editor.project.path)
+    current.save()
+    snapshot = current.path.read_bytes()
+    intended = editor.shots.options()
+    run(editor, save, 5)
+    assert current.path.read_bytes() == snapshot
+    assert editor.reload.isVisible() and editor.shots.dirty
+    click(editor.reload)
+    assert editor.project.revision == current.revision and not editor.reload.isVisible()
+    assert editor.version.key == first and editor.shots.options() == intended
     run(editor, save)
     trimmed = editor.version
     assert not editor.shots.dirty and editor.history.count() == 3
