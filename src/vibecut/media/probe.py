@@ -36,7 +36,7 @@ from vibecut.core.contracts import (
     VideoStream,
     parse_frac,
 )
-from vibecut.core.proc import ProcessError, run_bounded
+from vibecut.core.proc import DEFAULT_TAIL_LIMIT, ProcessError, run_bounded
 from vibecut.media.ffmpeg import FFmpegTools
 
 PROBE_TIMEOUT_S = 30.0
@@ -167,7 +167,8 @@ def _ffprobe_json(tools: FFmpegTools, path: Path, argv_extra: list[str], *, time
         raise ProbeCancelledError("ffprobe metadata cancelled")
     if res.timed_out:
         raise ProbeTimeoutError("ffprobe metadata timed out")
-    if not res.pipes_drained:
+    if (not res.pipes_drained or len(res.stdout_tail) >= DEFAULT_TAIL_LIMIT
+            or len(res.stderr_tail) >= DEFAULT_TAIL_LIMIT):
         raise ProbeIncompleteError("ffprobe metadata incomplete。未能读完媒体探测结果，请重试")
     if res.returncode != 0 or res.stderr_tail.strip():
         tail = res.stderr_tail.decode("utf-8", "replace")[-500:].strip()
@@ -397,13 +398,13 @@ def _missing_field(value: Any) -> bool:
     return value is None or (isinstance(value, str) and value.strip().casefold() in ("", "n/a", "unknown", "unspecified"))
 
 
-def _stream_list(probe: dict, *, video_only: bool = False) -> list[dict]:
+def _stream_list(probe: dict, *, filtered: bool = False) -> list[dict]:
     """Missing track information cannot establish a cache or codec mismatch."""
     streams = probe.get("streams")
     fmt = probe.get("format")
     count = fmt.get("nb_streams") if isinstance(fmt, dict) else None
     if (not isinstance(streams, list) or not streams
-            or (not video_only and (type(count) is not int or count != len(streams)))):
+            or (not filtered and (type(count) is not int or count != len(streams)))):
         raise ProbeIncompleteError("cannot verify complete stream list。未能读全轨道清单，请重试")
     if any(not isinstance(s, dict) or not isinstance(s.get("codec_type"), str)
            or _missing_field(s["codec_type"]) for s in streams):
@@ -412,9 +413,9 @@ def _stream_list(probe: dict, *, video_only: bool = False) -> list[dict]:
     # keeps the original indices, so gaps there are legitimate.
     indices = [s.get("index") for s in streams]
     if (any(type(i) is not int or i < 0 for i in indices) or len(set(indices)) != len(indices)
-            or (not video_only and max(indices) >= count)):
+            or (not filtered and max(indices) >= count)):
         raise ProbeIncompleteError("invalid stream indices。轨道编号不完整或重复，请重试")
-    if not video_only and (not isinstance(fmt.get("format_name"), str) or _missing_field(fmt["format_name"])):
+    if not filtered and (not isinstance(fmt.get("format_name"), str) or _missing_field(fmt["format_name"])):
         raise ProbeIncompleteError("incomplete source metadata。未能读全容器和轨道清单，请检查探测工具后重试")
     return streams
 
@@ -494,6 +495,17 @@ def probe_source(
     the fingerprints are only cancel-checked: hashing a large source takes
     as long as the disk needs and nothing is shared or counted.
     """
+    source, _ = _probe_source_and_streams(
+        path, tools, declared_projection=declared_projection, timeout_s=timeout_s, cancel_event=cancel_event,
+    )
+    return source
+
+
+def _probe_source_and_streams(
+    path: Path, tools: FFmpegTools, *, declared_projection: Optional[str],
+    timeout_s: Union[float, object], cancel_event: Optional[threading.Event],
+) -> tuple[MediaSource, list[dict]]:
+    """Keep the original inventory for X6 checks without changing the saved source schema."""
     path = Path(path)
     if not path.is_file():
         raise ProbeError(f"source file not found: {path}")
@@ -632,7 +644,7 @@ def probe_source(
         declared=declared,
         stabilization_provenance="none",
         timeline_origin=origin,
-    )
+    ), streams
 
 
 _CROP_FIELDS = ("crop_left", "crop_top", "crop_right", "crop_bottom")
@@ -1031,7 +1043,7 @@ def _probe_rendered_video(
         "-read_intervals", f"%+#{_START_PACKETS}", "-show_packets", "-show_frames",
         "-show_entries", f"format:stream:{_START_ENTRIES}",
     ], timeout_s=timeout_s, cancel_event=cancel_event)
-    streams = _stream_list(probe, video_only=video_only)
+    streams = _stream_list(probe, filtered=video_only)
     video = [s for s in streams if s.get("codec_type") == "video"]
     if len(video) != 1:
         raise ArtifactValidationError(f"expected exactly 1 video stream, found {len(video)}")

@@ -16,12 +16,12 @@ from typing import Callable, Optional
 
 from vibecut.core.cache import Cache, CacheError, copy_file_checked, normalized_key
 from vibecut.core.contracts import ColorContract, MediaSource, frac_str, parse_frac
-from vibecut.core.proc import run_bounded
+from vibecut.core.proc import DEFAULT_TAIL_LIMIT, run_bounded
 from vibecut.media.probe import (
     ArtifactValidationError, InvalidMediaError, MissingColorInfoError, ProbeCancelledError, ProbeError,
     ProbeIncompleteError, ProbeTimeoutError, UnsupportedSourceError,
-    _check_color, _ffprobe_json, _stream_list, _verify_cfr, _video_packet_pts, content_fingerprint, probe_source,
-    reports_invalid_media,
+    _audio_stream, _check_color, _ffprobe_json, _probe_source_and_streams, _stream_list,
+    _verify_cfr, _video_packet_pts, content_fingerprint, reports_invalid_media,
 )
 from vibecut.media.proxy import estimate_proxy_bytes, proxy_is_cached
 
@@ -57,21 +57,32 @@ class _Input:
     color: ColorContract
 
 
-def _audio_bounds(streams, video_start):
-    audio = [stream for stream in streams if stream.get("codec_type") == "audio"]
-    if not audio:
+def _audio_tracks(streams):
+    tracks = []
+    for stream in streams:
+        if stream["codec_type"] != "audio":
+            continue
+        track = _audio_stream(stream)
+        ticks = stream.get("duration_ts")
+        if track.start_pts is None or type(ticks) is not int or ticks <= 0:
+            raise ProbeIncompleteError("incomplete audio bounds。未读全音频起止信息，请重试")
+        tracks.append((track, ticks))
+    return tracks
+
+
+def _audio_bounds(streams, video_start, *, confirmation=None):
+    tracks = _audio_tracks(streams)
+    # The second probe must describe the same tracks and clocks, including
+    # duration (which is deliberately not part of the saved MediaSource).
+    if confirmation is not None and (len(confirmation) != len(tracks) or _audio_tracks(confirmation) != tracks):
+        raise ProbeIncompleteError("inconsistent master audio probe。两次母版音轨探测不一致，请重试")
+    if not tracks:
         return None
-    if len(audio) != 1:
+    if len(tracks) != 1:
         raise X6ImportError("X6 import requires at most one audio track")
-    try:
-        base = parse_frac(audio[0]["time_base"])
-        start = int(audio[0]["start_pts"]) * base - video_start
-        duration = int(audio[0]["duration_ts"]) * base
-    except (KeyError, TypeError, ValueError) as exc:
-        raise X6ImportError("X6 audio requires a usable presentation start and duration") from exc
-    if base <= 0 or duration <= 0:
-        raise X6ImportError("X6 audio duration must be positive")
-    return start, start + duration
+    track, ticks = tracks[0]
+    start = track.start_pts * track.time_base - video_start
+    return start, start + ticks * track.time_base
 
 
 def _sdk_files(executable, model_root):
@@ -222,7 +233,8 @@ def _remove_sdk_tail(path, video, tools, remaining, cancel_event):
         timeout_s=remaining(), cancel_event=cancel_event,
     )
     remaining()
-    if sample.returncode != 0 or sample.stderr_tail or not sample.pipes_drained:
+    if (sample.returncode != 0 or sample.stderr_tail or not sample.pipes_drained
+            or len(sample.stdout_tail) >= DEFAULT_TAIL_LIMIT):
         raise X6ImportError("could not verify the extra SDK display frame")
     summaries = {}
     for record in re.split(r"(?m)^frame:", sample.stdout_tail.decode("ascii", "replace"))[1:]:
@@ -262,8 +274,9 @@ def _remove_sdk_tail(path, video, tools, remaining, cancel_event):
 
 
 def _validate_master(path, expected, width, tools, remaining, cancel_event, *, strip_sdk_tail=False) -> MediaSource:
-    source = probe_source(path, tools, declared_projection="equirect", timeout_s=remaining(),
-                          cancel_event=cancel_event)
+    source, streams = _probe_source_and_streams(
+        path, tools, declared_projection="equirect", timeout_s=remaining(), cancel_event=cancel_event,
+    )
     video = source.video
     if (video.width, video.height, video.fps, source.color.bit_depth) != (
         width, width // 2, expected.fps, 8
@@ -279,26 +292,14 @@ def _validate_master(path, expected, width, tools, remaining, cancel_event, *, s
         return verified
     if video.nb_frames != expected.frame_count:
         raise X6ImportError("stitched master frame count differs from the original")
-    if bool(source.audio) != (expected.audio_bounds is not None):
-        raise X6ImportError("stitched master did not preserve audio presence")
-    if expected.audio_bounds is not None:
+    if source.audio is not None or expected.audio_bounds is not None:
         metadata = _ffprobe_json(tools, path, ["-select_streams", "a", "-show_streams"],
                                  timeout_s=remaining(), cancel_event=cancel_event)
-        streams = metadata.get("streams")
-        # The first probe already established an audio track. A second
-        # probe missing that track cannot prove the master lost its audio.
-        if (not isinstance(streams, list) or not streams
-                or any(not isinstance(s, dict) or s.get("codec_type") != "audio" for s in streams)
-                or streams[0].get("index") != source.audio.index):
-            raise ProbeIncompleteError("incomplete master audio probe。未读全母版音频轨道信息，请重试")
-        try:
-            audio = _audio_bounds(streams, video.start_pts * video.time_base)
-        except X6ImportError as exc:
-            if len(streams) > 1:
-                raise
-            raise ProbeIncompleteError("incomplete master audio bounds。未读全母版音频起止信息，请重试") from exc
-        if audio is None or any(abs(actual - wanted) > Fraction(2, 25)
-                                for actual, wanted in zip(audio, expected.audio_bounds)):
+        selected = [] if metadata.get("streams") == [] else _stream_list(metadata, filtered=True)
+        audio = _audio_bounds(streams, video.start_pts * video.time_base, confirmation=selected)
+        if audio is None or expected.audio_bounds is None:
+            raise X6ImportError("stitched master did not preserve audio presence")
+        if any(abs(actual - wanted) > Fraction(2, 25) for actual, wanted in zip(audio, expected.audio_bounds)):
             raise X6ImportError("stitched master audio start or end differs by more than 80 ms")
     decode = tools.run(tools.ffmpeg_argv("-xerror", "-err_detect", "explode", "-i", str(path), "-f", "null", "-"),
                        timeout_s=remaining(), cancel_event=cancel_event)
@@ -425,6 +426,8 @@ def ensure_x6_master(
     if not version.pipes_drained:
         raise X6ImportError("MediaSDKTest -help did not close its output pipes")
     # The real demo exits with a non-zero code and prints ~8 KiB, below the 64 KiB tail.
+    if len(version.stdout_tail) >= DEFAULT_TAIL_LIMIT:
+        raise X6ImportError("incomplete SDK version output。SDK 帮助过长，无法确认版本")
     if not re.search(rb"(?m)^SDK version: 3\.1\.5\s*$", version.stdout_tail):
         raise X6ImportError("the verified MediaSDKTest interface is version 3.1.5 "
                             f"(rc={version.returncode}, {len(version.stdout_tail)} help bytes without that version line)")

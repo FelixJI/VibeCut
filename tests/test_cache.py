@@ -247,6 +247,30 @@ def test_tool_configuration_is_part_of_cache_identity(monkeypatch):
 
 
 @pytest.mark.parametrize("tool", ["ffmpeg", "ffprobe"])
+def test_version_losing_its_prefix_cannot_identify_a_tool(monkeypatch, tool):
+    from vibecut.media.ffmpeg import FFmpegMissingError, FFmpegTools
+
+    tools = FFmpegTools(Path("ffmpeg"), Path("ffprobe"))
+    real_run = FFmpegTools.run
+    invoked = []
+
+    def run(self, argv, **kwargs):
+        invoked.append(argv[0])
+        size = 70000 if argv[0] == tool else 32
+        code = f"import sys; sys.stdout.buffer.write(b'version A\\nconfiguration: ' + b'x' * {size})"
+        result = real_run(self, (sys.executable, "-B", "-c", code), **kwargs)
+        assert result.returncode == 0 and result.pipes_drained
+        if argv[0] == tool:
+            assert b"version A" not in result.stdout_tail
+        return result
+
+    monkeypatch.setattr(FFmpegTools, "run", run)
+    with pytest.raises(FFmpegMissingError, match="incomplete"):
+        tools.identity()
+    assert invoked[-1] == tool
+
+
+@pytest.mark.parametrize("tool", ["ffmpeg", "ffprobe"])
 def test_incomplete_version_cannot_supply_a_cache_key(monkeypatch, tool):
     from types import SimpleNamespace
     from vibecut.media.ffmpeg import FFmpegMissingError, FFmpegTools

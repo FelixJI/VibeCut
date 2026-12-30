@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import BinaryIO, Mapping, Optional, Sequence
 
 IS_WINDOWS = sys.platform == "win32"
+DEFAULT_TAIL_LIMIT = 65536
 
 if IS_WINDOWS:
     import ctypes
@@ -203,7 +204,7 @@ def run_bounded(
     *,
     timeout_s: float,
     cancel_event: Optional[threading.Event] = None,
-    tail_limit: int = 65536,
+    tail_limit: int = DEFAULT_TAIL_LIMIT,
     cwd: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
     poll_interval_s: float = 0.05,

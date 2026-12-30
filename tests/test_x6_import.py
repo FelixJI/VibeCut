@@ -390,6 +390,21 @@ def test_auto_run_without_sdk_accessory_report_fails_before_caching(tmp_path, mo
     assert sdk.source.read_bytes() == b"synthetic demo input"
 
 
+def test_sdk_help_with_a_truncated_prefix_cannot_identify_the_sdk(tmp_path, monkeypatch):
+    sdk = _fake_sdk(tmp_path, monkeypatch)
+    tail = HELP_OUTPUT.rjust(65536, b"x")
+
+    def fake_run(argv, **kwargs):
+        assert "-help" in argv, "the SDK must not run"
+        return SimpleNamespace(cancelled=False, timed_out=False, pipes_drained=True,
+                               returncode=4294967295, stdout_tail=tail)
+
+    monkeypatch.setattr(insta360, "run_bounded", fake_run)
+    with pytest.raises(insta360.X6ImportError, match="incomplete"):
+        insta360.ensure_x6_master(sdk.source, sdk.exe, sdk.models, sdk.tools, sdk.cache, width=320)
+    assert not sdk.invocations
+
+
 @pytest.mark.parametrize("failure, diagnostic", (("timeout", "timed out"), ("version", "version 3.1.5"), ("drain", "pipes")))
 def test_sdk_help_diagnoses_timeout_drain_and_version_separately(tmp_path, monkeypatch, failure, diagnostic):
     sdk = _fake_sdk(tmp_path, monkeypatch)
@@ -675,14 +690,26 @@ def test_incomplete_audio_recheck_preserves_cached_master_and_project(tmp_path, 
     def incomplete(self, argv, **kwargs):
         result = real_run(self, argv, **kwargs)
         if first.path in argv and "-select_streams" in argv and "a" in argv:
-            return replace(result, stdout_tail=b"{}")
+            report = json.loads(result.stdout_tail)
+            track, = report["streams"]
+            if change == "absent":
+                report = {}
+            elif change in ("duplicate", "added"):
+                report["streams"].append(dict(track, index=track["index"] if change == "duplicate" else 2))
+            else:
+                track.update(change)
+            return replace(result, stdout_tail=json.dumps(report).encode())
         return result
 
-    with monkeypatch.context() as patch:
-        patch.setattr(FFmpegTools, "run", incomplete)
-        assert main(args) == EXIT_RENDER
-    assert not output.exists() and not Project.load(project.path).sources
-    assert {p.name: p.read_bytes() for p in sdk.cache.root.iterdir()} == before
+    for change in [
+        "absent", "duplicate", "added", {"index": True}, {"duration_ts": True}, {"duration_ts": 24000},
+        {"time_base": "1/24000"}, {"start_pts": 4800}, {"start_pts": False}, {"sample_rate": "44100"},
+    ]:
+        with monkeypatch.context() as patch:
+            patch.setattr(FFmpegTools, "run", incomplete)
+            assert main(args) == EXIT_RENDER
+        assert not output.exists() and not Project.load(project.path).sources
+        assert {p.name: p.read_bytes() for p in sdk.cache.root.iterdir()} == before
     assert main(args) == EXIT_OK and len(sdk.invocations) == 1
     assert output.read_bytes() == rendered.read_bytes()
 

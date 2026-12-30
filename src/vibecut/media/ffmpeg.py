@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence
 
-from vibecut.core.proc import ProcResult, run_bounded
+from vibecut.core.proc import DEFAULT_TAIL_LIMIT, ProcResult, run_bounded
 
 
 class FFmpegMissingError(RuntimeError):
@@ -70,7 +70,7 @@ class FFmpegTools:
         return cls(ffmpeg=ffmpeg, ffprobe=ffprobe)  # type: ignore[arg-type]
 
     def run(self, argv: Sequence[str], *, timeout_s: float, cancel_event=None,
-            tail_limit: int = 65536) -> ProcResult:
+            tail_limit: int = DEFAULT_TAIL_LIMIT) -> ProcResult:
         return run_bounded(argv, timeout_s=timeout_s, cancel_event=cancel_event, tail_limit=tail_limit)
 
     def ffmpeg_argv(self, *args: str) -> tuple[str, ...]:
@@ -103,12 +103,14 @@ class FFmpegTools:
                 raise FFmpegMissingError("tool version check cancelled")
             if res.timed_out:
                 raise FFmpegMissingError("tool version check timed out")
-            if not res.pipes_drained:
+            # EOF alone cannot prove that the bounded tail still includes the
+            # version prefix. Refuse a saturated buffer instead of keying on a suffix.
+            if not res.pipes_drained or len(res.stdout_tail) >= DEFAULT_TAIL_LIMIT:
                 raise FFmpegMissingError(f"{exe.name} -version produced incomplete output。未读全工具版本和配置，请重试")
             if res.returncode != 0:
                 raise FFmpegMissingError(f"cannot run {exe}: rc={res.returncode}")
             lines = res.stdout_tail.decode("utf-8", "replace").splitlines()
-            if not lines:
+            if not any(line.strip() for line in lines):
                 raise FFmpegMissingError(f"{exe} -version produced no output")
             parts.append("\n".join(line.strip() for line in lines))
         return " | ".join(parts)
