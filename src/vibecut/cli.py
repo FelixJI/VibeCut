@@ -144,6 +144,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_shots = sub.add_parser("shots", help="查看最近的镜头版本或指定版本逐镜头信息",
                              epilog=f"示例  {command} shots my-project 8d46f21a")
     p_shots.add_argument("project", type=Path)
+    p_shots.add_argument("--keys", type=int, action="append", metavar="SHOT",
+                         help="在指定版本中查看一个镜头的实际首末机位、关键帧和跳切，每次只能指定一次")
     p_shots.add_argument("job", nargs="?", help="完整任务编号或至少 8 位的唯一前缀")
     p_recut = sub.add_parser("recut", help="从已保存的镜头版本重剪或重新输出，无需模型",
                              epilog=f"示例  {command} recut my-project 8d46f21a edit.mp4 "
@@ -154,6 +156,13 @@ def _build_parser() -> argparse.ArgumentParser:
                          help="依次保留的原镜头编号，从 1 开始，默认全部")
     p_recut.add_argument("--trim", type=int, nargs=3, action="append", metavar=("SHOT", "HEAD", "TAIL"),
                          help="从原编号镜头的开头、结尾分别去掉多少个输出帧。不同镜头可重复指定此选项")
+    p_recut.add_argument("--view", nargs=4, action="append", metavar=("SHOT", "YAW", "PITCH", "HFOV"),
+                         help="将原编号镜头整段替换成固定机位，依次为水平角、俯仰角、水平视野，单位为度")
+    p_recut.add_argument("--keyframe", nargs=5, action="append",
+                         metavar=("SHOT", "FRAME", "YAW", "PITCH", "HFOV"),
+                         help="添加或修改原编号镜头的机位，按本次裁剪后的段内帧号从 0 起算，可重复")
+    p_recut.add_argument("--move-keyframe", nargs=3, type=int, action="append", metavar=("SHOT", "FROM", "TO"),
+                         help="把已存手工关键帧移到空帧，两个帧号均从本次裁剪后该段的第 0 帧算起")
     for p_render in (p_sequence, p_recut):
         p_render.add_argument("output", type=Path, help="新 .mp4 文件，不覆盖已有成片")
         p_render.add_argument("--preview", action="store_true", help="same evaluator, 640x360 / 360x640")
@@ -161,7 +170,7 @@ def _build_parser() -> argparse.ArgumentParser:
         p_render.add_argument("--unique-suffix", action="store_true", help="重名时在文件名后自动加编号")
         p_render.add_argument("--timeout", type=float, default=600.0)
         p_render.add_argument("--accept-derived", action="store_true",
-                              help="explicitly allow a director draft in a full render")
+                              help="确认自动选段或自动机位后输出成片")
     p_track = sub.add_parser("track-subject", help="track one seeded subject on a canonical shot")
     p_track.add_argument("project", type=Path)
     p_track.add_argument("source_id")
@@ -568,9 +577,32 @@ def _sequence_seconds(value: Fraction) -> str:
         raise ValueError("镜头时长超出显示范围，请检查工程中的时间和帧率") from exc
 
 
+def _show_camera_keys(clip, fps):
+    keys = {t for t, _ in clip.explicit_keys if clip.cut_in_rel <= t < clip.cut_out_rel}
+    last = clip.cut_out_rel - 1 / fps
+    for t in sorted(keys | {clip.cut_in_rel, last}):
+        local = (t - clip.cut_in_rel) * fps
+        view = clip.path.evaluate(t)
+        label = "跳切" if t in clip.path.cuts else "关键帧" if t in keys else "实际机位"
+        if local.denominator != 1:
+            label += "（帧间）"
+        yaw = _display_yaw(view.yaw_deg)
+        print(f"    帧 {local}  {label}  yaw {yaw:.12g}° pitch {view.pitch_deg:.12g}° "
+              f"roll {view.roll_deg:.12g}° hFOV {view.h_fov_deg:.12g}°")
+
+
+def _display_yaw(yaw):
+    return yaw if -180 <= yaw <= 180 else (yaw + 180) % 360 - 180
+
+
 def _cmd_shots(args):
     from vibecut.editing import resolve_sequence
 
+    if args.keys and len(args.keys) > 1:
+        raise ValueError("--keys 只能指定一次，请每次查看一个镜头")
+    key_shot = args.keys[0] if args.keys else None
+    if key_shot is not None and args.job is None:
+        raise ValueError("查看机位时请先指定 shots 列出的版本编号")
     project = _load_project(args.project)
     # Job events are chronological, but the project stores sequences by
     # sorted ID. A saved version can outlive its last event.
@@ -582,6 +614,8 @@ def _cmd_shots(args):
         versions = sorted(project.sequences.items(), key=lambda item: recent.get(item[0], -1), reverse=True)
     else:
         versions = [resolve_sequence(project.sequences, args.job)]
+        if key_shot is not None and not 1 <= key_shot <= len(versions[0][1].clips):
+            raise ValueError(f"镜头编号须为 1 到 {len(versions[0][1].clips)} 的整数")
 
     for job_id, plan in versions:
         event = project.jobs[recent[job_id]] if job_id in recent else None
@@ -598,15 +632,19 @@ def _cmd_shots(args):
         for number, clip in enumerate(plan.clips, 1):
             stop = start + int(clip.duration_rel * plan.project_fps)
             camera = clip.path.evaluate(clip.cut_in_rel)
-            origin = "自动" if clip.path.camera.provenance == "derived" else "手动"
+            origin = "自动" if clip.path.camera.provenance == "derived" else "手动机位已锁定"
+            if clip.redirected_auto:
+                origin = "自动选段，手动机位已锁定"
             source = project.sources.get(clip.source_id)
             name = f"{Path(source.path).name!r} " if source else ""
             print(f"  {number}  输出帧 [{start}, {stop})  共 {stop - start} 帧  "
                   f"{_sequence_seconds(start / plan.project_fps)}–{_sequence_seconds(stop / plan.project_fps)}  "
                   f"原片 {name}{clip.source_id!r} "
                   f"[{clip.cut_in_rel}, {clip.cut_out_rel}) 秒  {origin}  "
-                  f"起始 yaw {camera.yaw_deg:g}° pitch {camera.pitch_deg:g}° "
+                  f"起始 yaw {_display_yaw(camera.yaw_deg):g}° pitch {camera.pitch_deg:g}° "
                   f"roll {camera.roll_deg:g}° hFOV {camera.h_fov_deg:g}°")
+            if key_shot == number:
+                _show_camera_keys(clip, plan.project_fps)
             start = stop
     return EXIT_OK
 
@@ -618,7 +656,8 @@ def _sequence_input(args, project):
         from vibecut.editing import recut_sequence, resolve_sequence
 
         _, original = resolve_sequence(project.sequences, args.job)
-        edited = recut_sequence(original, keep=args.keep, trims=args.trim)
+        edited = recut_sequence(original, keep=args.keep, trims=args.trim, views=args.view,
+                                keyframes=args.keyframe, move_keys=args.move_keyframe)
         summary = (
             f"重剪计划  {len(original.clips)} 段 → {len(edited.clips)} 段  "
             f"{_sequence_seconds(original.duration_rel)} → {_sequence_seconds(edited.duration_rel)}  "
@@ -696,9 +735,9 @@ def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
     from vibecut.render.static import PortraitRequest, StaticRenderConfig
 
     if not (args.preview or args.accept_derived) and any(
-        clip.path.camera.provenance == "derived" for clip in plan.clips
+        clip.selected_automatically for clip in plan.clips
     ):
-        raise ValueError("包含自动机位，请用 --preview 预览。确认后加 --accept-derived 输出成片")
+        raise ValueError("包含自动选段或自动机位，请用 --preview 预览。确认后加 --accept-derived 输出成片")
     plan.validate_sources(project.sources)
     job_id = jobs.new_job_id()
 
