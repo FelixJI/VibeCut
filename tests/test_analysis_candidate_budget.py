@@ -236,3 +236,29 @@ def test_confirmed_clear_picture_can_witness_another_cameras_old_time():
     assert clear <= _offered(result, obs)
     assert all(c in result for c in base if c.origin == "motion")
     assert _choose(result, obs, plan) == result
+
+
+@pytest.mark.parametrize("witness", ["moved", "acceptable", "poor"])
+def test_every_offered_endpoint_can_preserve_a_time_without_hiding_a_better_view(witness):
+    plan = plan_sampling(F(6), samples=12, verified_fps=F(4))
+    base = _motion_at(plan, {1, 11})
+    t = plan.times
+    clear = {(t[3], "eq+90")}
+    fair = {(t[5], "p+090L"), (t[9], "p-090L")}
+    if witness == "moved":
+        # To allow sample 9, the earlier shot switches camera. Its new
+        # two-image summary now witnesses both samples 5 and 6.
+        fair = {(t[5], "p+090L"), (t[5], "p-090L"), (t[6], "p-090L"), (t[9], "p+090L")}
+    elif witness == "acceptable":
+        clear.update(fair | {(t[6], "eq-90")})
+        fair = {(t[6], "p+090L")}
+    obs = _scene(plan, clear, fair)
+    # eq+90 can move to sample 3 once both its old samples 6 and 9
+    # appear on another camera, even if that image is not the best.
+    result = _choose(base, obs, plan)
+    offered = _offered(result, obs)
+    assert clear <= offered
+    assert (t[6], "p-090L" if witness == "moved" else "p+090L") in offered
+    assert all(c in result for c in base if c.origin == "motion")
+    assert _choose(result, obs, plan) == result
+    assert _choose(base, list(reversed(obs)), plan) == result
