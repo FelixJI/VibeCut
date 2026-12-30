@@ -30,7 +30,7 @@ import json
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 # Schema v2 (frozen with task #2):
 #   v1 fields + explicit stabilization provenance on MediaSource/NormalizedAsset
@@ -515,7 +515,8 @@ class JobEvent:
         )
 
 
-def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+def write_json_atomic(path: Path, payload: dict[str, Any], *,
+                      before_replace: Callable[[], None] | None = None) -> None:
     """Write JSON to a temp file in the same directory, then os.replace (atomic)."""
     import os
     import tempfile
@@ -528,6 +529,8 @@ def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
             json.dump(payload, fh, ensure_ascii=False, indent=1, sort_keys=True)
             fh.flush()
             os.fsync(fh.fileno())
+        if before_replace is not None:
+            before_replace()
         os.replace(tmp_name, path)
     except BaseException:
         try:

@@ -1,0 +1,85 @@
+"""Reconnect one registered panorama to an explicitly chosen copy."""
+
+from __future__ import annotations
+
+import os
+from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
+
+from vibecut.core.output_paths import location_key
+from vibecut.core.project import Project, ProjectError
+from vibecut.media.probe import ProbeCancelledError, stream_fingerprint
+
+
+def _check_location(project, source_id, target):
+    """Do not turn a proxy, another source or the project itself into an original."""
+    other = [project.path, project.lock_path]
+    other.extend(Path(s.path) for s in project.sources.values() if s.source_id != source_id)
+    other.extend(Path(a.path) for a in project.media_assets()
+                 if (a.kind, a.source_id, a.asset_id) != ("canonical", source_id, source_id))
+    info = target.stat()
+    key = location_key(target)
+    for path in other:
+        if location_key(path.absolute()) == key:
+            raise ProjectError(f"新位置已被工程或其他素材占用，请选择独立的原片副本  {path}")
+        try:
+            same = os.path.samestat(path.stat(), info)
+        except FileNotFoundError:
+            continue  # An unrelated source may be offline.
+        if same:
+            raise ProjectError(f"新位置与工程或其他素材指向同一个文件  {path}")
+
+
+def relink_source(project: Project, source_id: str, replacement: Path, *, cancel_event=None) -> bool:
+    """Check the existing ingest fingerprint once on a handle held through save."""
+    from vibecut.analysis.edge_inputs import EdgeInputs
+    from vibecut.analysis.errors import SourceUnavailableError
+
+    with project.exclusive_lock(timeout_s=0):
+        project.check_revision()
+        source = project.sources.get(source_id)
+        if source is None:
+            raise ValueError("原片编号不存在，请执行 relink PROJECT 查看完整编号")
+        if not replacement.is_file():
+            raise ProjectError(f"找不到可读取的原片文件  {replacement}")
+        target = replacement.resolve(strict=True)
+        if target.stat().st_size != source.size_bytes:
+            raise ProjectError("文件大小与登记原片不同，请选择未重新编码的完整副本")
+        _check_location(project, source_id, target)
+        with closing(EdgeInputs()) as inputs:
+            stream = inputs.rewind(target)
+            if stream_fingerprint(stream, cancel_event=cancel_event) != source.content_fingerprint:
+                raise ProjectError("文件内容与登记原片不符，请选择同一份原片的完整副本")
+
+            def verify():
+                project.check_revision()
+                if not target.is_file() or replacement.resolve(strict=True) != target:
+                    raise ProjectError("重连期间原片位置已变化，请重新选择")
+                _check_location(project, source_id, target)
+                try:
+                    inputs.verify()
+                except SourceUnavailableError as exc:
+                    raise ProjectError("重连期间原片已变化，请确认副本后重试") from exc
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ProbeCancelledError("已取消原片重连")
+
+            if source.path == str(target):
+                verify()
+                return False
+
+            old = project.assets
+            project.sources[source_id] = replace(source, path=str(target))
+            project.assets = [
+                replace(a, path=str(target))
+                if (a.kind, a.source_id, a.asset_id) == ("canonical", source_id, source_id) else a
+                for a in old
+            ]
+            try:
+                # A slow JSON write is still part of the validation window.
+                project.save(before_replace=verify)
+            except BaseException:
+                project.sources[source_id] = source
+                project.assets = old
+                raise
+    return True

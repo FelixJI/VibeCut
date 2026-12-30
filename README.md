@@ -40,6 +40,19 @@ uv run vibecut shots ./trip
 uv run vibecut render-sequence ./trip draft.analysis.json final.mp4 --from-analysis --aspect 9:16 --accept-derived
 ```
 
+## 原片改名或换盘后继续剪
+
+```bash
+# 查看登记的原片位置和完整编号
+uv run vibecut relink ./trip
+# 用上一步的原片编号和新文件位置替换示例
+uv run vibecut relink ./trip v1:0123456789abcdef "./新目录/全景 副本.mp4"
+```
+
+重连会读取完整文件核对内容，只修改指定原片在工程里的位置。旧路径仍在时也可以使用。重复指定同一位置会重新核对，无需再次保存。文件清单只显示路径是否存在。X6 工程请指定登记的全景母版副本，原始相机文件、代理和重新编码的影片都不能代替它。
+
+重连成功后可直接用已有版本离线重剪或换画幅，原片、代理、分析和镜头历史保持原样。自动机位仍需预览确认。旧盘暂时离线时，其他素材需要分别重连。
+
 ## 分步分析与导出横竖短片
 
 先启动一个本地视觉模型服务。下例使用默认回环地址和模型，其他兼容服务请给 `analyze` 传入 `--endpoint` 与 `--model`。先登记同一份标准全景原片。已有工程和素材时可跳过前两步。

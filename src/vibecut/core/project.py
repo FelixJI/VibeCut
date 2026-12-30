@@ -27,7 +27,7 @@ from copy import deepcopy
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from vibecut.core.contracts import (
     CONTRACT_VERSION,
@@ -251,7 +251,7 @@ class Project:
 
     # -- mutation & save ---------------------------------------------------
 
-    def save(self) -> int:
+    def save(self, *, before_replace: Callable[[], None] | None = None) -> int:
         """Atomically persist the project, guarding against stale revisions.
 
         Recheck the project ID, schema and revision under the write lock.
@@ -262,7 +262,10 @@ class Project:
             payload = self.to_payload()
             new_revision = self._loaded_revision + 1
             payload["revision"] = new_revision
-            write_json_atomic(self.path, payload)
+            if before_replace is None:
+                write_json_atomic(self.path, payload)
+            else:
+                write_json_atomic(self.path, payload, before_replace=before_replace)
             self.revision = new_revision
             self._loaded_revision = new_revision
             self._on_disk_id = self.project_id
@@ -285,6 +288,18 @@ class Project:
 
     # -- domain helpers ----------------------------------------------------
 
+    def media_assets(self) -> Iterator[NormalizedAsset]:
+        """Resolve older project-local proxy paths without rewriting saved records."""
+        for asset in self.assets:
+            saved = Path(asset.path)
+            # Older cache hits recorded e.g. trip/.vibecut-cache/name.bin.
+            # Keep that exact generation in this project's cache. Never search
+            # the caller's directory or rewrite a legacy record on unrelated saves.
+            if asset.kind == "proxy" and not saved.is_absolute() and saved.parent.name == ".vibecut-cache":
+                path = self.path.absolute().parent / ".vibecut-cache" / saved.name
+                asset = replace(asset, path=str(path))
+            yield asset
+
     def check_source_content(self, source: MediaSource) -> None:
         """A changed file cannot become a new source by using a second name."""
         path = Path(source.path).resolve()
@@ -305,7 +320,10 @@ class Project:
             old, new = Path(existing.path).resolve(), Path(source.path).resolve()
             if old != new:
                 if location_key(old) != location_key(new) or not _same_file(old, new):
-                    raise ProjectError("source relocation is unsupported; use the ingested path or a new project")
+                    raise ProjectError(
+                        f"source relocation requires explicit confirmation。原片已移动时，请使用 "
+                        f"relink PROJECT {source.source_id} NEW_FILE，或用原路径重新登记"
+                    )
                 source = replace(source, path=existing.path)
             if source.stabilization_provenance == "none":
                 source = replace(source, stabilization_provenance=existing.stabilization_provenance)

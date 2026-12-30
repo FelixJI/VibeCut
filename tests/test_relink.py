@@ -1,0 +1,146 @@
+"""Explicitly reconnect a byte-identical panorama, preserving the saved timeline."""
+
+import os
+import threading
+from dataclasses import replace
+from fractions import Fraction
+from pathlib import Path
+
+import pytest
+from test_autocut import run
+from test_contracts import make_source
+
+from vibecut import cli
+from vibecut.core.contracts import CONTRACT_VERSION, NormalizedAsset, TimeMap
+from vibecut.core.project import Project, ProjectError, StaleRevisionError
+from vibecut.media.probe import ProbeCancelledError, content_fingerprint
+
+
+def _register(project, path, data):
+    path.write_bytes(data)
+    fingerprint = content_fingerprint(path)
+    source = replace(make_source(), path=str(path), size_bytes=len(data),
+                     source_id="v1:" + fingerprint[:16], content_fingerprint=fingerprint,
+                     stabilization_provenance="insta360-flowstate")
+    project.add_source(source)
+    return source
+
+
+@pytest.fixture
+def records(tmp_path):
+    project = Project.create(tmp_path / "剪辑")
+    source = _register(project, tmp_path / "master.mp4", b"master")
+    other = _register(project, tmp_path / "other.mp4", b"second")
+    proxy = project.path.parent / ".vibecut-cache" / "proxy.bin"
+    proxy.parent.mkdir(parents=True)
+    proxy.write_bytes(b"master")  # even matching content is reserved
+    master = NormalizedAsset(CONTRACT_VERSION, source.source_id, "canonical", source.source_id,
+                             source.path, TimeMap(Fraction(0), source.video.fps), source.color,
+                             source.stabilization_provenance)
+    project.assets.extend((master, replace(master, asset_id="proxy", kind="proxy",
+                                           path=str(Path("剪辑") / ".vibecut-cache" / proxy.name))))
+    project.save()
+    target = tmp_path / "备份 改名.mp4"
+    target.write_bytes(b"master")
+    return project, source, other, target, proxy
+
+
+def test_reconnect_only_the_requested_original_and_its_canonical_record(records, monkeypatch, capsys):
+    project, source, other, target, _ = records
+    monkeypatch.setattr(cli, "_resolve_tools", lambda: pytest.fail("no media tools required"))
+    Path(source.path).unlink()
+    assert run("relink", project.path.parent) == 0
+    report = capsys.readouterr().out
+    assert source.source_id in report and other.source_id in report and "缺失" in report
+    assert run("relink", project.path, source.source_id, target) == 0
+    new = Project.load(project.path)
+    assert new.revision == project.revision + 1
+    assert new.sources == {source.source_id: replace(source, path=str(target.resolve())), other.source_id: other}
+    assert new.assets == [replace(project.assets[0], path=str(target.resolve())), project.assets[1]]
+    before = project.path.read_bytes()
+    assert run("relink", project.path, source.source_id, target) == 0
+    assert project.path.read_bytes() == before and target.read_bytes() == b"master"
+
+
+def test_missing_changed_or_reserved_replacement_never_rewrites_the_project(records, tmp_path):
+    project, source, other, target, proxy = records
+    before = project.path.read_bytes()
+    alias = tmp_path / "alias.mp4"
+    os.link(proxy, alias)
+    for path in (tmp_path / "missing", tmp_path, proxy, alias, project.path, project.lock_path):
+        assert run("relink", project.path, source.source_id, path) == 5
+    Path(other.path).write_bytes(b"master")
+    assert run("relink", project.path, source.source_id, other.path) == 5
+    for data in (b"MASTER", b"maste"):
+        target.write_bytes(data)
+        assert run("relink", project.path, source.source_id, target) == 5
+        assert target.read_bytes() == data
+    assert run("relink", project.path, "unknown", target) == 2
+    assert run("relink", project.path, source.source_id) == 2
+    assert project.path.read_bytes() == before
+
+
+def test_lock_and_stale_revision_are_checked_before_reading_media(records, monkeypatch):
+    from vibecut.media.relink import relink_source
+
+    project, source, _, target, _ = records
+    other = Project.load(project.path)
+    with other.exclusive_lock():
+        assert run("relink", project.path, source.source_id, target) == 5
+        other.save()
+    target.unlink()
+    before = project.path.read_bytes()
+    with pytest.raises(StaleRevisionError):
+        relink_source(project, source.source_id, target)
+    assert project.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("fault", ["cancel", "full", "replace", "other-project"])
+def test_recheck_the_open_original_at_publication(records, fault, monkeypatch):
+    from vibecut.media.relink import relink_source
+
+    project, source, _, target, _ = records
+    event = threading.Event()
+    before = project.path.read_bytes()
+    saved = project.to_payload()
+    fsync = os.fsync
+    attempted = []
+
+    def during_save(fd):
+        fsync(fd)
+        attempted.append(True)
+        if fault == "cancel":
+            event.set()
+        elif fault == "full":
+            raise OSError("disk full")
+        elif fault == "other-project":
+            import json
+
+            payload = json.loads(before)
+            payload["project_id"] = "replaced"
+            project.path.write_text(json.dumps(payload), encoding="utf-8")
+        elif os.name == "nt":
+            with pytest.raises(PermissionError):
+                target.write_bytes(b"MASTER")
+        else:
+            # Same content under another name can be replaced after the read.
+            replacement = target.with_suffix(".other")
+            replacement.write_bytes(b"MASTER")
+            replacement.replace(target)
+
+    monkeypatch.setattr(os, "fsync", during_save)
+    if fault == "replace" and os.name == "nt":
+        assert relink_source(project, source.source_id, target, cancel_event=event)
+        assert target.read_bytes() == b"master"
+        target.write_bytes(b"MASTER")  # no lingering hold after publication
+    else:
+        errors = {"cancel": ProbeCancelledError, "full": OSError, "replace": ProjectError,
+                  "other-project": StaleRevisionError}
+        with pytest.raises(errors[fault]):
+            relink_source(project, source.source_id, target, cancel_event=event)
+        assert project.to_payload() == saved
+        if fault == "other-project":
+            assert Project.load(project.path).project_id == "replaced"
+        else:
+            assert project.path.read_bytes() == before
+    assert attempted == [True] and not list(project.path.parent.glob("*.tmp-*"))
