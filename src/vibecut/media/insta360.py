@@ -20,7 +20,7 @@ from vibecut.core.proc import run_bounded
 from vibecut.media.probe import (
     ArtifactValidationError, InvalidMediaError, MissingColorInfoError, ProbeCancelledError, ProbeError,
     ProbeIncompleteError, ProbeTimeoutError, UnsupportedSourceError,
-    _check_color, _ffprobe_json, _verify_cfr, _video_packet_pts, content_fingerprint, probe_source,
+    _check_color, _ffprobe_json, _stream_list, _verify_cfr, _video_packet_pts, content_fingerprint, probe_source,
     reports_invalid_media,
 )
 from vibecut.media.proxy import estimate_proxy_bytes, proxy_is_cached
@@ -88,10 +88,10 @@ def _sdk_files(executable, model_root):
 def _raw_input(path, tools, remaining, cancel_event):
     data = _ffprobe_json(tools, path, ["-show_format", "-show_streams"],
                          timeout_s=remaining(), cancel_event=cancel_event)
-    streams = data.get("streams", ())
+    streams = _stream_list(data)
     videos = [s for s in streams if s.get("codec_type") == "video"
               and not s.get("disposition", {}).get("attached_pic")]
-    if len(videos) != 2 or not {"mp4", "mov"}.intersection(data.get("format", {}).get("format_name", "").split(",")):
+    if len(videos) != 2 or not {"mp4", "mov"}.intersection(data["format"]["format_name"].split(",")):
         raise X6ImportError("X6 INSV requires one container with two displayable video tracks")
     lenses = []
     for stream in videos:

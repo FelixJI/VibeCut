@@ -239,6 +239,41 @@ def test_30000_over_1001_roundtrip(tools, tmp_path):
 
 
 @requires_ffmpeg
+@pytest.mark.parametrize("field,bad", [
+    ("index", 0), ("index", -1), ("index", 2), ("channels", 0), ("channels", True),
+    ("sample_rate", "0"), ("time_base", "0/1"), ("time_base", "1/0"), ("start_pts", "unknown"),
+])
+def test_invalid_audio_report_cannot_register_an_unusable_source(tools, tmp_path, monkeypatch, field, bad):
+    from vibecut.cli import EXIT_RENDER, main
+    from vibecut.core.project import Project
+    from vibecut.media import probe
+
+    video = make_luma_step_video(tools, tmp_path / "v.mp4", width=320, height=160,
+                                 fps=Fraction(10), frames=10, step_frame=4)
+    audio = make_tone_audio(tools, tmp_path / "a.m4a", seconds=1, onset_s=0.25)
+    src = mux_av(tools, video, audio, tmp_path / "av.mp4", audio_offset_s=0)
+    doc = Project.create(tmp_path / "edit", fps=Fraction(10))
+    with doc.exclusive_lock():
+        doc.save()
+    saved = doc.path.read_bytes()
+    read = probe._ffprobe_json
+    seen = []
+
+    def incomplete(tools, path, args, **kwargs):
+        result = read(tools, path, args, **kwargs)
+        if path == src and "-show_format" in args:
+            track, = [s for s in result["streams"] if s["codec_type"] == "audio"]
+            track[field] = bad
+            seen.append(field)
+        return result
+
+    monkeypatch.setattr(probe, "_ffprobe_json", incomplete)
+    assert main(["add-source", str(doc.path), str(src), "--projection", "equirect", "--make-proxy"]) == EXIT_RENDER
+    assert seen == [field] and doc.path.read_bytes() == saved
+    assert not list(doc.path.parent.rglob("*.bin"))
+
+
+@requires_ffmpeg
 def test_audio_video_offset_and_sync(tools, tmp_path):
     """Audio starting 0.25s after video, both marked at abs t=1/3s: the export
     must keep them aligned within 80ms on the shared absolute timeline.

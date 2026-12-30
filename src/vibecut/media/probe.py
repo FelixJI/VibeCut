@@ -408,7 +408,38 @@ def _stream_list(probe: dict, *, video_only: bool = False) -> list[dict]:
     if any(not isinstance(s, dict) or not isinstance(s.get("codec_type"), str)
            or _missing_field(s["codec_type"]) for s in streams):
         raise ProbeIncompleteError("cannot verify stream types。未能读全轨道类型，请重试")
+    # ffprobe numbers the complete stream list from 0. A filtered probe
+    # keeps the original indices, so gaps there are legitimate.
+    indices = [s.get("index") for s in streams]
+    if (any(type(i) is not int or i < 0 for i in indices) or len(set(indices)) != len(indices)
+            or (not video_only and max(indices) >= count)):
+        raise ProbeIncompleteError("invalid stream indices。轨道编号不完整或重复，请重试")
+    if not video_only and (not isinstance(fmt.get("format_name"), str) or _missing_field(fmt["format_name"])):
+        raise ProbeIncompleteError("incomplete source metadata。未能读全容器和轨道清单，请检查探测工具后重试")
     return streams
+
+
+def _audio_stream(track: dict) -> AudioStream:
+    """Require a usable clock and channel layout before saving a primary track."""
+    error = "incomplete audio metadata。未能读全音频轨道信息，请重试"
+
+    def integer(field: str) -> int:
+        value = track.get(field)
+        if type(value) is int or (isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value)):
+            return int(value)
+        raise ProbeIncompleteError(error)
+
+    try:
+        base = parse_frac(track.get("time_base"), name="audio time_base")
+        channels, rate = integer("channels"), integer("sample_rate")
+        start = None if track.get("start_pts") in (None, "N/A") else integer("start_pts")
+    except (ValueError, OverflowError) as exc:
+        raise ProbeIncompleteError(error) from exc
+    codec = track.get("codec_name")
+    if not isinstance(codec, str) or _missing_field(codec) or base <= 0 or channels <= 0 or rate <= 0:
+        raise ProbeIncompleteError(error)
+    return AudioStream(index=track["index"], codec=codec, channels=channels, sample_rate=rate,
+                       start_pts=start, time_base=base)
 
 
 def _check_color(vs: dict[str, Any]) -> ColorContract:
@@ -491,8 +522,6 @@ def probe_source(
                           timeout_s=remaining(), cancel_event=cancel_event)
     streams = _stream_list(probe)
     fmt = probe["format"]
-    if not isinstance(fmt.get("format_name"), str) or _missing_field(fmt["format_name"]):
-        raise ProbeIncompleteError("incomplete source metadata。未能读全容器和轨道清单，请检查探测工具后重试")
     container = str(fmt["format_name"])
     if not any(c in container for c in ("mp4", "mov")):
         raise UnsupportedSourceError(f"container {container!r} is not supported (need MP4/MOV)")
@@ -504,7 +533,6 @@ def probe_source(
         raise UnsupportedSourceError("multiple displayable video streams are not supported")
     vs = video_streams[0]
     if (any(_missing_field(vs.get(k)) for k in ("codec_name", "time_base"))
-            or type(vs.get("index")) is not int
             or any(type(vs.get(dim)) is not int or vs[dim] <= 0 for dim in ("width", "height"))):
         raise ProbeIncompleteError("incomplete video metadata。未能读全视频轨道信息，请重试")
     codec = str(vs["codec_name"])
@@ -560,21 +588,9 @@ def probe_source(
     for s in streams:
         if s.get("codec_type") != "audio":
             continue
-        if (type(s.get("index")) is not int or any(
-            _missing_field(s.get(k)) for k in ("codec_name", "time_base", "channels", "sample_rate")
-        )):
-            raise ProbeIncompleteError("incomplete audio metadata。未能读全音频轨道信息，请重试")
-        acodec = str(s["codec_name"])
-        if not acodec.startswith(_ALLOWED_AUDIO_CODECS_PREFIX):
-            raise UnsupportedSourceError(f"audio codec {acodec!r} cannot be cut precisely on the shared timeline")
-        audio = AudioStream(
-            index=int(s["index"]),
-            codec=acodec,
-            channels=int(s["channels"]),
-            sample_rate=int(s["sample_rate"]),
-            start_pts=int(s["start_pts"]) if s.get("start_pts") not in (None, "N/A") else None,
-            time_base=parse_frac(s["time_base"], name="audio time_base"),
-        )
+        audio = _audio_stream(s)
+        if not audio.codec.startswith(_ALLOWED_AUDIO_CODECS_PREFIX):
+            raise UnsupportedSourceError(f"audio codec {audio.codec!r} cannot be cut precisely on the shared timeline")
         break
 
     video = VideoStream(
@@ -704,6 +720,8 @@ def _check_coded_window(stream: dict[str, Any], frames: list[dict[str, Any]], *,
         # AVC map units are 16x16 or 16x32. HEVC coding trees are square
         # with sides 16, 32 or 64. Only the middle case needs an SPS.
         codec = stream.get("codec_name")
+        if not isinstance(codec, str) or _missing_field(codec):
+            raise ProbeIncompleteError("missing codec for padding check。无法判断编码补齐，请重试")
         if not ((codec == "h264" and fits(16, 32)) or (codec == "hevc" and fits(64, 64))):
             raise UnsupportedSourceError(message)
         index = stream.get("index")
@@ -734,6 +752,8 @@ def _display_axes(stream: dict[str, Any]) -> tuple[int, int] | None:
     # Without a declared pixel aspect ratio the existing 2:1 contract
     # treats pixels as square. An explicit stretch changes that geometry.
     sar = stream.get("sample_aspect_ratio")
+    if sar not in (None, "N/A") and _missing_field(sar):
+        raise ProbeIncompleteError("incomplete pixel aspect ratio。无法确认像素比例，请重试")
     if sar not in (None, "N/A", "0:1", "1:1"):
         raise UnsupportedSourceError(
             f"unsupported display geometry: need square pixels, got {sar!r}。请使用方形像素的画面"
@@ -750,7 +770,7 @@ def _display_axes(stream: dict[str, Any]) -> tuple[int, int] | None:
         # An empty record can be a display matrix with all its requested
         # fields missing, not evidence that the frame has no transform.
         kind = side.get("side_data_type") if isinstance(side, dict) else None
-        if not isinstance(kind, str) or not kind.strip():
+        if not isinstance(kind, str) or _missing_field(kind):
             raise ProbeIncompleteError(incomplete_side)
         if kind == "Frame Cropping" or any(key in side for key in _CROP_FIELDS):
             if any(type(side.get(key)) is not int for key in _CROP_FIELDS):
@@ -871,7 +891,8 @@ def probe_display_transform(path: Path, tools: FFmpegTools, index: int, *, timeo
                          f":stream_side_data={_DISPLAY_SIDE_FIELDS}:{_FRAME_ENTRIES}",
     ], timeout_s=timeout_s, cancel_event=cancel_event)
     streams = report.get("streams", [])
-    if len(streams) != 1 or streams[0].get("index") != index or streams[0].get("codec_type") != "video":
+    if (not isinstance(streams, list) or len(streams) != 1 or not isinstance(streams[0], dict)
+            or streams[0].get("index") != index or streams[0].get("codec_type") != "video"):
         raise ProbeIncompleteError("cannot verify video display transform。未读全视频轨道的显示信息，请检查探测工具后重试")
     axes = _display_axes(streams[0])
     frames = report.get("frames", [])

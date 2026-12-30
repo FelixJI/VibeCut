@@ -58,15 +58,35 @@ def test_sdk_terminal_requires_positive_evidence_and_error_wins(failure):
         insta360._sdk_report(lines, direction_lock=request_direction, source_bits=10, width=320)
 
 
-def test_raw_lenses_require_identical_verified_display_pts(monkeypatch):
-    def video(index):
-        return {
-            "index": index, "codec_type": "video", "codec_name": "hevc", "width": 320, "height": 320,
-            "time_base": "1/1000", "avg_frame_rate": "25", "start_pts": 40, "pix_fmt": "yuv420p10le",
-            "color_primaries": "bt709", "color_transfer": "bt709", "color_space": "bt709", "color_range": "tv",
-        }
+def _lens(index):
+    return {
+        "index": index, "codec_type": "video", "codec_name": "hevc", "width": 320, "height": 320,
+        "time_base": "1/1000", "avg_frame_rate": "25", "start_pts": 40, "pix_fmt": "yuv420p10le",
+        "color_primaries": "bt709", "color_transfer": "bt709", "color_space": "bt709", "color_range": "tv",
+    }
 
-    spec = {"format": {"format_name": "mov,mp4"}, "streams": [video(0), video(1)]}
+
+@pytest.mark.parametrize("fault", ["count", "absent", "unknown", "duplicate"])
+def test_x6_raw_input_requires_complete_track_inventory(monkeypatch, fault):
+    tracks = [_lens(0), _lens(1), {"index": 2, "codec_type": "audio", "time_base": "1/1000",
+                                  "start_pts": 40, "duration_ts": 120}]
+    report = {"format": {"format_name": "mov,mp4", "nb_streams": 3}, "streams": tracks}
+    if fault == "count":
+        report["format"]["nb_streams"] = 4
+    elif fault == "absent":
+        tracks.pop()
+    elif fault == "unknown":
+        tracks[-1]["codec_type"] = "unknown"
+    else:
+        tracks[1]["index"] = 0
+    monkeypatch.setattr(insta360, "_ffprobe_json", lambda *args, **kwargs: report)
+    monkeypatch.setattr(insta360, "_video_packet_pts", lambda *args, **kwargs: [40, 80, 120])
+    with pytest.raises(probe.ProbeIncompleteError):
+        insta360._raw_input(Path("synthetic.insv"), None, lambda: 2, None)
+
+
+def test_raw_lenses_require_identical_verified_display_pts(monkeypatch):
+    spec = {"format": {"format_name": "mov,mp4", "nb_streams": 2}, "streams": [_lens(0), _lens(1)]}
     grids = {0: [40, 80, 120], 1: [40, 80, 120]}
     monkeypatch.setattr(insta360, "_ffprobe_json", lambda *args, **kwargs: spec)
     monkeypatch.setattr(insta360, "_video_packet_pts", lambda tools, path, track, **kwargs: grids[track])
