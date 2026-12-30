@@ -54,6 +54,7 @@ class Shots(QWidget):
         self.head.setPrefix("头 ")
         self.tail.setPrefix("尾 ")
         self.yaw, self.pitch, self.fov = _degrees(-180, 180), _degrees(-90, 90), _degrees(1, 179)
+        self.fov.setValue(90)
         form = QFormLayout()
         form.addRow("裁去", _row(self.head, self.tail))
         form.addRow("水平角", self.yaw)
