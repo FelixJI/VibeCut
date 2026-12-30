@@ -1,0 +1,145 @@
+"""A named subject must be visible in the image being offered to selection."""
+
+from dataclasses import replace
+from fractions import Fraction as F
+
+import pytest
+
+from vibecut.analysis.candidates import candidate_observations
+from vibecut.analysis.focus import parse_focus
+from vibecut.analysis.plan import CandidateWindow, Observation
+from vibecut.analysis.sampling import plan_sampling
+from vibecut.analysis.subjects import subject_evidence
+from vibecut.analysis.subject_views import subject_candidates
+
+
+def picture(key, *subjects, scene="清晰", quality="good", at=F(1), view=None):
+    return Observation(key, at, view or key, subjects, scene, quality, "static", "absent")
+
+
+@pytest.mark.parametrize("request_text, expected", [
+    ("只保留海面上的帆船", "abc"),
+    ("只要海面上银色的帆船", "ac"),
+    ("找海面上的绿色帆船", ""),
+    ("要帆船不要灯塔", "ab"),
+    ("别拍灯塔只保留帆船", "ab"),
+    ("只留帆船，灯塔也去掉", "ab"),
+    ("帆船和灯塔同框", "c"),
+    ("同时拍到灯塔与帆船", "c"),
+    ("找帆船和灯塔一同入镜的片段", "c"),
+    ("请保留帆船和纸鸢，必须同框", ""),
+    ("优先拍风景", ""),
+    ("不要帆船", ""),
+])
+def test_subject_evidence_is_local_and_independent_of_observation_order(request_text, expected):
+    rows = [
+        picture("a", "银色帆船", "海面"),
+        picture("b", "蓝色帆船"),
+        picture("c", "银色帆船", "灯塔"),
+        picture("d", "灯塔"),
+        picture("e", "灯塔", "帆船局部"),
+        picture("f", "银色帆船", quality="acceptable"),
+        picture("g", "海面", scene="中央银色帆船"),
+    ]
+    focus = parse_focus(request_text)
+    evidence = subject_evidence(focus, rows)
+    assert set(evidence) == set(expected)
+    assert evidence == subject_evidence(focus, rows[::-1])
+    assert not subject_evidence(parse_focus(request_text, priority="person"), rows)
+
+
+def test_only_confirmed_detail_can_support_a_short_name_and_partial_views_still_count_as_exclusions():
+    rows = [
+        picture("front", "紫色水上飞机带白标志", scene="中央紫色水上飞机，远处雪山"),
+        picture("back", "紫色水上飞机", scene="中央雪山，远处紫色水上飞机"),
+        picture("missing", "紫色水上飞机", scene="未见水上飞机"),
+        picture("uncertain", "紫色水上飞机带白标志", scene="晴朗"),
+        picture("clear", "雪山"),
+        picture("edge", "雪山", "紫色水上飞机局部"),
+        picture("different", "雪山", "银色水上飞机"),
+    ]
+
+    def offered(text):
+        return set(subject_evidence(parse_focus(text), rows))
+
+    assert offered("找紫色水上飞机") == {"front"}
+    assert not offered("只要飞机")
+    assert offered("保留雪山，避开水上飞机") == {"clear"}
+    assert offered("保留雪山，不要紫色水上飞机") == {"clear", "different"}
+    assert not offered("保留水上飞机和雪山同框，排除银色水上飞机")
+
+
+def test_separate_views_or_an_absent_label_cannot_establish_cooccurrence():
+    rows = [picture("left", "木屋"), picture("right", "瀑布"),
+            picture("false", "瀑布", "木屋", scene="有瀑布，未见木屋")]
+    assert not subject_evidence(parse_focus("同一画面中要有木屋和瀑布"), rows)
+
+
+def crowded():
+    plan = plan_sampling(F(24), samples=3, verified_fps=F(5))
+    x, y, z = plan.times
+    a, b = [view.view_id for view in plan.views[:2]]
+    rows = [
+        picture("old", "山脊", view=a, at=x),
+        picture("same-time", "山坡", view=b, at=x),
+        picture("middle", "湖面", view=b, at=y),
+        picture("end", "草原", view=b, at=z),
+        picture("target", "橘色纸鸢", view=a, at=y),
+        picture("also", "橘色纸鸢", view=a, at=z),
+    ]
+    windows = tuple(CandidateWindow(f"c{i:04d}", "tour", o.time_rel - 2, o.time_rel + 2,
+                                    o.view_id, "coverage", 0.3) for i, o in enumerate(rows[:4], 1))
+    return plan, rows, windows
+
+
+def choose(plan, rows, base, slots=0, original=None):
+    focus = parse_focus("剪出12秒，找纸鸢")
+    return subject_candidates(
+        base, rows, plan, focus, subject_evidence(focus, rows),
+        original_candidates=base if original is None else original,
+        max_candidates=len(base) + slots, verified_fps=F(5), min_take_s=F(1),
+    )
+
+
+def test_move_a_redundant_view_without_losing_a_direction_or_sample_time():
+    plan, rows, base = crowded()
+    result = choose(plan, rows, base)
+    assert result == choose(plan, rows[::-1], base)
+    assert len(result) == 4 and len({c.candidate_id for c in result}) == 4
+    assert result[:3] == base[1:] and result[3].candidate_id == "c0005"
+    assert {c.view_id for c in result} == {c.view_id for c in base}
+    index = {(o.view_id, o.time_rel): o for o in rows}
+    assert {o.time_rel for c in result for o in candidate_observations(c, index)} == set(plan.times)
+    assert candidate_observations(result[-1], index) == [rows[-2]]
+    more = choose(plan, rows, base, slots=2)
+    assert more[:4] == base
+    assert [candidate_observations(c, index) for c in more[4:]] == [[rows[-2]], [rows[-1]]]
+
+
+@pytest.mark.parametrize("bound", ["action", "person", "only-time", "other-source", "covered-action", "quality"])
+def test_no_trade_when_evidence_or_source_would_be_lost(bound):
+    plan, rows, base = crowded()
+    original = base
+    if bound == "action":
+        rows[0] = replace(rows[0], motion_hint="strong")
+    if bound == "person":
+        rows[0] = replace(rows[0], person_framing="primary")
+    if bound == "only-time":
+        rows.pop(1)
+    if bound == "other-source":
+        base = (replace(base[0], source_id="other"), *base[1:])
+    if bound == "covered-action":
+        original += (replace(base[0], candidate_id="c0007", origin="motion"),)
+    if bound == "quality":
+        rows[-2:] = [replace(o, quality="poor") for o in rows[-2:]]
+    assert choose(plan, rows, base, original=original) == base
+
+
+def test_replacing_a_redundant_action_keeps_its_original_witness_and_protects_its_cover():
+    plan, rows, base = crowded()
+    base += (replace(base[0], candidate_id="c0005", origin="motion"),)
+    # Only the duplicate motion slot can move. Its covering camera must stay.
+    targets = [replace(o, view_id=plan.views[-1].view_id) for o in rows[-2:]]
+    result = choose(plan, rows[:-2] + targets, base)
+    assert result[:4] == base[:4] and result[4].candidate_id == "c0006"
+    assert result[4].view_id == targets[0].view_id
