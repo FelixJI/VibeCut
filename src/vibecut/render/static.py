@@ -1,8 +1,8 @@
 """Static export: monocular equirectangular SDR MP4 -> fixed-view flat MP4.
 
 Pipeline order (invariant - never reordered):
-  1. verify tools + source fingerprint BEFORE rendering (source is read-only);
-  2. reject output collisions (never overwrite source or existing outputs);
+  1. check the output location and reject collisions with reserved paths;
+  2. verify source fingerprints and recheck the destination before rendering;
   3. write artifact to a temp file in the OUTPUT directory;
   4. run ffmpeg via bounded process management and wait for the real exit;
   5. probe-validate the temp artifact (contract assertions);
@@ -391,7 +391,7 @@ def render_static(
     if not dynamic and plan.camera.provenance != "user":
         return _fail(ExportError("static render requires explicit manual ('user') camera locks"))
 
-    # Reserve even inactive media before reading a potentially long source.
+    # 1. Reserve even inactive media before reading a potentially long source.
     # All numbered attempts stay in this same directory under the project lock.
     try:
         out_path = Path(out_path)
@@ -429,7 +429,7 @@ def render_static(
     def _source_unchanged(item):
         return content_fingerprint(Path(item.path), cancel_event=cancel_event) == item.content_fingerprint
 
-    # 1. source immutability (pre) - also the anchor for cache identity
+    # 2. Source immutability (pre) also anchors cache identity.
     try:
         for item in sources.values():
             if not _source_unchanged(item):
@@ -464,7 +464,7 @@ def render_static(
     if on_ready is not None:
         on_ready()
 
-    # 2. build argv; temp file in the OUTPUT directory (same volume -> atomic).
+    # Build argv with a temp file in the OUTPUT directory (same volume -> atomic).
     # The temp name carries the FULL job_id (uuid) and is exclusively ours:
     # we never delete or overwrite a path we did not create ourselves.
     tmp_out = out_path.with_name(f".{temporary_label(out_path)}.tmp-{job_id}.partial")
