@@ -35,9 +35,9 @@ uv run vibecut autocut ./trip panorama.mp4 draft.mp4 --projection equirect --foc
 ```bash
 # 用同一选片制作横版预览
 uv run vibecut render-sequence ./trip draft.analysis.json wide.mp4 --from-analysis --preview
-# 查看已保存版本。看过竖版预览、确认自动取景后再导出成片
+# 查找竖版预览的版本号。确认机位后，把下方示例编号换成该版本号再导出
 uv run vibecut shots ./trip
-uv run vibecut render-sequence ./trip draft.analysis.json final.mp4 --from-analysis --aspect 9:16 --accept-derived
+uv run vibecut recut ./trip 8d46f21a final.mp4 --accept-derived
 ```
 
 ## 分步分析与导出横竖短片
@@ -54,9 +54,31 @@ uv run vibecut render-sequence ./rough draft.json tall.mp4 --from-analysis --asp
 uv run vibecut render-sequence ./rough draft.json final.mp4 --from-analysis --aspect 9:16 --accept-derived
 ```
 
-只分析一次。保存好原片、工程和分析文件，关闭模型后也能换画幅和重渲染。默认横版 16:9，预览 640×360，成片 1920×1080。竖版 9:16 交换宽高，保留视角中心，左右会更窄，建议分别预览。每段固定在分析图像的视图中心，段间直接切镜，移动主体可能离开画面。存在源音轨时按相同时间窗口保留声音。
+只分析一次。保存好原片、工程和分析文件，关闭模型后也能换画幅和重渲染。默认横版 16:9，预览 640×360，成片 1920×1080。竖版 9:16 交换宽高。每段用一个固定机位，段间直接切镜。原片有音轨时保留相同时间窗口的声音。
 
 分析文件可使用 `autocut` 保存的记录或标准 `analyze --out`（v2）。工程必须登记对应原片，单独运行 `analyze` 不会登记素材。每段只取原区间内的源画面，按工程帧率生成完整帧。为保留选片依据画面，必要时会向内调整切点，两端各最多移动一个输出帧。若无法保留证据，或第一张可用画面距离所选入点超过一个输出帧，命令会在保存前拒绝。可在同一条命令后加 `--source-fps`，按已登记原片的帧率重试。无需重新分析，不改变工程的默认帧率。预览和成片请使用相同的帧率选项。命令会显示实际时长和目标差额。`short` 表示选中的素材不够长，`partial` 表示分析不完整。有有效镜头和对应证据时可以先预览，不循环补时。空计划、异常结果、定制采样及证据不匹配的文件不能渲染。新序列独立保存，保留已有手动编辑。普通序列 JSON 仍使用自身的画幅和帧率，不带 `--from-analysis`、`--aspect` 或 `--source-fps`。
+
+### 竖版里看不到横版的主体
+
+先检查竖版预览。横版两侧的景物在竖版中可能被裁掉。用同一份选片换个构图，无需再次推理，也不会修改原版本。
+
+```bash
+# 侧边有持续运动时，尝试给运动方向留白
+uv run vibecut render-sequence ./rough draft.json motion.mp4 --from-analysis --aspect 9:16 --portrait-framing motion --preview
+# 使用预览输出的版本号替换示例编号，确认后直接沿用该版机位
+uv run vibecut recut ./rough 8d46f21a confirmed.mp4 --accept-derived
+```
+
+`autocut` 和 `render-sequence --from-analysis` 新建 9:16 草稿时可选以下 `--portrait-framing` 设置。切换为横版时去掉该选项。
+
+| 设置 | 如何取景 |
+| --- | --- |
+| `auto`（默认） | 保留原中心。只有预览和成片尺寸的原竖版在整段都没有可见细节，且侧边有一个持续、位置稳定的区域时，才转向该区域。 |
+| `center` | 固定在原视图中心，复用旧版竖屏裁切。希望跳过本地构图检测时用这个选项。 |
+| `wide` | 保留所选横版的水平视野。会看到更多上下景物，主体可能变小，边缘拉伸更明显。 |
+| `motion` | 在自动构图基础上，为从头到尾同侧的局部运动尝试偏移并扩大视野。保留原构图方向范围，细小主体仍可能变得不明显。 |
+
+检测只读取已选时段的原片画面，需要额外解码。每段小图最多 64 MiB，过长或过短的镜头保留中心构图。命令会逐段说明取景依据和角度。运动也可能来自背景，镜头不会跟随主体，请检查整段再确认。若想直接使用看过的机位，选用 `recut` 和预览版本号。重剪和已有序列不会重新判定取景。
 
 ## 从已有预览重剪
 

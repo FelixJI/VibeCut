@@ -108,3 +108,25 @@ def portrait_camera(source, clip, fps, tools, inputs, *, mode, deadline, cancel_
         if wider is not None:
             return wider, "motion"
     return centre, "unchanged"
+
+
+def frame_portrait(plan, sources, tools, inputs, *, mode, timeout_s, cancel_event):
+    """Replace only eligible held cameras, never the shot's source, keys or timing."""
+    if plan.aspect != "9:16" or mode not in ("auto", "center", "wide", "motion"):
+        raise ValueError("invalid portrait framing request")
+    deadline = time.monotonic() + timeout_s
+    clips = []
+    reasons = []
+    for clip in plan.clips:
+        camera, reason = portrait_camera(sources[clip.source_id], clip, plan.project_fps, tools, inputs,
+                                         mode=mode, deadline=deadline, cancel_event=cancel_event)
+        if reason in ("side", "wide", "motion"):
+            path = clip.path
+            keys = tuple((t, camera) for t, _ in path.camera.keys)
+            clip = replace(clip, path=replace(path, camera=replace(path.camera, keys=keys)))
+        clips.append(clip)
+        reasons.append(reason)
+    result = replace(plan, clips=tuple(clips))
+    result.validate_sources(sources)
+    inputs.verify()
+    return result, tuple(reasons)
