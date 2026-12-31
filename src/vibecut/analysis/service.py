@@ -532,7 +532,7 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
         if coverage_mode:
             diagnostics.append(describe_coverage(
                 coverage_mode, sampling.duration_s, plan, selections,
-                selection_params.min_take_s, selection_params.max_segments,
+                selection_params.min_take_s, selection_params.max_segments, candidates,
             ))
         return plan, diagnostics
 

@@ -20,7 +20,7 @@ import math
 from dataclasses import dataclass
 from fractions import Fraction
 
-from vibecut.analysis.coverage import allocate_coverage, coverage_bounds, coverage_report
+from vibecut.analysis.coverage import allocate_coverage, coverage_bounds, coverage_report, window_key
 from vibecut.analysis.focus import FocusSpec
 from vibecut.analysis.frames import displays_picture, fit_frame_window
 from vibecut.analysis.framing import compare_person_moments, recurring_views, stable_person_spans, steady_person, valid_person_cut
@@ -167,7 +167,7 @@ def build_selection_plan(
                 length = plan_duration_at(plan, verified_fps, verified_fps)
         if length is None:
             return -1, Fraction(0), False
-        return coverage_report(coverage_mode, duration_s, plan)["covered"], length, direct
+        return coverage_report(coverage_mode, duration_s, plan, candidates)["covered"], length, direct
 
     choices = [normal, plan_at(project, coverage_mode)]
     if not merit(normal)[2]:
@@ -323,7 +323,7 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
             group_score = max(s.weight for _, s in group["items"])
             for full, cut, _ in available_cuts(group, remaining, chosen):
                 start, end, anchor, selected, _ = cut
-                if coverage_mode and any(anchor == used[2] for used in chosen):
+                if coverage_mode and any(window_key(anchor) == window_key(used[2]) for used in chosen):
                     continue
                 score = (person_weight(start, end, anchor, selected)
                          if focus.priority == "person" else group_score)

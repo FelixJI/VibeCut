@@ -7,7 +7,7 @@ import re
 from bisect import bisect_left, bisect_right
 from fractions import Fraction
 
-from vibecut.analysis.plan import SelectionPlan
+from vibecut.analysis.plan import CandidateWindow, SelectionPlan
 from vibecut.core.contracts import frac_str
 
 _THIRDS = ("开头", "中段", "结尾")
@@ -34,7 +34,8 @@ _DISTRIBUTE = re.compile(
 _MOMENTS = re.compile(r"(?<![第\d零一二两三四五六七八九十百千万])([2-8二两三四五六七八])"
                       rf"个(?:采样|观察)?(?:时刻|时间点)[里中]?{_EACH}")
 _NEGATIVE = re.compile(r"(?:不|勿|(?<![特分识])别|无需|没(?:有)?必要|避免|禁止|排除|跳过|放弃)[^，,。；;！？但]*$")
-_REJECTED = re.compile(r"(?:就|并|我|还是)?(?:不要了|不是|不合适|算了|没有?必要|不需要|不可取|并非|是[假错])"
+_REJECTED = re.compile(r"[，,。！？?!；;]*(?:就|并|我|还是)?(?:不要了|不是|不合适|算了|没有?必要|"
+                       r"不需要(?=[，,。！？?!；;]|$)|不可取|并非|是[假错])"
                        r"|[，,。！？?!]不要?(?:[，,。！？?!]|$)")
 _LOCAL = re.compile(r"(?:仅|只)(?:要|选|取|保留|留|看|关注)(?:开头|结尾|中间|中段|前|后|最后)")
 
@@ -72,12 +73,18 @@ def moment_key(mode: str, t: Fraction, duration: Fraction) -> int | Fraction:
     return (3 * t) // duration if mode == "thirds" else t
 
 
-def coverage_report(mode: str, duration: Fraction, plan: SelectionPlan) -> dict:
+def window_key(candidate: CandidateWindow) -> tuple:
+    """Motion and coverage discovery can return the exact same shot."""
+    return candidate.source_id, candidate.view_id, candidate.start_rel, candidate.end_rel
+
+
+def coverage_report(mode: str, duration: Fraction, plan: SelectionPlan, candidates=()) -> dict:
     """Count distinct requested moments, at most one per chronological shot."""
     wanted = requested_count(mode)
     # Shots are disjoint, so two of them cannot cite the same time.
     # A single model decision can cite multiple images. It may count
     # only once, even if the ordinary duration pass split a long event.
+    windows = {c.candidate_id: window_key(c) for c in candidates}
     choices = []
     for shot in plan.segments:
         options = {}
@@ -85,7 +92,8 @@ def coverage_report(mode: str, duration: Fraction, plan: SelectionPlan) -> dict:
             if (ref.source_id == shot.source_id and ref.view_id == shot.view_id
                     and shot.cut_in_rel <= ref.time_rel < shot.cut_out_rel <= duration):
                 key = moment_key(mode, ref.time_rel, duration)
-                options.setdefault((key, ref.candidate_id), ref)
+                window = windows.get(ref.candidate_id, ref.candidate_id)
+                options.setdefault((key, window), ref)
         choices.append((shot.segment_id, options))
 
     # At most eight shots with four citations each. A shot spanning two
@@ -122,9 +130,9 @@ def coverage_report(mode: str, duration: Fraction, plan: SelectionPlan) -> dict:
             "matches": matches, "message": message}
 
 
-def describe_coverage(mode, duration, plan, selections, minimum, max_segments):
+def describe_coverage(mode, duration, plan, selections, minimum, max_segments, candidates):
     """Explain gaps using validated recommendations and the real time budget."""
-    report = coverage_report(mode, duration, plan)
+    report = coverage_report(mode, duration, plan, candidates)
     if report["status"] == "complete":
         return report
 
@@ -140,12 +148,42 @@ def describe_coverage(mode, duration, plan, selections, minimum, max_segments):
             reasons.append("选片中没有" + "、".join(absent) + "的图像证据")
     elif len(moments) < report["requested"]:
         reasons.append(f"选片仅引用了 {len(moments)} 个不同时刻")
-    if len(selections) < report["requested"]:
-        reasons.append(f"只有 {len(selections)} 条独立推荐")
+    selected = {s.candidate_id for s in selections}
+    windows = {window_key(c) for c in candidates if c.candidate_id in selected}
+    if len(windows) < report["requested"]:
+        reasons.append(f"只有 {len(windows)} 条独立推荐")
     if not reasons:
         reasons.append("按当前帧率、构图和时长未能排出互不重叠的镜头")
     report["message"] += "。" + "，".join(reasons)
     return report
+
+
+def _keep_compatible(options, remaining):
+    """Preserve the best prefix for any set of later window conflicts.
+
+    Each later shot can rule out at most one independent window. If the
+    best prefix is blocked, at least one of its windows must be the cause.
+    Branch only on those possibilities, to a depth of 'remaining' (the
+    overall shot limit is eight). Identical exclusions share a search.
+    """
+    ranked = sorted(options, key=lambda used: options[used][:2], reverse=True)
+    kept = set()
+    visited = set()
+
+    def retain(excluded):
+        if excluded in visited:
+            return
+        visited.add(excluded)
+        for used in ranked:
+            if used.isdisjoint(excluded):
+                kept.add(used)
+                if len(excluded) < remaining:
+                    for window in used:
+                        retain(excluded | {window})
+                break
+
+    retain(frozenset())
+    return {used: options[used] for used in ranked if used in kept}
 
 
 def choose_coverage(mode: str, duration: Fraction, limit: int, offers, *, candidate_of=None):
@@ -166,8 +204,7 @@ def choose_coverage(mode: str, duration: Fraction, limit: int, offers, *, candid
     # Weighted interval scheduling on end times. Disjoint intervals
     # cannot reuse an image, and earlier thirds cannot recur. If one
     # recommendation cites multiple times, also keep alternatives that
-    # leave it available later. Bound those alternatives by the number
-    # of requested shots rather than enumerating all candidate subsets.
+    # leave it available later, even when they score lower now.
     ends = []
     prefixes = [{(0, None): {frozenset(): (Fraction(0), 0.0, ())}}]
     for t, score, cut in ordered:
@@ -189,7 +226,7 @@ def choose_coverage(mode: str, duration: Fraction, limit: int, offers, *, candid
                 if taken not in options or proposal[:2] > options[taken][:2]:
                     options[taken] = proposal
             if len(options) > limit:
-                options = dict(sorted(options.items(), key=lambda item: item[1][:2], reverse=True)[:limit])
+                options = _keep_compatible(options, limit - count - 1)
             if options:
                 current[key] = options
         ends.append(end)
@@ -265,7 +302,7 @@ def allocate_coverage(mode, duration, target, minimum, max_segments, fps, offers
                 start, end, anchor, *_ = cut
                 offers.setdefault((start, end, anchor.candidate_id, t), (t, weight, (*cut, t)))
             current = choose_coverage(mode, duration, min(limit, target // length), offers.values(),
-                                      candidate_of=lambda cut: cut[2].candidate_id)
+                                      candidate_of=lambda cut: window_key(cut[2]))
             if merit(current) > merit(best):
                 best = current
             if len(best) == limit:

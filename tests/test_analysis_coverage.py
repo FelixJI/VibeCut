@@ -40,6 +40,12 @@ from vibecut.analysis.plan import EvidenceRef, SegmentDraft, SelectionPlan
     ("四个时刻各取两秒半，剪出十秒", "4"),
     ("开头中间结尾各取半秒", "thirds"),
     ("两个时刻各取四秒还是算了。", None),
+    ("首中尾各取一段，还是算了", None),
+    ("四个时刻各取一段，算了", None),
+    ("首中尾各取一段，我不需要", None),
+    ("首中尾各选一段，排除黑场", "thirds"),
+    ("四个时刻各取一段，不要黑场", "4"),
+    ("首中尾各取一段，不需要字幕", "thirds"),
     ("首中尾各有2秒黑场，请去掉", None),
     ("首中尾各4秒左右的地方拍到了人", None),
     ("不要按四个时刻各取四秒，只保留最后一段", None),
@@ -213,6 +219,57 @@ def test_keep_four_recommended_moments_within_sixteen_seconds():
     assert normal.total_duration_s == covered.total_duration_s == 16
     assert coverage_report("4", F(24), normal)["covered"] == 3
     assert [s.evidence[0].time_rel for s in covered.segments] == [3, 9, 15, 21]
+
+
+@pytest.mark.parametrize("mode", ["thirds", "3"])
+def test_keep_the_only_late_option_even_when_it_has_a_higher_early_score(mode):
+    windows = [("a", 1, 6, (1, 5), 1.0),
+               ("b", 1, 5, (1, 3), .8),
+               ("c", 1, 5, (1, 3), .7),
+               ("d", 1, 5, (1, 3), .6)]
+    plan = schedule(windows, 3, 6, mode)
+    assert plan.total_duration_s == 3
+    assert [s.evidence[0].time_rel for s in plan.segments] == [1, 3, 5]
+    assert {s.view_id for s in plan.segments} == {"a", "b", "c"}
+
+
+def test_reserve_the_only_compatible_recommendations_for_the_last_two_moments():
+    windows = [("a", 0, 8, (1, 3, 5, 7), .6),
+               ("b", 0, 8, (3, 5), 1.0),
+               ("c", 0, 8, (1, 3), .5),
+               ("d", 0, 8, (3,), .4)]
+    plan = schedule(windows, 8, 8, "4")
+    assert [s.view_id for s in plan.segments] == ["c", "d", "b", "a"]
+    assert plan.total_duration_s == 8
+
+
+def test_duplicate_motion_and_coverage_windows_cannot_be_split_to_fill_a_count():
+    from dataclasses import replace
+    from vibecut.analysis.focus import parse_focus
+    from vibecut.analysis.plan import CandidateWindow
+    from vibecut.analysis.select import build_selection_plan
+    from vibecut.analysis.service import _selections_from_meta
+
+    candidates = tuple(CandidateWindow(cid, "pano", F(0), F(2), "eq-30", kind, .9)
+                       for cid, kind in (("c0007", "coverage"), ("c0008", "motion")))
+    evidence = {c.candidate_id: {"s00.eq-30": F(1, 3), "s02.eq-30": F(5, 3)} for c in candidates}
+    decisions = [dict(candidate_id=cid, relevance=.9, confidence=1.0,
+                      reason="clear", img_ids=list(images)) for cid, images in evidence.items()]
+    selections = _selections_from_meta(decisions, candidates, evidence)
+    assert len(selections) == 2
+    plan = build_selection_plan(candidates, tuple(selections), parse_focus("风景2秒"), F(2),
+                                verified_fps=F(30), coverage_mode="2")
+    assert len(plan.segments) == 1 and plan.total_duration_s == 2
+    assert coverage_report("2", F(2), plan)["covered"] == 1
+    assert {r.candidate_id for r in plan.segments[0].evidence} == set(evidence)
+
+    # Reporting must also handle an ordinary plan with two pieces of the same window.
+    piece = plan.segments[0]
+    left = replace(piece, cut_out_rel=F(1), evidence=tuple(r for r in piece.evidence if r.time_rel < 1))
+    right = replace(piece, segment_id="seg002", cut_in_rel=F(1),
+                    evidence=tuple(r for r in piece.evidence if r.time_rel >= 1))
+    split = replace(plan, segments=(left, right))
+    assert coverage_report("2", F(2), split, candidates)["covered"] == 1
 
 
 def test_one_recommended_event_cannot_be_split_to_fill_a_moment_count():
