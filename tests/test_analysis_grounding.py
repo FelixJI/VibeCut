@@ -79,6 +79,7 @@ def test_selection_cannot_borrow_same_view_evidence_from_another_window(tmp_path
     source = SimpleNamespace(content_fingerprint="fixture", video=SimpleNamespace(fps=Fraction(30)))
     asset = SimpleNamespace(asset_id="fixture")
     result, _ = _select(source, asset, Cache(tmp_path), Client(), AnalysisConfig(), parse_focus("人物"),
-                        candidates, observations, sampling, MeteringReport(), threading.Event(), None)
+                        candidates, observations, sampling, MeteringReport(), threading.Event(), None,
+                        lambda stage, **data: None)
     assert result.segments[0].evidence[0].candidate_id == candidate.candidate_id
     assert result.segments[0].evidence[0].direction is not None

@@ -397,5 +397,5 @@ def test_compare_only_visible_times_and_separate_cached_requests(tmp_path):
     for ids in [(), ("a", "b"), ("a", "b", "c"), ("a", "c"), ()]:
         _select(source, asset, cache, Client(), AnalysisConfig(), parse_focus("只要云杉"),
                 windows, rows, sampling, MeteringReport(), threading.Event(), None,
-                subject_images=ids)
+                lambda stage, **data: None, subject_images=ids)
     assert recorded == [(False, ["a", "a", "c"]), (True, ["a", "a", "c"])]

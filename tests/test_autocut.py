@@ -1239,3 +1239,70 @@ def test_autocut_checks_instance_before_proxy_reuses_name_and_keeps_cache_origin
     finally:
         a.stop()
         b.stop()
+
+
+@requires_ffmpeg
+def test_progress_during_autocut_and_resume_is_separate_from_json(tools, tmp_path, monkeypatch, capsys):
+    import copy
+    import sys
+
+    source = make_marker_equirect(tools, tmp_path / "panorama.mp4", yaw_deg=-90, pitch_deg=0,
+                                  span_deg=9, frames=120)
+    root, preview = tmp_path / "work", tmp_path / "preview.mp4"
+    draft = preview.with_suffix(".analysis.json")
+    lm = OfflineLM().start()
+    events = []
+
+    class Sink:
+        mode = "interrupt"
+
+        def write(self, line):
+            if line.startswith("["):
+                events.append((len(lm.chat_calls), line))
+                if self.mode == "interrupt" and "观察已保存" in line:
+                    raise KeyboardInterrupt
+                if self.mode == "broken":
+                    raise BrokenPipeError
+            return len(line)
+
+        def flush(self):
+            pass
+
+    sink = Sink()
+    try:
+        fill_observe_script(lm, 2)
+        recommend(lm)
+        invalid = copy.deepcopy(lm.chat_script[1])
+        invalid["content"]["observations"][0]["scene"] = "长" * 61
+        lm.chat_script.insert(1, invalid)
+        args = ("autocut", root, source, preview, *focus_args(lm))
+        reopen = ("analyze", root, source, *focus_args(lm)[:-1])
+        with monkeypatch.context() as context:
+            context.setattr(sys, "stderr", sink)
+            assert run(*args) == 4
+            assert len(lm.chat_calls) == 1 and "观察 1/4 批" in events[-1][1]
+            assert not preview.exists() and not draft.exists() and not Project.load(root / PROJECT_FILENAME).jobs
+            events.clear()
+            sink.mode = "normal"
+            assert run(*args) == 0
+            assert [c["images"] for c in lm.chat_calls] == [8, 6, 6, 8, 6, 0]
+            assert any(i == 3 and "观察 2/4 批，复用 1，推理 2 次" in line for i, line in events)
+            assert any(i == 5 and "观察 4/4 批，复用 1，推理 4 次" in line for i, line in events)
+            assert any(i == 6 and "已保存选片缓存" in line for i, line in events)
+            assert not any(str(tmp_path) in line for _, line in events)
+            events.clear()
+            assert run(*reopen) == 0
+            assert any("观察 4/4 批，复用 4，推理 0 次" in line for _, line in events)
+            events.clear()
+            sink.mode = "broken"
+            assert run(*reopen) == 0
+            assert len(events) == 1
+
+        capsys.readouterr()
+        assert run(*reopen, "--json") == 0
+        captured = capsys.readouterr()
+        assert json.loads(captured.out)["plan"] == json.loads(draft.read_bytes())["plan"]
+        assert not captured.err
+        assert len(lm.chat_calls) == 6 and preview.is_file()
+    finally:
+        lm.stop()
