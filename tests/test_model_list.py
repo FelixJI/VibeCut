@@ -87,7 +87,7 @@ def test_legacy_vision_beats_alphabetical_guess_or_unknown_capability():
     b = {"id": "b", "state": "loaded", "type": "vlm", "quantization": "Q4"}
     for order in ([a, b], [b, a]):
         info = choose_model(LEGACY, {"data": order}, None)
-        assert info["id"] == "b" and info["variant"] == "Q4"
+        assert info["id"] == "b" and info["quantization"] == "Q4" and info["variant"] is None
         assert choose_model(LEGACY, {"data": order}, "a")["vision"] is None
 
 
@@ -117,6 +117,7 @@ def test_explicit_choice_does_not_enable_known_non_visual_models(entry):
     (NATIVE, {"models": [dict(native("m"), loaded_instances=[{"name": "m"}])]}),
     (NATIVE, {"models": [dict(native("m"), loaded_instances=None)]}),
     (NATIVE, {"models": [dict(native("m", "m"), selected_variant="bad", variants=["ok"])]}),
+    (NATIVE, {"models": [dict(native("m", "m"), selected_variant="ok", variants=["ok"], quantization={})]}),
     (LEGACY, {"data": [{"id": "m", "state": "loaded", "type": "vlm"},
                        {"id": "m", "state": "not-loaded", "type": "vlm"}]}),
     (COMPAT, {"data": [{"id": "m"}, {"id": "m", "vision": False}]}),

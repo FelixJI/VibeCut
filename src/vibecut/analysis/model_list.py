@@ -12,6 +12,7 @@ class _Model:
     id: str
     key: str
     variant: str | None
+    quantization: str | None
     state: str | None
     vision: bool | None
 
@@ -73,11 +74,12 @@ def model_options(api: str, data) -> dict[str, _Model]:
             raise _invalid()
         keys.add(key)
         vision = _vision(row, api)
-        variant = row.get("quantization")
-        if isinstance(variant, dict):
-            variant = variant.get("name")
-        if variant is not None:
-            variant = _name(variant)
+        quantization = row.get("quantization")
+        if isinstance(quantization, dict):
+            quantization = _name(quantization.get("name"))
+        elif quantization is not None:
+            quantization = _name(quantization)
+        variant = None
         if "variants" in row or "selected_variant" in row:
             variants = row.get("variants")
             variant = _name(row.get("selected_variant"))
@@ -102,7 +104,7 @@ def model_options(api: str, data) -> dict[str, _Model]:
         for name in names:
             if name in models:
                 raise _invalid()
-            models[name] = _Model(name, key, variant, state, vision)
+            models[name] = _Model(name, key, variant, quantization, state, vision)
     # An alias that is also another listing's disk key cannot be
     # disambiguated by passing that same name to chat.
     if any(m.id in keys and m.id != m.key for m in models.values()):
@@ -140,7 +142,8 @@ def select_model(options, requested, *, allow_jit_load=False):
     if model.vision is False:
         raise NoVisionError(f"模型 {model.id!r} 不支持图像，请用 --model 指定视觉模型")
     info = {"requested_id": requested, "available": available, "id": model.id,
-            "key": model.key, "variant": model.variant, "state": model.state, "vision": model.vision}
+            "key": model.key, "variant": model.variant, "quantization": model.quantization,
+            "state": model.state, "vision": model.vision}
     if model.state not in (None, "loaded"):
         if model.state != "not-loaded" or not allow_jit_load:
             raise AIUnavailableError(f"请先加载视觉模型 {model.id!r}，当前状态 {model.state!r}",

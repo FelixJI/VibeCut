@@ -124,6 +124,34 @@ def test_invalid_cached_proxy_returns_analysis_failure(luma_source, tools, tmp_p
 
 
 @requires_ffmpeg
+def test_variant_and_quantization_both_bind_observations_and_selection(
+        luma_source, lm, tools, tmp_path, monkeypatch):
+    cache = Cache(tmp_path / "cache")
+    transport = LoopbackTransport(lm.base_url)
+    row = {"key": "disk", "type": "llm", "capabilities": {"vision": True},
+           "loaded_instances": [{"id": lm.model_id}], "variants": ["stable", "large"]}
+
+    def inventory(path, **kwargs):
+        assert path == "/api/v1/models"
+        return 200, {"models": [row]}
+
+    monkeypatch.setattr(transport, "get_json", inventory)
+    # Identical observations must not hide a stale selection from another configuration.
+    for variant, quant, expected in (("stable", "Q4_K_M", 3), ("stable", "Q8_0", 3),
+                                     ("large", "Q8_0", 3), ("stable", "Q4_K_M", 0)):
+        row.update(selected_variant=variant, quantization={"name": quant})
+        if expected:
+            fill_observe_script(lm, 1)
+            lm.chat_script.append({"content": select_payload([])})
+        start = len(lm.chat_calls)
+        result = analyze(luma_source, None, tools, cache, _config(samples=1),
+                         parse_focus("风景优先，剪出2秒"), transport=transport)
+        assert result.status == "succeeded"
+        assert len(lm.chat_calls) - start == result.metering.request_count == expected
+        assert len(result.observations) == 14 and not lm.chat_script
+
+
+@requires_ffmpeg
 def test_hot_run_and_focus_change_cache_semantics(luma_source, lm, tools, tmp_path, monkeypatch):
     cache = Cache(tmp_path / "cache")
     from vibecut.media.proxy import ensure_proxy

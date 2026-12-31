@@ -121,7 +121,7 @@ class ModelClient:
     ) -> None:
         self.transport = transport
         self.model_id = model_id
-        self._model_key = self._variant = None
+        self._model_key = self._variant = self._quantization = None
         self.options = ()
         self.metering = metering
         self.request_timeout_s = float(request_timeout_s)
@@ -202,12 +202,14 @@ class ModelClient:
             self.model_id = info["id"]
             self._model_key = info["key"]
             self._variant = info["variant"]
+            self._quantization = info["quantization"]
             return {**info, "api": path}
         raise AIUnavailableError("服务没有提供可用的模型清单", code="probe-error")
 
     def origin(self, endpoint: str) -> dict:
         return {"endpoint": getattr(self.transport, "base_url", endpoint.rstrip("/")),
-                "key": self._model_key or self.model_id, "variant": self._variant}
+                "key": self._model_key or self.model_id, "variant": self._variant,
+                "quantization": self._quantization}
 
     # -- chat ---------------------------------------------------------------
 
