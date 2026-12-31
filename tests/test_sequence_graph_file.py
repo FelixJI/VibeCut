@@ -49,6 +49,7 @@ def test_long_command_keeps_the_cut_and_cpu_fallback(tools, tmp_path, monkeypatc
             assert script.read_bytes() == graphs[-1].encode("utf-8")
             if "h264_nvenc" in command:
                 attempted.append(script)
+                Path(command[-1]).write_bytes(b"partial hardware output")
                 return _result(command, b"hardware failed")
             assert script != attempted[0]
         return original(self, command, **options)
@@ -61,6 +62,43 @@ def test_long_command_keeps_the_cut_and_cpu_fallback(tools, tmp_path, monkeypatc
     frames = decode_gray_frames(tools, out, 160, 90)
     assert [frame[45 * 160 + 80] > 110 for frame in frames] == [True] * 5 + [False] * 5
     assert not list(directory.glob(".vibecut-camera-*")) and not list(directory.glob("*.partial"))
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("when", ["launch", "modern", "legacy", "incomplete"])
+def test_rejected_command_never_adopts_another_writers_partial(tools, tmp_path, monkeypatch, when):
+    src = make_luma_step_video(tools, tmp_path / "input.mp4", width=320, height=160,
+                               fps=F(10), frames=10, step_frame=5)
+    source = probe_source(src, tools, declared_projection="equirect")
+    plan = sequence(source, audio=False)
+    out = tmp_path / "preview.mp4"
+    real_run = type(tools).run
+    attempts = []
+
+    def refused(self, command, **options):
+        if "-filter_complex" in command:
+            attempts.append("launch")
+            if when == "launch":
+                Path(command[-1]).write_bytes(b"other work")
+            raise OSError(errno.E2BIG, "command too long")
+        for option, step in (("-/filter_complex", "modern"), ("-filter_complex_script", "legacy")):
+            if option in command:
+                attempts.append(step)
+                if when == step or when == "incomplete":
+                    Path(command[-1]).write_bytes(b"other work")
+                result = _result(command, f"Unrecognized option '{option[1:]}'.\n".encode())
+                return replace(result, pipes_drained=when != "incomplete")
+        return real_run(self, command, **options)
+
+    monkeypatch.setattr(type(tools), "run", refused)
+    config = StaticRenderConfig(out_width=160, out_height=90, backend="cpu")
+    result = dynamic.render_sequence(plan, {source.source_id: source}, tools, out, config)
+    assert result.status == "failed" and "OutputExistsError" in result.error
+    assert not out.exists() and not result.artifact
+    last = "modern" if when == "incomplete" else when
+    assert attempts[-1] == last and attempts.count(last) == 1
+    assert [f.read_bytes() for f in tmp_path.glob("*.partial")] == [b"other work"]
+    assert not list(tmp_path.glob(".vibecut-camera-*"))
 
 
 def test_only_an_unsupported_option_allows_an_older_file_syntax(tmp_path):

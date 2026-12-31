@@ -620,7 +620,9 @@ def render_static(
             events.append(("cache-hit", cache_key))
             events.append(("backend", "cached-preview remux=cpu-copy; no projection/encoding"))
         elif dynamic:
-            from vibecut.render.dynamic import build_sequence_argv, probe_backends, run_sequence_command
+            from vibecut.render.dynamic import (
+                build_sequence_argv, graph_option_rejected, probe_backends, run_sequence_command,
+            )
             _check_output_folder(folder)
             # A finalizer must not recursively clean a different directory
             # that took over this pathname during a lengthy encode.
@@ -643,7 +645,13 @@ def render_static(
             _check_staged(staged, tmp_out)
             try:
                 result = tools.run(command, timeout_s=config.timeout_s, cancel_event=cancel_event)
-            finally:
+            except OSError:
+                # A refused launch cannot have advanced the output.
+                _check_staged(staged, tmp_out)
+                raise
+            # Parsing a rejected option also precedes any encoder writes.
+            # Keep the prior snapshot for both the next attempt and cleanup.
+            if camera_folder is None or not graph_option_rejected(command, result):
                 staged.record_write(tmp_out)
             _check_output_folder(folder)
             _check_staged(staged, tmp_out)
