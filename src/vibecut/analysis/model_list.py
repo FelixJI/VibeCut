@@ -56,7 +56,7 @@ def _vision(row: dict, api: str) -> bool | None:
     return None
 
 
-def _options(api: str, data) -> dict[str, _Model]:
+def model_options(api: str, data) -> dict[str, _Model]:
     if api not in ("/api/v1/models", "/api/v0/models", "/v1/models"):
         raise _invalid()
     native = api == "/api/v1/models"
@@ -116,7 +116,10 @@ def choose_model(api: str, data, requested: str | None, *, allow_jit_load: bool 
     A compatible server may expose nothing but IDs. Keep that path available
     by explicit choice, recording that load state and vision remain unknown.
     """
-    options = _options(api, data)
+    return select_model(model_options(api, data), requested, allow_jit_load=allow_jit_load)
+
+
+def select_model(options, requested, *, allow_jit_load=False):
     if not options:
         raise AIUnavailableError("本地服务没有列出模型，请先加载视觉模型", code="model-not-found")
     available = sorted(options)

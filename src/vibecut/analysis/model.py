@@ -7,11 +7,10 @@ Verified server contract (recorded from the local service, not guessed):
     holding a JSON *string* which we parse ourselves.
   * images travel as ``image_url`` parts with ``data:image/jpeg;base64,...``
     data URIs;
-  * ``GET /api/v0/models`` self-reports id + load state + model type
-    (LM Studio native; ``type: vlm`` marks vision capability); the portable
-    ``/v1/models`` fallback lists ids without state. Probe never triggers a
-    JIT load of a not-loaded model unless the caller explicitly opts in
-    (``allow_jit_load=True``): unattended GPU work needs user authorization.
+  * Inventory starts at ``/api/v1/models``, falls back on 404 to
+    ``/api/v0/models`` and then ``/v1/models``. An inventory request
+    never loads a model. Only explicit permission and a named target
+    can allow the first inference to start a known unloaded instance.
 
 Budget/cancel semantics: every request is metered (count, images, bytes,
 duration, status); each request type gets at most ONE bounded repair retry;
@@ -122,6 +121,8 @@ class ModelClient:
     ) -> None:
         self.transport = transport
         self.model_id = model_id
+        self._model_key = self._variant = None
+        self.options = ()
         self.metering = metering
         self.request_timeout_s = float(request_timeout_s)
         self.temperature = temperature
@@ -186,62 +187,27 @@ class ModelClient:
     # -- availability -------------------------------------------------------
 
     def probe(self, *, cancel_event: Optional[threading.Event] = None, allow_jit_load: bool = False) -> dict:
-        """Probe availability/load state; returns recorded model info.
+        """Resolve an instance via read-only inventory requests, never inference."""
+        from vibecut.analysis.model_list import model_options, select_model
+        self.options = ()
+        for path in ("/api/v1/models", "/api/v0/models", "/v1/models"):
+            status, data = self._request(path, kind="probe", cancel_event=cancel_event)
+            if status == 404:
+                continue
+            if status != 200:
+                raise AIUnavailableError(f"无法获取模型清单，HTTP {status}", code="probe-error")
+            parsed = model_options(path, data)
+            self.options = tuple(parsed[key] for key in sorted(parsed))
+            info = select_model(parsed, self.model_id, allow_jit_load=allow_jit_load)
+            self.model_id = info["id"]
+            self._model_key = info["key"]
+            self._variant = info["variant"]
+            return {**info, "api": path}
+        raise AIUnavailableError("服务没有提供可用的模型清单", code="probe-error")
 
-        ``allow_jit_load=True`` accepts a not-loaded model and relies on the
-        first real chat request to load it (explicit user authorization of
-        the GPU window; the probe itself still triggers no inference).
-        """
-        info: dict[str, Any] = {"requested_id": self.model_id}
-        status, data = self._request("/api/v0/models", kind="probe", cancel_event=cancel_event)
-        states: dict[str, Any] = {}
-        if status == 200 and isinstance(data, dict):
-            for entry in data.get("data", []) if isinstance(data.get("data"), list) else []:
-                if isinstance(entry, dict) and isinstance(entry.get("id"), str):
-                    # LM Studio native fields: state + type ("vlm" = vision);
-                    # "vision" bool kept for other OpenAI-compatible servers.
-                    mtype = entry.get("type")
-                    vision = entry.get("vision")
-                    if vision is None and isinstance(mtype, str):
-                        vision = "vlm" in mtype.lower() or "vision" in mtype.lower()
-                    states[entry["id"]] = {"state": entry.get("state"), "vision": vision}
-        else:
-            status, data = self._request("/v1/models", kind="probe", cancel_event=cancel_event)
-            if status == 200 and isinstance(data, dict):
-                for entry in data.get("data", []) if isinstance(data.get("data"), list) else []:
-                    if isinstance(entry, dict) and isinstance(entry.get("id"), str):
-                        states[entry["id"]] = {"state": None, "vision": None}
-        if not states:
-            raise AIUnavailableError(
-                f"no models reported by {self.transport.base_url} (http {status})", code="not-started"
-            )
-        info["available"] = sorted(states)
-        if self.model_id is None:
-            # deterministic auto-pick: prefer loaded + vision-capable models
-            def _rank(mid: str):
-                st = states[mid]
-                return (0 if st.get("state") == "loaded" else 1,
-                        0 if st.get("vision") is not False else 1, mid)
-
-            self.model_id = min(states, key=_rank)
-            info["requested_id"] = None
-        if self.model_id not in states:
-            raise AIUnavailableError(
-                f"model {self.model_id!r} not present; available: {sorted(states)}", code="model-not-found"
-            )
-        state = states[self.model_id]
-        info.update({"id": self.model_id, "state": state.get("state"), "vision": state.get("vision")})
-        if state.get("vision") is False:
-            raise NoVisionError(f"model {self.model_id!r} self-reports no vision capability")
-        if state.get("state") == "not-loaded":
-            if not allow_jit_load:
-                raise AIUnavailableError(
-                    f"model {self.model_id!r} is not loaded (JIT load requires an actual inference "
-                    f"request; refusing to trigger unattended GPU work from probe)",
-                    code="model-not-loaded",
-                )
-            info["jit_load"] = True  # explicitly authorized: first chat request loads it
-        return info
+    def origin(self, endpoint: str) -> dict:
+        return {"endpoint": getattr(self.transport, "base_url", endpoint.rstrip("/")),
+                "key": self._model_key or self.model_id, "variant": self._variant}
 
     # -- chat ---------------------------------------------------------------
 
@@ -272,6 +238,8 @@ class ModelClient:
         code, data = self._request(_CHAT_PATH, kind=kind, payload=payload, images=images, cancel_event=cancel_event)
         if code != 200:
             raise self._map_api_error(code, data)
+        if isinstance(data, dict) and "model" in data and data["model"] != self.model_id:
+            raise ModelAPIError("实际返回模型与请求不符，拒绝使用该结果", code="model-mismatch")
         if isinstance(data, dict) and isinstance(data.get("choices"), list) and data["choices"]:
             choice = data["choices"][0]
             if isinstance(choice, dict) and choice.get("finish_reason") == "length":

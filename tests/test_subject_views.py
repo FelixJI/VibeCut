@@ -383,6 +383,9 @@ def test_compare_only_visible_times_and_separate_cached_requests(tmp_path):
     class Client:
         model_id = "fixture"
 
+        def origin(self, endpoint):
+            return {"endpoint": endpoint, "key": self.model_id, "variant": None}
+
         def select(self, focus, payload, ranges, **kwargs):
             recorded.append((bool(focus.get("compare_subject_times")),
                              [o["img_id"] for c in payload for o in c["observed"]]))
