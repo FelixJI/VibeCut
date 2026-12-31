@@ -64,6 +64,9 @@ def _observations(data: dict, source: MediaSource, duration: Fraction):
 
 
 def _evidence(segment, view: ViewSpec, candidates, images, start, end) -> list[Fraction]:
+    # Validate every reference. On a different output clock, a secondary
+    # image cannot substitute for the one that justified the selected cut.
+    anchor = _id(segment, "anchor_img_id") if "anchor_img_id" in segment else None
     times = []
     seen = set()
     for ref in _rows(segment, "evidence"):
@@ -84,7 +87,10 @@ def _evidence(segment, view: ViewSpec, candidates, images, start, end) -> list[F
         lo, hi = _time(candidate, "start_rel"), _time(candidate, "end_rel")
         if not (t == _time(image, "time_rel") and start <= t < end and lo <= t < hi):
             raise ValueError("证据时刻不匹配或在镜头、候选窗口之外")
-        times.append(t)
+        if anchor is None or iid == anchor:
+            times.append(t)
+    if not times:
+        raise ValueError("选片主图缺少对应的镜头证据")
     # Selection merges windows before cutting, then keeps at most four
     # references *inside* the cut. A neighbouring window's own sample can
     # be outside the cut, so check continuity using all observed windows.

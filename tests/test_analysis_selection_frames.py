@@ -134,8 +134,10 @@ def test_merged_evidence_cannot_outvote_the_selected_picture_on_a_slower_clock()
     (F(1), F(8, 3), F(16, 3), F(4), 4, False),
     # Only the source clock reaches the goal within one second.
     (F(3, 2), F(5, 3), F(11, 3), F(8, 3), 3, True),
-    # Only the source clock can retain this final picture for the minimum take.
-    (F(3, 2), F(11, 3), F(16, 3), F(14, 3), 1, True),
+    # Moving the start back to 4s permits a full project-rate cut.
+    (F(3, 2), F(11, 3), F(16, 3), F(14, 3), 1, False),
+    # Without that frame, only the source clock can keep the last picture.
+    (F(3, 2), F(25, 6), F(16, 3), F(14, 3), 1, True),
 ])
 def test_use_whole_output_frames_when_choosing_a_fallback_rate(rate, lo, hi, t, target, use_source):
     window = CandidateWindow("c1", "s", lo, hi, "eq", "coverage", 0.4)
@@ -150,7 +152,7 @@ def test_use_whole_output_frames_when_choosing_a_fallback_rate(rate, lo, hi, t, 
     if use_source:
         assert target - (stop - start) <= 1
     else:
-        assert stop - start == F(7, 3)
+        assert stop - start == (F(1) if target == 1 else F(7, 3))
 
 
 @pytest.mark.parametrize("fps", [F(1), F(30)])
@@ -231,3 +233,84 @@ def test_fractional_remainder_still_displays_the_last_picture_of_an_earlier_shot
         for clock in (fps, rate):
             left, right = _whole_frames(segment.cut_in_rel, segment.cut_out_rel, clock, [t], source)
             assert left <= t < right
+
+
+@pytest.mark.parametrize("fps", [F(30), F(30000, 1001)])
+def test_last_highlight_can_require_an_earlier_start_within_the_available_interval(fps):
+    rate = F(7, 3)
+    plan = plan_sampling(3 / rate, samples=3, verified_fps=rate)
+    windows = discover_candidates((), plan, source_id="s")
+    window = next(c for c in windows if c.view_id == "eq-30")
+    t = plan.times[-1]
+    result = build_selection_plan(
+        windows, (decision(window, t, image="s02.eq-30"),), parse_focus("剪出1秒"), plan.duration_s,
+        verified_fps=rate, project_fps=fps,
+    )
+    shot, = result.segments
+    assert shot.evidence[0].time_rel == t == F(6, 7)
+    assert (shot.cut_in_rel, shot.cut_out_rel) == (0, 1)
+    left, right = _whole_frames(shot.cut_in_rel, shot.cut_out_rel, fps, [t], make_source(fps=rate))
+    assert left <= t < right <= window.end_rel
+
+
+@pytest.mark.parametrize("occupied_end", [F(9, 7), F(55, 42)])
+def test_an_earlier_start_must_not_consume_an_occupied_picture(occupied_end):
+    rate = F(7, 3)
+    occupied = CandidateWindow("one", "s", F(0), occupied_end, "east", "motion", 0.8)
+    late = CandidateWindow("two", "s", F(9, 7), F(33, 14), "west", "coverage", 0.3)
+    result = build_selection_plan(
+        (occupied, late), (decision(occupied, F(3, 7)), decision(late, F(15, 7), .9, "late")),
+        replace(parse_focus("风景优先"), target_duration_s=occupied_end + 1), F(18, 7),
+        SelectionParams(tolerance_s=F(0)), verified_fps=rate, project_fps=F(30),
+    )
+    if occupied_end > F(9, 7):
+        assert result.status == "short" and len(result.segments) == 1
+        assert result.segments[0].cut_out_rel == occupied_end
+        return
+    first, second = result.segments
+    assert first.cut_out_rel <= second.cut_in_rel <= F(15, 7) < second.cut_out_rel <= late.end_rel
+
+
+@pytest.mark.parametrize(("rate", "count", "target", "chosen_clock", "other_clock"), [
+    (F(3, 2), 3, 2, F(30), F(3, 2)),
+    (F(3, 2), 3, 2, F(30000, 1001), F(3, 2)),
+    (F(60), 30, 1, F(60), F(30)),
+])
+def test_a_secondary_image_cannot_hide_a_lost_anchor_on_reopen(rate, count, target, chosen_clock, other_clock):
+    from vibecut.analysis.features import SampleFeatures
+
+    source = make_source(fps=rate)
+    source = replace(source, video=replace(source.video, nb_frames=int(rate * target)))
+    sampling = plan_sampling(F(target), samples=count, verified_fps=rate)
+    index = 1 if count == 3 else 19
+    feature = SampleFeatures(index, sampling.times[index], (), (0, 0, .5, 0, 0, 0))
+    candidates = discover_candidates((feature,), sampling, source_id=source.source_id)
+    by_origin = {c.origin: c for c in candidates if c.view_id == "eq-30"}
+    early, late = by_origin["coverage"], by_origin["motion"]
+    if count == 3:
+        early, late = late, early
+    images = tuple(Observation(f"s{i:02d}.eq-30", sampling.times[i], "eq-30", (),
+                               "scene", "good", "static") for i in (0, count - 1))
+    choices = (decision(early, images[0].time_rel, .3, images[0].img_id),
+               decision(late, images[1].time_rel, .99, images[1].img_id))
+    focus = parse_focus(f"剪出{target}秒")
+    plan = build_selection_plan(candidates, choices, focus, sampling.duration_s, verified_fps=rate,
+                                project_fps=chosen_clock, direction_of=lambda c, s: (-30, 0))
+    data = dict(schema_version=2, source_id=source.source_id, status="succeeded",
+                plan_status=plan.status, plan=plan.to_json(), focus=focus.to_json(),
+                metering=dict(budget=dict(effective_samples=count)), candidates=[c.to_json() for c in candidates],
+                observations=[o.to_json() for o in images])
+    sources = {source.source_id: source}
+    shot, = data["plan"]["segments"]
+    assert len(shot["evidence"]) == 2
+    clip, = sequence_from_analysis(data, sources, chosen_clock).clips
+    assert clip.cut_in_rel <= images[1].time_rel < clip.cut_out_rel
+    with pytest.raises(ValueError, match="图像证据"):
+        sequence_from_analysis(data, sources, other_clock, use_source_fps=other_clock == rate)
+    assert shot.pop("anchor_img_id") == images[1].img_id
+    # Older drafts did not identify a primary image. Their existing
+    # evidence rules still allow playback using the earlier observation.
+    assert sequence_from_analysis(data, sources, other_clock).clips
+    shot["anchor_img_id"] = "unlisted"
+    with pytest.raises(ValueError, match="证据"):
+        sequence_from_analysis(data, sources, chosen_clock)

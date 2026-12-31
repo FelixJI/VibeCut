@@ -122,6 +122,8 @@ class SegmentDraft:
     relevance: float
     confidence: float
     provenance: str = "ai-draft"
+    # Older v2 drafts do not distinguish the deciding picture.
+    anchor_img_id: str | None = None
 
     @property
     def duration_rel(self) -> Fraction:
@@ -133,6 +135,7 @@ class SegmentDraft:
             "cut_in_rel": frac_str(self.cut_in_rel), "cut_out_rel": frac_str(self.cut_out_rel),
             "duration_rel": frac_str(self.duration_rel), "view_id": self.view_id,
             "reason": self.reason, "evidence": [e.to_json() for e in self.evidence],
+            **({"anchor_img_id": self.anchor_img_id} if self.anchor_img_id is not None else {}),
             "relevance": self.relevance, "confidence": self.confidence, "provenance": self.provenance,
         }
 

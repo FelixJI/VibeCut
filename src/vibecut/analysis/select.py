@@ -44,7 +44,7 @@ def _clip_window(center: Fraction, length: Fraction, duration: Fraction) -> tupl
     return start, end
 
 
-def _keep_picture(start: Fraction, end: Fraction, right: Fraction, t: Fraction,
+def _keep_picture(start: Fraction, end: Fraction, left: Fraction, right: Fraction, t: Fraction,
                   rate: Fraction, fps: Fraction) -> tuple[Fraction, Fraction, tuple[Fraction, Fraction]] | None:
     """Return the take and its playable window on one output clock."""
     window = fit_frame_window(start, end, fps, [t], rate)
@@ -58,12 +58,21 @@ def _keep_picture(start: Fraction, end: Fraction, right: Fraction, t: Fraction,
     first = math.ceil(start * rate) / rate
     earliest = max(start, t + 1 / rate - length)
     aligned = math.ceil(earliest * rate) / rate
-    options = (aligned, earliest, first, t)
+    # At the end of an interval, moving forward can leave too little
+    # footage. Also try the preceding source frame and the latest start
+    # that leaves a full take, on both the source and output grids.
+    previous = math.floor(start * rate) / rate
+    last = min(right - length, t)
+    source_start = math.floor(last * rate) / rate
+    tick_start = t - math.ceil((t - last) * fps) / fps
+    options = (aligned, earliest, first, previous, last, source_start, tick_start, left, t)
     best = None
     for begin in dict.fromkeys(options):
-        if begin > t:
+        if not left <= begin <= t:
             continue
         stop = min(begin + length, right)
+        if stop <= t:
+            continue
         window = fit_frame_window(begin, stop, fps, [t], rate)
         if window is not None:
             if stop - begin == length:
@@ -98,7 +107,9 @@ def _playable_seconds(cuts, rate, fps):
 
 
 def plan_duration_at(plan: SelectionPlan, rate: Fraction, fps: Fraction) -> Fraction | None:
-    cuts = ((s.cut_in_rel, s.cut_out_rel, [r.time_rel for r in s.evidence]) for s in plan.segments)
+    cuts = ((s.cut_in_rel, s.cut_out_rel,
+             [r.time_rel for r in s.evidence if s.anchor_img_id is None or r.img_id == s.anchor_img_id])
+            for s in plan.segments)
     return _playable_seconds(cuts, rate, fps)
 
 
@@ -214,7 +225,7 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
                     continue
                 window = None
                 if verified_fps is not None:
-                    adjusted = _keep_picture(start, end, right, t, verified_fps, output_fps)
+                    adjusted = _keep_picture(start, end, left, right, t, verified_fps, output_fps)
                     if adjusted is None or adjusted[1] - adjusted[0] < minimum:
                         frame_limited = True
                         continue
@@ -227,7 +238,8 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
                 if window is not None and len(refs) > 1:
                     # A higher count of secondary pictures must never win
                     # over the picture for which this cut was selected.
-                    refs = [r for r in refs if displays_picture(*window, output_fps, r[3], verified_fps)]
+                    refs = [ref] + [r for r in refs if r != ref
+                                    and displays_picture(*window, output_fps, r[3], verified_fps)]
                 yield end - start == take, (start, end, anchor, selected, refs)
 
     while len(chosen) < params.max_segments:
@@ -239,7 +251,7 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
             # whole output frames do not. Only spend unused source time.
             if verified_fps is None or remaining < min(params.min_take_s, duration_s):
                 break
-            cuts = ((a, b, [r[3] for r in refs]) for a, b, _, _, refs in chosen)
+            cuts = ((a, b, [refs[0][3]]) for a, b, _, _, refs in chosen)
             visible = _playable_seconds(cuts, verified_fps, output_fps)
             if visible is None or target - visible <= params.tolerance_s:
                 break
@@ -282,7 +294,8 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
         segments.append(SegmentDraft(segment_id=f"seg{index + 1:03d}", source_id=anchor.source_id,
                                      cut_in_rel=start, cut_out_rel=end, view_id=anchor.view_id,
                                      reason=selected.reason, evidence=evidence,
-                                     relevance=selected.relevance, confidence=selected.confidence))
+                                     relevance=selected.relevance, confidence=selected.confidence,
+                                     anchor_img_id=refs[0][2] if verified_fps and len(refs) > 1 else None))
 
     if not segments:
         return SelectionPlan(
