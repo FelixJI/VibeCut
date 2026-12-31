@@ -314,3 +314,62 @@ def test_a_secondary_image_cannot_hide_a_lost_anchor_on_reopen(rate, count, targ
     shot["anchor_img_id"] = "unlisted"
     with pytest.raises(ValueError, match="证据"):
         sequence_from_analysis(data, sources, chosen_clock)
+
+
+@pytest.mark.parametrize("fps", [F(30), F(30000, 1001)])
+@pytest.mark.parametrize("partial_view", ["eq-30", "eq+30"])
+def test_retiming_a_person_shot_respects_partial_pictures_outside_the_initial_cut(fps, partial_view):
+    rate = F(3, 2)
+    samples = plan_sampling(F(2), samples=3, verified_fps=rate)
+    windows = discover_candidates((), samples, source_id="s")
+    window = next(c for c in windows if c.view_id == "eq-30")
+    observations = tuple(
+        Observation(f"s{i:02d}.{view}", t, view, ("person",), "group", "good", "static",
+                    "partial" if view == partial_view and i == 2 else "primary")
+        for view in ("eq-30", "eq+30") for i, t in enumerate(samples.times)
+    )
+    # The centered proposal excludes the partial sample. Moving forward to
+    # the middle source frame would bring that sample back into the take.
+    plan = build_selection_plan(
+        windows, (decision(window, samples.times[1], image="s01.eq-30"),),
+        parse_focus("人物优先，剪出1秒"), samples.duration_s, observations=observations,
+        verified_fps=rate, project_fps=fps,
+    )
+    shot, = plan.segments
+    assert plan.status == "complete" and shot.duration_rel == 1
+    assert shot.evidence[0].img_id == "s01.eq-30"
+    assert (shot.cut_out_rel <= samples.times[2]) == (partial_view == "eq-30")
+    left, right = _whole_frames(shot.cut_in_rel, shot.cut_out_rel, fps, [samples.times[1]], make_source(fps=rate))
+    assert left <= samples.times[1] < right
+
+
+@pytest.mark.parametrize("fps", [F(30), F(30000, 1001)])
+def test_fractional_room_before_an_occupied_cut_can_keep_a_full_second(fps):
+    rate = F(76, 25)
+    samples = plan_sampling(24 / rate, samples=12, verified_fps=rate)
+    windows = discover_candidates((), samples, source_id="s")
+    by_id = {c.candidate_id: c for c in windows}
+    early, later = by_id["c0002"], by_id["c0005"]
+    focus = replace(parse_focus("风景优先"), target_duration_s=F(303, 100))
+    choices = (decision(early, samples.times[2], .8, "s02.p+090L"),
+               decision(later, samples.times[3], .99, "s03.eq-30"))
+    result = build_selection_plan(windows, choices, focus, samples.duration_s, verified_fps=rate, project_fps=fps)
+    first, second = result.segments
+    assert result.status == "complete" and 3 <= result.total_duration_s <= focus.target_duration_s
+    assert early.start_rel <= first.cut_in_rel and first.duration_rel >= 1
+    assert first.cut_out_rel <= second.cut_in_rel == F(149, 76)
+    for shot, choice in zip(result.segments, choices, strict=True):
+        assert shot.evidence[0].img_id == choice.img_ids[0]
+        begin, end = _whole_frames(shot.cut_in_rel, shot.cut_out_rel, fps, list(choice.times_rel), make_source(fps=rate))
+        assert begin <= choice.times_rel[0] < end
+
+
+def test_capped_evidence_keeps_its_original_order_with_a_later_primary_picture():
+    windows = tuple(CandidateWindow(f"c{i}", "s", F(i), F(i + 4), "eq", "coverage", .5) for i in range(5))
+    choices = tuple(decision(c, c.start_rel + 2, .9 if i == 4 else .5, f"image{i}") for i, c in enumerate(windows))
+    args = windows, choices, parse_focus("剪出30秒"), F(60)
+    original, = build_selection_plan(*args).segments
+    timed, = build_selection_plan(*args, verified_fps=F(30), project_fps=F(30)).segments
+    assert timed.evidence == original.evidence
+    assert [e.img_id for e in timed.evidence] == ["image0", "image1", "image2", "image4"]
+    assert timed.anchor_img_id == "image4"

@@ -44,8 +44,10 @@ def _clip_window(center: Fraction, length: Fraction, duration: Fraction) -> tupl
     return start, end
 
 
-def _keep_picture(start: Fraction, end: Fraction, left: Fraction, right: Fraction, t: Fraction,
-                  rate: Fraction, fps: Fraction) -> tuple[Fraction, Fraction, tuple[Fraction, Fraction]] | None:
+def _keep_picture(
+    start: Fraction, end: Fraction, left: Fraction, right: Fraction, t: Fraction,
+    rate: Fraction, fps: Fraction, minimum: Fraction,
+) -> tuple[Fraction, Fraction, tuple[Fraction, Fraction]] | None:
     """Return the take and its playable window on one output clock."""
     window = fit_frame_window(start, end, fps, [t], rate)
     if window is not None:
@@ -65,21 +67,33 @@ def _keep_picture(start: Fraction, end: Fraction, left: Fraction, right: Fractio
     last = min(right - length, t)
     source_start = math.floor(last * rate) / rate
     tick_start = t - math.ceil((t - last) * fps) / fps
-    options = (aligned, earliest, first, previous, last, source_start, tick_start, left, t)
-    best = None
-    for begin in dict.fromkeys(options):
-        if not left <= begin <= t:
-            continue
-        stop = min(begin + length, right)
-        if stop <= t:
-            continue
-        window = fit_frame_window(begin, stop, fps, [t], rate)
-        if window is not None:
-            if stop - begin == length:
-                return begin, stop, window
-            if best is None or begin < best[0]:
-                best = begin, stop, window
-    return best
+
+    def find_take(starts):
+        best = None
+        for begin in dict.fromkeys(starts):
+            if not left <= begin <= t:
+                continue
+            stop = min(begin + length, right)
+            if stop <= t or stop - begin < minimum:
+                continue
+            window = fit_frame_window(begin, stop, fps, [t], rate)
+            if window is not None:
+                if stop - begin == length:
+                    return begin, stop, window
+                if best is None or begin < best[0]:
+                    best = begin, stop, window
+        return best
+
+    take = find_take((aligned, earliest, first, previous, last, source_start, tick_start, left, t))
+    if take is not None:
+        return take
+
+    # Snapping to the next input frame can shorten the take below the
+    # minimum. Allow up to one output tick before that frame, then try
+    # the first phase with the anchor exactly on an output tick.
+    lead = max(last, math.ceil(last * rate) / rate - 1 / fps)
+    next_tick = t - math.floor((t - lead) * fps) / fps
+    return find_take((lead, next_tick))
 
 
 def _merge_selected(items):
@@ -203,30 +217,32 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
                 left, right = lo, hi
                 a, b = _clip_window(t - lo, take, hi - lo)
                 start, end = lo + a, lo + b
-                if focus.priority == "person" and any(
-                    o.view_id == anchor.view_id and o.person_framing == "partial"
-                    and start <= o.time_rel < end for o in observations
-                ):
-                    # A right boundary is exclusive. On the left use the midpoint
-                    # to the anchor so that the partial sample stays outside.
+                if focus.priority == "person":
+                    # Moving a cut can bring a partial picture back inside.
+                    # Bound all later adjustments, preserving an already
+                    # clean start even if it is before the midpoint.
                     for o in observations:
                         if (o.view_id == anchor.view_id and o.person_framing == "partial"
-                                and lo <= o.time_rel < hi):
+                                and left <= o.time_rel < right):
                             if o.time_rel < t:
-                                left = max(left, (o.time_rel + t) / 2)
+                                midpoint = (o.time_rel + t) / 2
+                                if o.time_rel < start:
+                                    midpoint = min(start, midpoint)
+                                left = max(left, midpoint)
                             else:
                                 right = min(right, o.time_rel)
                     if t >= right:
                         continue
-                    a, b = _clip_window(t - left, min(take, right - left), right - left)
-                    start, end = left + a, left + b
+                    if start < left or end > right:
+                        a, b = _clip_window(t - left, take, right - left)
+                        start, end = left + a, left + b
                 minimum = min(params.min_take_s, duration_s)
                 if end - start < minimum:
                     continue
                 window = None
                 if verified_fps is not None:
-                    adjusted = _keep_picture(start, end, left, right, t, verified_fps, output_fps)
-                    if adjusted is None or adjusted[1] - adjusted[0] < minimum:
+                    adjusted = _keep_picture(start, end, left, right, t, verified_fps, output_fps, minimum)
+                    if adjusted is None:
                         frame_limited = True
                         continue
                     start, end, window = adjusted
@@ -236,11 +252,9 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
                 if focus.priority == "person" and not valid_person_cut(anchor, start, end, refs, observations):
                     continue
                 if window is not None and len(refs) > 1:
-                    # A higher count of secondary pictures must never win
-                    # over the picture for which this cut was selected.
-                    refs = [ref] + [r for r in refs if r != ref
-                                    and displays_picture(*window, output_fps, r[3], verified_fps)]
-                yield end - start == take, (start, end, anchor, selected, refs)
+                    refs = [r for r in refs if displays_picture(*window, output_fps, r[3], verified_fps)]
+                # Track the deciding picture separately from citation order.
+                yield end - start == take, (start, end, anchor, selected, (ref, refs))
 
     while len(chosen) < params.max_segments:
         remaining = target - total
@@ -251,7 +265,7 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
             # whole output frames do not. Only spend unused source time.
             if verified_fps is None or remaining < min(params.min_take_s, duration_s):
                 break
-            cuts = ((a, b, [refs[0][3]]) for a, b, _, _, refs in chosen)
+            cuts = ((a, b, [primary[3]]) for a, b, _, _, (primary, _) in chosen)
             visible = _playable_seconds(cuts, verified_fps, output_fps)
             if visible is None or target - visible <= params.tolerance_s:
                 break
@@ -286,7 +300,8 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
             total = replacement[1] - replacement[0]
 
     segments = []
-    for index, (start, end, anchor, selected, refs) in enumerate(sorted(chosen, key=lambda item: item[0])):
+    for index, (start, end, anchor, selected, citations) in enumerate(sorted(chosen, key=lambda item: item[0])):
+        primary, refs = citations
         evidence = tuple(EvidenceRef(candidate_id=cand.candidate_id, time_rel=t, view_id=cand.view_id,
                                      img_id=iid, source_id=cand.source_id,
                                      direction=direction_of(cand, sel) if direction_of else None)
@@ -295,7 +310,7 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
                                      cut_in_rel=start, cut_out_rel=end, view_id=anchor.view_id,
                                      reason=selected.reason, evidence=evidence,
                                      relevance=selected.relevance, confidence=selected.confidence,
-                                     anchor_img_id=refs[0][2] if verified_fps and len(refs) > 1 else None))
+                                     anchor_img_id=primary[2] if verified_fps and len(refs) > 1 else None))
 
     if not segments:
         return SelectionPlan(
