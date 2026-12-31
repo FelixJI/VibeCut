@@ -298,7 +298,7 @@ def analyze(
         with _StageTimer(metering, "select"):
             plan, select_diagnostics = _select(
                 source, asset, cache, client, config, focus, candidates, observations,
-                sampling, metering, cancel_event, selection_params,
+                sampling, metering, cancel_event, selection_params, project_fps,
             )
         if cancel_event.is_set():
             raise ModelCancelledError("cancelled before result validation")
@@ -515,7 +515,7 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
     return observations, partial_reason
 
 
-def _select(source, asset, cache, client, config, focus, candidates, observations, sampling, metering, cancel_event, selection_params):
+def _select(source, asset, cache, client, config, focus, candidates, observations, sampling, metering, cancel_event, selection_params, project_fps=None):
     diagnostics: list[dict] = []
     obs_by_view_time: dict[tuple[str, Fraction], Observation] = {}
     for o in observations:
@@ -612,7 +612,8 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
 
     duration = sampling.duration_s
     plan = build_selection_plan(candidates, tuple(selections), focus, duration, selection_params,
-                                direction_of=direction_of, observations=observations)
+                                direction_of=direction_of, observations=observations,
+                                verified_fps=source.video.fps, project_fps=project_fps)
     if focus.priority == "person" and selections and not plan.segments:
         diagnostics.append({"stage": "select", "code": "no-usable-person-cut",
                             "message": "裁切后没有满足时长和人物构图要求的片段，请复核候选。"})
