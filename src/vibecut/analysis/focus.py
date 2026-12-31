@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from fractions import Fraction
+from itertools import chain
 
 MAX_FOCUS_TEXT = 500
 MAX_TERMS = 4
@@ -41,7 +42,7 @@ _LOCAL_BEFORE = re.compile(
     r"|(?:尾|后|时刻|时间点)都)"
     r"(?:只?(?:要|保留|留|选取|挑选|取|挑|剪|截取|选|来))?|第|"
     r"(?:不要|去掉|排除|跳过|删掉)(?:片头|片尾)?(?:开头|结尾|最?[前后]面?)?)"
-    r"的?(?:总?时长|长度|总?长)?(?:是|有|为|控制在|最多|最少|至少|至多|不要超过|别超过|不超过)?(?:大概|大约|约)?$"
+    r"的?(?:总?时长|长度|总?长)?(?:是|有|为|控制在|最多|最少|至少|至多|不要超过|别超过|不超过)?[:：]?(?:大概|大约|约)?$"
 )
 _LOCAL_AFTER = re.compile(
     r"^长?的?(?:360°?)?(?:全景)?(?:原片|原始?视频|片源|(?:视频)?素材|片头|片尾|(?:短片|短?视频)(?:剪|压缩|精简|缩))"
@@ -153,8 +154,8 @@ def _amount(token: str | None) -> Fraction:
 
 def _duration_from_text(text: str, default: Fraction) -> Fraction:
     """Prefer the requested total over durations of the input and its parts."""
-    totals: set[Fraction] = set()
-    other: set[Fraction] = set()
+    groups: list[list[re.Match[str]]] = []
+    totals: list[list[re.Match[str]]] = []
     matches = list(_DURATION_RE.finditer(text))
     ambiguous = "无法确定唯一成片时长，请用 --target-duration 指定总秒数"
     # Bare clocks normally name positions. A requested length in clock
@@ -169,11 +170,11 @@ def _duration_from_text(text: str, default: Fraction) -> Fraction:
         before = "".join(text[left:match.start()].split())
         after = "".join(text[match.end():right].split())
         # A bare written 分 can describe a score, composition or emphasis.
-        total = _TOTAL_BEFORE.search(before)
+        total = _TOTAL_BEFORE.search(before) or _TOTAL_AFTER.search(after)
         minutes = match["minutes"] or match["hour_minutes"]
         if (match["unit"] == "分" and not match["half"] and not match["extra"]
                 and not minutes.isdecimal() and "." not in minutes
-                and not (total or _RANGE.fullmatch(before))):
+                and not (total or _RANGE.fullmatch(before) or _RANGE.fullmatch(after))):
             continue
         if before.endswith("分之") or after.startswith("热度"):
             continue
@@ -184,10 +185,15 @@ def _duration_from_text(text: str, default: Fraction) -> Fraction:
         if (local and text[:matches[i - 1].start()].rstrip().endswith(("每", "每隔"))
                 and re.fullmatch(r"只?(?:选取|保留|留|取|挑|剪|截取|选)", before)):
             continue
-        if local and (connected or (before == "、" and not _TOTAL_AFTER.search(after))
+        if local and (connected or (before in ("、", "和", "及", "与") and not _TOTAL_AFTER.search(after))
                       or re.fullmatch(r"(?:和|及|与|、)(?:开头|结尾|最?[前后]面?)", before)):
             continue
-        local = bool(_LOCAL_BEFORE.search(before) or _LOCAL_AFTER.search(after)
+        # A requested intro or outro can itself be the output.
+        suffix = _LOCAL_AFTER.search(after)
+        component = suffix and not (total and suffix[0].endswith(("片头", "片尾")))
+        local = bool(_LOCAL_BEFORE.search(before) or component
+                     or (before.endswith(("前", "后", "前面", "后面"))
+                         and re.match(r"^(?:都|也)?(?:不要|去掉|排除|跳过|删掉|略过)", after))
                      or (match["hours"] and not total and (
                          before.endswith(("全景长", "视频长")) or re.match(r"^长?的?(?:360°?)?(?:全景|视频)", after)
                      ))
@@ -195,6 +201,20 @@ def _duration_from_text(text: str, default: Fraction) -> Fraction:
                      or (_RANGE.fullmatch(after) and before.endswith(("选", "保留", "取", "从", "在"))))
         if local:
             continue
+        # Keep alternatives in one scope even when only the last amount
+        # has a qualifier ("10秒或20秒的短片"). A later, unrelated range
+        # must not inherit a previous target.
+        if not connected or not groups or groups[-1][-1] is not matches[i - 1]:
+            groups.append([])
+        groups[-1].append(match)
+        if total:
+            totals.append(groups[-1])
+
+    # Select the scope before interpreting numbers. "日落两三秒" can
+    # remain a preference when the whole film has an explicit length.
+    options = set()
+    for match in chain.from_iterable(totals or groups):
+        minutes = match["minutes"] or match["hour_minutes"]
         if match["range_start"] or match["unit"] in ("分多钟", "分来钟"):
             raise FocusError(ambiguous)
         seconds = match["seconds"] or match["extra"] or match["hour_seconds"]
@@ -207,13 +227,7 @@ def _duration_from_text(text: str, default: Fraction) -> Fraction:
             value += Fraction(1, 2)
         if match["negative"]:
             value = -value
-        if total or _TOTAL_AFTER.search(after):
-            totals.add(value)
-        elif connected and totals:
-            totals.add(value)
-        else:
-            other.add(value)
-    options = totals or other
+        options.add(value)
     if len(options) > 1:
         raise FocusError(ambiguous)
     if not options:
