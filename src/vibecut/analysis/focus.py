@@ -63,7 +63,12 @@ _PERSON_TERMS = ("人物", "人们", "有人", "人像", "人物优先", "舞者
 _SCENERY_TERMS = ("风景", "景色", "景", "山水", "山", "天空", "云", "云海", "海", "湖", "日落", "夕阳", "日出", "朝霞",
                   "晚霞", "建筑", "城市", "夜景", "星空", "银河", "雪", "花", "树", "森林", "草原", "海边")
 _ACTION_TERMS = ("运动", "动作", "跳", "跑", "奔跑", "滑", "滑雪", "滑板", "冲浪", "骑行", "驾驶", "飞", "飞行")
-_EXCLUDE_PREFIX = ("不要", "排除", "不含", "别拍", "避免")
+# A following verb cannot disambiguate 尽量别有人 from 辨别有人的画面.
+# Require a clause boundary or an explicit modifier for imperative 别.
+_DONT = r"(?:(?<!\w)|请|千万|一定|务必|尽量|尽可能|最好|还是|可|切记|记得|注意|但|也|都|就|(?:镜头|画面)[中里]?)别"
+# Keep the positive clause of 只要旋转木马别让人物入镜 intact.
+_SWITCH = re.compile(rf"((?:只要|只留|保留|拍|想要|剪出|只看)\w{{2,{MAX_TERM_LEN}}}?)(?=别[让拍])")
+_EXCLUDE_PREFIX = ("不要", "排除", "不含", _DONT + "拍", "避免")
 _INCLUDE_PREFIX = ("包含", "要包括", "需要", "优先拍", "重点拍")
 # A directly excluded person is not a reason to enter person-only selection.
 # Keep the original request in the prompt, including every exclusion.
@@ -71,12 +76,9 @@ _PEOPLE_WORDS = ("人物", "人像", "人们", "有人", "人群", "行人", "�
 _PERSON_NAMES = "|".join(sorted(set(_PERSON_TERMS + _PEOPLE_WORDS), key=lambda s: (-len(s), s)))
 _HINT_VERBS = "|".join((*_INCLUDE_PREFIX, "包括"))
 _PERSON_MODIFIERS = r"再|让|把|有|出现|拍[到摄]?|看到?|其他|任何|带有|(?:镜头|画面)[中里]|" + _HINT_VERBS
-# An adverb can precede 别 in a prohibition such as 尽量别出现人物.
-# Require the following action there, and keep 识别、告别 intact.
 _EXCLUSION = (
     r"(?:" + "|".join(_EXCLUDE_PREFIX)
-    + r"|不想要?|不需要|不希望|避开|不带|不拍|不让|[剪裁删][去掉除]|去掉|不|没有|无|勿|(?<!\w)别|请别|千万别"
-    + r"|(?<![特分识告])别(?=\s*(?:" + _PERSON_MODIFIERS + r")))"
+    + r"|不想要?|不需要|不希望|避开|不带|不拍|不让|[剪裁删][去掉除]|去掉|不|没有|无|勿|" + _DONT + ")"
 )
 _NEGATED_HINT = re.compile(_EXCLUSION + r"(?:\s*(?:再|" + _HINT_VERBS + r")){1,4}")
 _EXCLUDED_PERSON = re.compile(
@@ -91,6 +93,7 @@ _PEOPLE_AFTER = re.compile(
 
 def excludes_people(text: str) -> bool:
     """Use the same direct exclusions for priority and for visual evidence."""
+    text = _SWITCH.sub(r"\1，", text)
     return bool(_PEOPLE_AFTER.search(text)) or any(
         m["who"] in _PEOPLE_WORDS or m["who"] == "人" for m in _EXCLUDED_PERSON.finditer(text)
     )
@@ -143,15 +146,13 @@ class FocusSpec:
 def _extract_terms_after(text: str, prefixes: tuple[str, ...]) -> tuple[str, ...]:
     terms: list[str] = []
     for prefix in prefixes:
-        idx = text.find(prefix)
-        while idx >= 0:
-            rest = text[idx + len(prefix):].lstrip(" \t\u3000：:")
+        for match in re.finditer(prefix, text):
+            rest = text[match.end():].lstrip(" \t\u3000：:")
             term = _SPLIT_RE.split(rest, maxsplit=1)[0].strip("：:!?！？")
             if term and len(term) <= MAX_TERM_LEN and term not in terms:
                 terms.append(term)
             if len(terms) >= MAX_TERMS:
                 return tuple(terms)
-            idx = text.find(prefix, idx + len(prefix))
     return tuple(terms)
 
 
@@ -295,12 +296,13 @@ def parse_focus(
 
     # Keep the user's wording intact, but never repeat a negated request
     # as an affirmative instruction in the structured selection prompt.
-    include = _extract_terms_after(_NEGATED_HINT.sub(" ", text), _INCLUDE_PREFIX)
-    exclude = _extract_terms_after(text, _EXCLUDE_PREFIX)
+    clauses = _SWITCH.sub(r"\1，", text)
+    include = _extract_terms_after(_NEGATED_HINT.sub(" ", clauses), _INCLUDE_PREFIX)
+    exclude = _extract_terms_after(clauses, _EXCLUDE_PREFIX)
 
     # A stage alone is not a performer. Preserve the original dance signal
     # even when the name of a dance is followed by a modifier.
-    positive = _EXCLUDED_PERSON.sub(" ", _PEOPLE_AFTER.sub(" ", text)).replace("舞台", "")
+    positive = _EXCLUDED_PERSON.sub(" ", _PEOPLE_AFTER.sub(" ", clauses)).replace("舞台", "")
     person = _count_terms(positive, _PERSON_TERMS)
     scenery = _count_terms(text, _SCENERY_TERMS)
     action = _count_terms(text, _ACTION_TERMS)

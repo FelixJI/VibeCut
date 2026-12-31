@@ -162,10 +162,23 @@ def test_excluded_people_and_word_fragments_do_not_force_person_only_selection(t
     "不要错过演员", "街头表演", "跳舞的朋友", "不要孩子，只拍舞者", "独舞",
     "请识别舞者", "请识别人物，保留他们清晰入镜的片段", "剪出告别舞片段",
     "请识别有人的画面", "分别给演员和舞者一个镜头",
+    "请辨别有人的画面，保留他们清晰入镜的片段", "请甄别有人的画面，保留他们清晰入镜的片段",
+    "请分别让演员入镜", "请识别让人物入镜的画面", "分别拍人物",
     "请剪出独舞的片段", "剪出独舞片段", "剪出街舞比赛", "双人舞的片段", "只保留街舞的精彩片段", "保留民族舞的镜头",
 ])
 def test_performers_still_use_person_framing(text):
-    assert parse_focus(text).priority == "person"
+    focus = parse_focus(text)
+    assert focus.priority == "person"
+    assert "人物" not in focus.exclude_terms
+
+
+@pytest.mark.parametrize("text", ["只要旋转木马别让人物入镜", "只要旋转木马别拍人物", "拍旋转木马别让人物入镜"])
+def test_unpunctuated_switch_keeps_the_subject_and_the_exclusion(text):
+    rows = [replace(picture(str(i), "旋转木马"), person_framing=role)
+            for i, role in enumerate(("primary", "absent"))]
+    focus = parse_focus(text)
+    assert focus.priority != "person"
+    assert set(subject_evidence(focus, rows)) == {"1"}
 
 
 @pytest.mark.parametrize("exclude", [
