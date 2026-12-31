@@ -15,7 +15,47 @@ from fractions import Fraction
 MAX_FOCUS_TEXT = 500
 MAX_TERMS = 4
 MAX_TERM_LEN = 16
-_DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(秒钟?|秒|s|S|分钟|min|分)")
+# Match a source position such as 第1小时5分30秒 as one mention, too.
+_HAN_DIGITS = str.maketrans("零〇一二两三四五六七八九", "001223456789")
+_NUMBER = r"(?:\d*\.\d+|(?:\d+|[零〇一二两三四五六七八九十百千万几]+)(?:点[零〇一二三四五六七八九\d]+)?|半)"
+_HOUR_UNIT = r"(?:个半小时|个?小时|[hH](?![A-Za-z]))"
+_MINUTE_UNIT = r"(?:分[多来]?钟|min(?![A-Za-z])|分(?!辨|制|之|以[上下]))"
+_SECONDS = r"(?:秒钟?(?:\s*半)?|[sS](?![A-Za-z]))"
+_LINK = r"(?:[，,]?(?:或[者是]?|还是)|至|到|[-−－–—~～/])"
+_RANGE = re.compile(_LINK)
+_DURATION_RE = re.compile(
+    r"(?P<clock>(?<!\d)(?<!\d:)\d{1,2}:\d{2}(?::\d{2})?(?![\d:]))|"
+    r"(?P<negative>[-−－负]\s*)?"
+    rf"(?P<range_start>{_NUMBER}\s*{_LINK}\s*)?"
+    rf"(?:(?P<hours>{_NUMBER})\s*(?P<hour_unit>{_HOUR_UNIT})"
+    rf"(?:\s*(?P<hour_minutes>{_NUMBER})\s*{_MINUTE_UNIT})?"
+    rf"(?:\s*(?P<hour_seconds>{_NUMBER})\s*{_SECONDS})?"
+    rf"|(?P<minutes>{_NUMBER})\s*(?P<unit>{_MINUTE_UNIT})"
+    rf"(?:\s*(?:(?P<extra>{_NUMBER})\s*{_SECONDS}|(?P<half>半)))?"
+    rf"|(?P<seconds>{_NUMBER})\s*{_SECONDS})"
+)
+# Only nearby qualifiers count. Do not let e.g. "原片" apply to a later total.
+_TAKE = r"只?(?:要|保留|留|选取|挑选|取|挑|剪|截取|选|来)"
+_EDGE = ("前", "后", "前面", "后面")
+_NEXT_PART = re.compile(r"(?:和|及|与|、)(?:开头|结尾|最?[前后]面?)")
+_LOCAL_BEFORE = re.compile(
+    r"(?:(?:原片|原始?视频|全景视频|片源|素材|拍了|拍摄了|录了)(?:总共|一共|合计|共)?|"
+    r"(?:(?:每(?:隔|小时|个?镜头|个?片段|段|次|个时刻|个|部分)?|各自?|分别|镜头|开头|开始|中间|结尾|片头|片尾)都?"
+    r"|(?:尾|后|时刻|时间点)都)"
+    rf"(?:{_TAKE})?|第|"
+    r"(?:不要|去掉|排除|跳过|删掉)(?:片头|片尾)?(?:开头|结尾|最?[前后]面?)?)"
+    r"的?(?:总?时长|长度|总?长)?(?:是|有|为|控制在|最多|最少|至少|至多|不要超过|别超过|不超过)?[:：]?(?:大概|大约|约)?$"
+)
+_LOCAL_AFTER = re.compile(
+    r"^长?的?(?:360°?)?(?:全景)?(?:原片|原始?视频|片源|(?:视频)?素材|片头|片尾|(?:短片|短?视频)(?:剪|压缩|精简|缩))"
+    r"|^(?:处|时有|出现|出场)|^的?(?:镜头|片段)(?:略过|跳过|去掉|删掉|不要)"
+)
+_TOTAL_BEFORE = re.compile(
+    r"(?:目标|成片|总共|一共|合计(?:用时)?|共|整体|整片|全片|输出|总?时长|总长|片长|"
+    r"剪(?:辑)?[成为出个]|(?:压缩|浓缩|精简|缩)[成为到]|做成|控制在)"
+    r"的?(?:总?时长|长度|总?长)?(?:只?需(?:要)?|只?要|是|为|:|：)?(?:大约|约)?$"
+)
+_TOTAL_AFTER = re.compile(r"^的?(?:成片|短片|短视频)")
 _SPLIT_RE = re.compile(r"[，,。.、;；\s]+")
 
 _PERSON_TERMS = ("人物", "人们", "有人", "人像", "人物优先", "舞者", "演员", "表演", "跳舞", "舞", "脸", "面孔", "身影",
@@ -90,6 +130,124 @@ def _count_terms(text: str, terms: tuple[str, ...]) -> int:
     return sum(text.count(t) for t in terms)
 
 
+def _amount(token: str | None) -> Fraction:
+    """Read one amount, including 十五, 两百零五 or 零五 in 一分零五秒."""
+    if not token:
+        return Fraction()
+    if token == "半":
+        return Fraction(1, 2)
+    whole, _, part = token.partition("点")
+    if whole.isdecimal() or "." in whole:
+        return Fraction(token.replace("点", ".").translate(_HAN_DIGITS))
+
+    # Do not turn 两三秒 or the abbreviated 一百二 into a precise duration.
+    number = re.fullmatch(r"(?:([1-9])百)?(?:([1-9]?)十([1-9]?)|(0?[0-9]))?",
+                          whole.translate(_HAN_DIGITS))
+    unclear = "时长数字不明确，请用 --target-duration 指定总秒数"
+    if not number:
+        raise FocusError(unclear)
+    hundreds, tens, units, single = number.groups()
+    if hundreds and single and len(single) == 1:
+        raise FocusError(unclear)
+    ten = 1 if tens == "" else int(tens or 0)
+    value = 100 * int(hundreds or 0) + 10 * ten + int(units or single or 0)
+    return Fraction(f"{value}.{part.translate(_HAN_DIGITS)}") if part else Fraction(value)
+
+
+def _duration_groups(text: str) -> list[list[re.Match[str]]]:
+    """Bind linked amounts before classifying the request as a whole."""
+    groups: list[list[re.Match[str]]] = []
+    for match in _DURATION_RE.finditer(text):
+        if groups:
+            previous = groups[-1][-1]
+            link = "".join(text[previous.end():match.start()].split())
+            # A minus sign between amounts can be part of the second match.
+            # "前5秒和后3秒都不要" shares the exclusion at the end.
+            paired = (_NEXT_PART.fullmatch(link)
+                      and text[:previous.start()].rstrip().endswith(_EDGE))
+            if paired or _RANGE.fullmatch(link) or (not link and match["negative"]):
+                groups[-1].append(match)
+                continue
+        groups.append([match])
+    return groups
+
+
+def _duration_from_text(text: str, default: Fraction) -> Fraction:
+    """Prefer the requested total over durations of the input and its parts."""
+    groups = _duration_groups(text)
+    totals: list[re.Match[str]] = []
+    fallback: list[re.Match[str]] = []
+    ambiguous = "无法确定唯一成片时长，请用 --target-duration 指定总秒数"
+    local = recurring = False
+    for i, group in enumerate(groups):
+        first, last = group[0], group[-1]
+        left = groups[i - 1][-1].end() if i else 0
+        right = groups[i + 1][0].start() if i + 1 < len(groups) else len(text)
+        before = "".join(text[left:first.start()].split())
+        after = "".join(text[last.end():right].split())
+        total = _TOTAL_BEFORE.search(before) or _TOTAL_AFTER.search(after)
+        if recurring and re.fullmatch(_TAKE, before):
+            recurring = False
+            continue
+        recurring = before.endswith(("每", "每隔"))
+        if local and (before in ("、", "和", "及", "与") and not _TOTAL_AFTER.search(after)
+                      or _NEXT_PART.fullmatch(before)):
+            continue
+        # A requested intro or outro can itself be the output.
+        suffix = _LOCAL_AFTER.search(after)
+        component = suffix and not (total and suffix[0].endswith(("片头", "片尾")))
+        local = bool(_LOCAL_BEFORE.search(before) or component
+                     or (before.endswith(_EDGE)
+                         and re.match(r"^(?:都|也)?(?:不要|去掉|排除|跳过|删掉|略过)", after))
+                     or (first["hours"] and not total and (
+                         before.endswith(("全景长", "视频长")) or re.match(r"^长?的?(?:360°?)?(?:全景|视频)", after)
+                     ))
+                     or (not total and re.match(r"^的?(?:360°?)?全景视频", after))
+                     or (not total and len(group) > 1
+                         and before.endswith(("选", "保留", "取", "从", "在"))))
+        if local:
+            continue
+        if before.endswith("分之") or after.startswith("热度"):
+            continue
+        # Bare clocks usually locate footage. A clock used for a requested
+        # duration needs confirmation in seconds. Preserve portrait ratios.
+        if first["clock"] and (not total or first["clock"] == "9:16"):
+            continue
+        # A bare written 分 can describe a score, composition or emphasis.
+        if (not total and len(group) == 1 and first["unit"] == "分"
+                and not first["half"] and not first["extra"]
+                and not first["minutes"].isdecimal() and "." not in first["minutes"]):
+            continue
+        (totals if total else fallback).extend(group)
+
+    # Select the scope before interpreting numbers. "日落两三秒" can
+    # remain a preference when the whole film has an explicit length.
+    options = set()
+    for match in totals or fallback:
+        minutes = match["minutes"] or match["hour_minutes"]
+        if match["clock"] or match["range_start"] or match["unit"] in ("分多钟", "分来钟"):
+            raise FocusError(ambiguous)
+        seconds = match["seconds"] or match["extra"] or match["hour_seconds"]
+        value = 3600 * _amount(match["hours"]) + 60 * _amount(minutes) + _amount(seconds)
+        if match["hour_unit"] == "个半小时":
+            value += 1800
+        if match["half"]:
+            value += 30
+        elif seconds and match[0].endswith("半"):
+            value += Fraction(1, 2)
+        if match["negative"]:
+            value = -value
+        options.add(value)
+    if len(options) > 1:
+        raise FocusError(ambiguous)
+    if not options:
+        return default
+    value, = options
+    if not 1 <= value <= 600:
+        raise FocusError("成片时长需在 1 至 600 秒内，可用 --target-duration 指定总秒数")
+    return value.limit_denominator(1000)
+
+
 def parse_focus(
     text: str,
     *,
@@ -125,15 +283,7 @@ def parse_focus(
         else:
             priority = "balanced"
 
-    duration = default_duration_s
-    m = _DURATION_RE.search(text)
-    if m:
-        value = Fraction(m.group(1)).limit_denominator(1000)
-        if m.group(2).startswith("分") or m.group(2) in ("min",):
-            value *= 60
-        duration = value
-    if target_duration_s is not None:
-        duration = target_duration_s
+    duration = target_duration_s if target_duration_s is not None else _duration_from_text(text, default_duration_s)
     if not Fraction(1) <= duration <= Fraction(600):
         raise FocusError(f"target duration must be within [1, 600] s (got {duration})")
 
