@@ -164,7 +164,10 @@ def test_performers_still_use_person_framing(text):
     assert parse_focus(text).priority == "person"
 
 
-@pytest.mark.parametrize("exclude", ["不要有人", "不要有人物", "避开人物", "不要出现人物", "排除行人", "剪去人物"])
+@pytest.mark.parametrize("exclude", [
+    "不要有人", "不要有人物", "避开人物", "不要出现人物", "排除行人", "剪去人物",
+    "不含人物", "请避开人物", "请剪去人物", "不要人物入镜", "别让行人出镜", "别让人物入镜",
+])
 def test_people_not_named_in_subjects_can_still_contradict_an_exclusion(exclude):
     rows = [replace(picture(str(i), "旋转木马"), person_framing=role)
             for i, role in enumerate(("primary", "secondary", "partial", "absent"))]
@@ -190,6 +193,9 @@ def test_removing_a_named_subject_does_not_nominate_it(remove):
     ("只要红色热气球", "热气球"),
     ("剪出山地自行车片段", "自行车"),
     ("想看水上飞机", "飞机"),
+    ("只要大型水上飞机", "飞机"),
+    ("只要小型水下机器人", "机器人"),
+    ("只要电动水上摩托", "摩托"),
     ("保留热气球的画面", "气球"),
     ("找红色的风筝", "蓝色风筝"),
 ])
@@ -213,6 +219,28 @@ def test_keep_an_existing_lower_quality_subject_when_another_direction_can_move(
     assert {o.time_rel for o in sent} == set(plan.times)
     assert {c.view_id for c in base} == {c.view_id for c in result}
     assert len(base) == len(result)
+
+
+@pytest.mark.parametrize("first, fallback, movable", [
+    ("good", "poor", False),
+    ("good", "acceptable", False),
+    ("acceptable", "poor", False),
+    ("good", "good", True),
+    ("acceptable", "good", True),
+])
+def test_keep_best_offered_subject_at_each_time(first, fallback, movable):
+    plan, rows, base = crowded()
+    rows[:2] = [replace(o, subjects=("纸鸢",), quality=q)
+                for o, q in zip(rows[:2], (first, fallback), strict=True)]
+    rows[4:] = [replace(rows[4], subjects=("纸鸢",))]
+    # A redundant action can make room without weakening the original evidence.
+    action = replace(base[2], candidate_id="c0005", origin="motion")
+    result = choose(plan, rows, (*base, action))
+    assert (base[0] not in result) == movable
+    assert (action in result) == movable
+    assert all(c in result for c in base[1:])
+    assert len(result) == 5
+    assert any(c.view_id == rows[4].view_id and c not in base for c in result)
 
 
 def test_compare_only_visible_times_and_separate_cached_requests(tmp_path):

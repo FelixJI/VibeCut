@@ -30,9 +30,9 @@ _PREFIX = re.compile(
 )
 _SUFFIX = re.compile(r"的?(?:画面|时刻|部分|片段|镜头|为主(?:体)?|单独留着|就好|优先|即可|重点|也|都|全部)?$")
 _REJECT_ACTION = re.compile(
-    r"^(?:想看|想要|同时|任何|不要再|不要|不想|避免|拒绝|排除|千万|把|别|不|出现|拍到|拍|看到|看见|有|保留|选|留|要|带有|带)+"
+    r"^(?:请|让|含|想看|想要|同时|任何|不要再|不要|不想|避免|拒绝|排除|千万|把|别|不|出现|拍到|拍|看到|看见|有|保留|选|留|要|带有|带)+"
 )
-_BOUNDARY = re.compile(r"不要|不带|不含|没(?:有)?|排除|避开|别拍|[剪裁删][去掉除]|不想看|只想看|只保留|只留|只要|改拍|改为|只拍")
+_BOUNDARY = re.compile(r"不要|不带|不含|没(?:有)?|排除|避开|别拍|别让|不让|[剪裁删][去掉除]|不想看|只想看|只保留|只留|只要|改拍|改为|只拍")
 _JOIN = re.compile(r"、|以及|或者|和|与|或")
 _SAME_IMAGE = re.compile(
     r"(?:必须|需要|要|一起)?(?:同框|(?:同时|一起|一同)(?:出现|入镜|在画面[中里])|在?同一(?:个)?画面(?:中|里)?(?:出现)?)"
@@ -41,7 +41,8 @@ _JOINT_QUALIFIER = re.compile(r"[,，]\s*(?:两者|二者|它们|他们|她们)?
 _IN_FRAME = re.compile(
     r"同一(?:个)?画面[里中]?(?:要)?(?:同时)?(?:有|能看见|看到|包含)|同框的|(?:同时|一起|一同)(?:能|能够)?(?:看到|看见|拍到|出现|有|包含)"
 )
-_PLACE = re.compile(r"^.+?(?:附近|旁边|上空|上方|下方|左侧|右侧|前方|后方|上|中|里|旁|下|边)的?(.{2,})$")
+_PLACE = re.compile(r"^(.+?)(附近|旁边|上空|上方|下方|左侧|右侧|前方|后方|上|中|里|旁|下|边)(的?)(.{2,})$")
+_PEOPLE = re.compile(r"(?:人|人物|人群|行人|人们|路人)(?:入镜|出镜|出现)?")
 _CHINESE = re.compile(r"[\u4e00-\u9fff]{2,}")
 
 
@@ -209,12 +210,16 @@ def _requested(text: str, names: set[str], labels: set[str]):
         # A location qualifies a subject, unless the entire expression is
         # already a known name. Never nominate the background in its place.
         place = _PLACE.match(noun)
-        if (place and noun not in known and "色" not in noun[:place.start(1)]
-                and (place.start(1) >= 3 or "色" in place.group(1))):
-            word = noun = place.group(1)
+        if place and noun not in known:
+            anchor, relation, particle, target = place.groups()
+            # A lone positional character can be part of a compound noun.
+            # Require a separate cue before treating the prefix as a location.
+            if "色" not in anchor and (particle or len(relation) > 1 or "色" in target
+                                      or (len(anchor) >= 2 and anchor in known)):
+                word = noun = target
         found = _matching(noun, labels)
         if not include:
-            if _REJECT_ACTION.sub("", noun) in {"人", "人物", "人群", "行人", "人们", "路人"}:
+            if _PEOPLE.fullmatch(_REJECT_ACTION.sub("", noun)):
                 avoid_people = True
             avoid.update(found)
             avoid.update(_excluded(word, noun, names))

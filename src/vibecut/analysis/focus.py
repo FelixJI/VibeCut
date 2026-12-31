@@ -68,7 +68,7 @@ _INCLUDE_PREFIX = ("包含", "要包括", "需要", "优先拍", "重点拍")
 # A directly excluded person is not a reason to enter person-only selection.
 # Keep the original request in the prompt, including every exclusion.
 _EXCLUDED_PERSON = re.compile(
-    r"(?:" + "|".join(_EXCLUDE_PREFIX) + r"|不想看到?|避开|不带|不拍|[剪裁删][去掉除])(?:出现|拍到|看到|有)?"
+    r"(?:" + "|".join(_EXCLUDE_PREFIX) + r"|不想看到?|避开|不带|不拍|不让|别让|[剪裁删][去掉除])(?:出现|拍到|看到|有)?"
     r"(?:" + "|".join(sorted(_PERSON_TERMS, key=len, reverse=True)) + r")"
 )
 

@@ -13,6 +13,9 @@ from vibecut.analysis.sampling import SamplingPlan
 from vibecut.analysis.subjects import subject_evidence
 
 
+_QUALITY = {"good": 2, "acceptable": 1, "poor": 0}
+
+
 def _window(plan: SamplingPlan, time: Fraction, fps: Fraction) -> tuple[Fraction, Fraction]:
     """Keep the proposed image between its neighbouring samples on the frame grid."""
     index = plan.times.index(time)
@@ -47,6 +50,7 @@ def _spare_view(camera, result, shown, counts, evidence):
         return True
     others = {topic for c in result if c != camera for o in shown[c]
               if o.time_rel == old.time_rel and o.img_id != old.img_id
+              and _QUALITY[o.quality] >= _QUALITY[old.quality]
               for topic in evidence.get(o.img_id, ())}
     return evidence[old.img_id] <= others
 
@@ -115,12 +119,11 @@ def subject_candidates(
     # Offer roughly one four-second window per take and one alternative.
     # The selector still decides whether any of these images should be used.
     remaining = min(10, math.ceil(focus.target_duration_s / 4) + 1)
-    grade = {"good": 2, "acceptable": 1, "poor": 0}
 
     def priority(o):
         distance = min((abs(o.time_rel - t) for t in covered), default=-abs(o.time_rel - plan.duration_s / 2))
         fresh = evidence[o.img_id] - covered.get(o.time_rel, set())
-        return len(fresh - topics), len(fresh), distance, grade[o.quality]
+        return len(fresh - topics), len(fresh), distance, _QUALITY[o.quality]
 
     while pending and remaining:
         topics = set().union(*covered.values())
