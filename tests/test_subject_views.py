@@ -160,6 +160,7 @@ def test_excluded_people_and_word_fragments_do_not_force_person_only_selection(t
 
 @pytest.mark.parametrize("text", [
     "不要错过演员", "街头表演", "跳舞的朋友", "不要孩子，只拍舞者", "独舞",
+    "请识别舞者", "请识别人物，保留他们清晰入镜的片段", "剪出告别舞片段",
     "请剪出独舞的片段", "剪出独舞片段", "剪出街舞比赛", "双人舞的片段", "只保留街舞的精彩片段", "保留民族舞的镜头",
 ])
 def test_performers_still_use_person_framing(text):
@@ -168,6 +169,7 @@ def test_performers_still_use_person_framing(text):
 
 @pytest.mark.parametrize("exclude", [
     "不要有人", "不要有人物", "避开人物", "不要出现人物", "排除行人", "剪去人物",
+    "请不要拍人物", "不需要人物", "不要包含人物", "不要包括人物", "请勿拍摄人物",
     "不含人物", "请避开人物", "请剪去人物", "不要人物入镜", "别让行人出镜", "别让人物入镜",
     "不要让人物入镜", "请不要让人物入镜", "别让任何人物出镜", "不要再出现人物", "不要拍到其他人",
     "不要让画面里出现人物", "不出现人物", "不要把人物拍进去", "人物不要入镜", "人物也去掉",
@@ -179,6 +181,17 @@ def test_people_not_named_in_subjects_can_still_contradict_an_exclusion(exclude)
     assert focus.priority != "person"
     assert set(subject_evidence(focus, rows)) == {"3"}
     assert set(subject_evidence(parse_focus("只要旋转木马"), rows)) == set("0123")
+
+
+@pytest.mark.parametrize("negative", ["不需要", "不要包含", "不要包括", "不要重点拍", "不需要再包含"])
+@pytest.mark.parametrize("subject", ["人物", "风筝"])
+def test_negated_requests_never_set_an_affirmative_model_hint(negative, subject):
+    text = f"包含纸鸢，{negative}{subject}，需要灯塔"
+    focus = parse_focus(text)
+    payload = focus.prompt_identity()
+    assert set(payload["include_terms"]) == {"纸鸢", "灯塔"}
+    assert payload["text"] == text
+    assert focus.priority != "person"
 
 
 def test_literal_negative_character_in_an_observed_name():
