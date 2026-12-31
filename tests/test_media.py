@@ -239,6 +239,41 @@ def test_30000_over_1001_roundtrip(tools, tmp_path):
 
 
 @requires_ffmpeg
+@pytest.mark.parametrize("field,bad", [
+    ("index", 0), ("index", -1), ("index", 2), ("channels", 0), ("channels", True),
+    ("sample_rate", "0"), ("time_base", "0/1"), ("time_base", "1/0"), ("start_pts", "unknown"),
+])
+def test_invalid_audio_report_cannot_register_an_unusable_source(tools, tmp_path, monkeypatch, field, bad):
+    from vibecut.cli import EXIT_RENDER, main
+    from vibecut.core.project import Project
+    from vibecut.media import probe
+
+    video = make_luma_step_video(tools, tmp_path / "v.mp4", width=320, height=160,
+                                 fps=Fraction(10), frames=10, step_frame=4)
+    audio = make_tone_audio(tools, tmp_path / "a.m4a", seconds=1, onset_s=0.25)
+    src = mux_av(tools, video, audio, tmp_path / "av.mp4", audio_offset_s=0)
+    doc = Project.create(tmp_path / "edit", fps=Fraction(10))
+    with doc.exclusive_lock():
+        doc.save()
+    saved = doc.path.read_bytes()
+    read = probe._ffprobe_json
+    seen = []
+
+    def incomplete(tools, path, args, **kwargs):
+        result = read(tools, path, args, **kwargs)
+        if path == src and "-show_format" in args:
+            track, = [s for s in result["streams"] if s["codec_type"] == "audio"]
+            track[field] = bad
+            seen.append(field)
+        return result
+
+    monkeypatch.setattr(probe, "_ffprobe_json", incomplete)
+    assert main(["add-source", str(doc.path), str(src), "--projection", "equirect", "--make-proxy"]) == EXIT_RENDER
+    assert seen == [field] and doc.path.read_bytes() == saved
+    assert not list(doc.path.parent.rglob("*.bin"))
+
+
+@requires_ffmpeg
 def test_audio_video_offset_and_sync(tools, tmp_path):
     """Audio starting 0.25s after video, both marked at abs t=1/3s: the export
     must keep them aligned within 80ms on the shared absolute timeline.
@@ -944,8 +979,33 @@ def test_edit_list_preroll_is_not_display_duration(tools, tmp_path, offset):
     assert content_fingerprint(trimmed) == before
 
 
+@pytest.mark.parametrize("damage", ["prefix", "missing-row", "flags", "count", "stream", "truncated-count"])
+def test_incomplete_packet_table_cannot_supply_display_timing(tmp_path, monkeypatch, damage):
+    from vibecut.media import probe
+
+    table = tmp_path / "packets.txt"
+    rows = ["pts=0|flags=KD", "pts=10|flags=K_", "pts=20|flags=__"]
+    summary = "index=2|nb_read_packets=3"
+    if damage == "prefix":
+        summary = ""
+    elif damage == "missing-row":
+        rows.pop(0)  # Even a missing decoder-only record must be noticed.
+    elif damage == "flags":
+        rows[-1] = "pts=20|flags="
+    elif damage == "count":
+        summary = "index=2|nb_read_packets=4"
+    elif damage == "stream":
+        summary = "index=1|nb_read_packets=3"
+    ending = "" if damage == "truncated-count" else "\n"
+    table.write_text("\n".join([*rows, summary]) + ending, encoding="utf-8")
+    monkeypatch.setattr(probe, "_run_ffprobe_to_tempfile", lambda *a, **k: table)
+    with pytest.raises(probe.ProbeIncompleteError):
+        probe._video_packet_pts(FFmpegTools(Path("ffmpeg"), Path("ffprobe")), tmp_path / "input.mp4", 2)
+    assert not table.exists()
+
+
 @requires_ffmpeg
-@pytest.mark.parametrize("entry", ["render", "proxy"])
+@pytest.mark.parametrize("entry", ["probe", "render", "proxy"])
 def test_corrupt_packet_never_becomes_success(tools, tmp_path, entry):
     src = tmp_path / "corrupt-packet.mp4"
     result = run_ffmpeg(tools, [
@@ -961,7 +1021,12 @@ def test_corrupt_packet_never_becomes_success(tools, tmp_path, entry):
     packet = json.loads(packets.stdout)["packets"][20]
     data = bytearray(src.read_bytes())
     start, size = int(packet["pos"]), int(packet["size"])
-    data[start:start + size] = bytes(size)
+    # Destroy the packet length to exercise the packet reader. For render
+    # and proxy, keep the NAL framing and slice header readable so the
+    # damaged picture still reaches the decoder on a full pass.
+    keep = 0 if entry == "probe" else 16
+    assert size > keep
+    data[start + keep:start + size] = bytes(size - keep)
     src.write_bytes(data)
     # Prove corruption from error-level stderr, not the exit code: rc for
     # recoverable decode errors is version-dependent (6.1.1 rc=0, 9.0.2 non-zero).
@@ -969,8 +1034,14 @@ def test_corrupt_packet_never_becomes_success(tools, tmp_path, entry):
     diag = rejected.stderr.decode("utf-8", "replace").strip()
     assert rejected.returncode != 0 or diag, \
         "fixture must exhibit a real decode error (non-zero exit or error-level stderr)"
-    source = probe_source(src, tools, declared_projection="equirect")
     before = src.read_bytes()
+    if entry == "probe":
+        with pytest.raises(ProbeError):
+            probe_source(src, tools, declared_projection="equirect")
+        assert src.read_bytes() == before
+        return
+    source = probe_source(src, tools, declared_projection="equirect")
+    assert source.video.nb_frames == 60
     existing = tmp_path / "existing.mp4"
     existing.write_bytes(b"previous valid artifact")
     cache = Cache(tmp_path / "cache")
@@ -989,13 +1060,12 @@ def test_corrupt_packet_never_becomes_success(tools, tmp_path, entry):
 
 @requires_ffmpeg
 @pytest.mark.parametrize("entry", ["render", "proxy", "cachehit"])
-def test_rc0_with_error_stderr_never_succeeds(tools, tmp_path, monkeypatch, entry):
-    """rc=0 plus error-level stderr must be rejected (simulated exit contract).
+@pytest.mark.parametrize("fault", ["error", "read", "saturated"])
+def test_rc0_needs_complete_and_clean_diagnostics(tools, tmp_path, monkeypatch, entry, fault):
+    """Error output, a failed read and a lost diagnostic prefix must all block success.
 
-    Why: some FFmpeg builds (6.1.x on CI) exit rc=0 while stderr carries real
-    decode errors, and ffmpeg_argv pins -loglevel error, so any stderr line
-    must fail the run. The diagnostics are SIMULATED onto a real, clean local
-    9.0.2 run; this is not a Linux 6.1.1 real run (that stays with CI).
+    Some FFmpeg builds return 0 on decoder errors. Absence of error-level
+    stderr only means something when both output pipes reached EOF.
     """
     from dataclasses import replace
 
@@ -1028,21 +1098,28 @@ def test_rc0_with_error_stderr_never_succeeds(tools, tmp_path, monkeypatch, entr
         if str(argv[0]) == str(self.ffmpeg) and production:
             assert result.returncode == 0 and not result.stderr_tail, \
                 "simulation precondition: the real run must be clean"
+            if fault == "saturated":
+                return replace(result, stderr_tail=b" " * 65536)
+            if fault == "read":
+                return replace(result, pipes_drained=False)
             return replace(result, returncode=0, stderr_tail=simulated_stderr)
         return result
 
     monkeypatch.setattr(FFmpegTools, "run", run)
+    diagnostic = "Invalid NAL unit size" if fault == "error" else "incomplete"
     if entry == "render":
         result = render_static(make_plan(source), source, tools, tmp_path / "out.mp4", cache=cache)
-        assert result.status == "failed" and "rc=0" in result.error and "Invalid NAL unit size" in result.error
+        assert result.status == "failed" and diagnostic in result.error
+        if fault == "error":
+            assert "rc=0" in result.error
         assert not (tmp_path / "out.mp4").exists()
         assert not cache.root.exists() or not list(cache.root.iterdir())
     elif entry == "proxy":
-        with pytest.raises(ArtifactProcessError, match="Invalid NAL unit size"):
+        with pytest.raises(ArtifactProcessError, match=diagnostic):
             ensure_proxy(source, tools, cache)
         assert not cache.root.exists() or not list(cache.root.iterdir())
     else:  # cachehit: the hot cache's full decode is poisoned, not its bytes
-        with pytest.raises(ExportError, match="Invalid NAL unit size"):
+        with pytest.raises(ExportError, match=diagnostic):
             ensure_proxy(source, tools, cache)
         assert payload.is_file() and payload.read_bytes() == payload_bytes, \
             "rejection must preserve the existing cached payload"
