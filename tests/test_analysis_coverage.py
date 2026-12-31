@@ -171,3 +171,79 @@ def test_multi_picture_recommendation_can_yield_to_an_overlapping_alternative():
     ]
     result = choose_coverage("2", F(12), 2, offers, candidate_of=lambda cut: cut[2])
     assert [row[2] for row in result] == ["alternative", "long"]
+
+
+def schedule(windows, target, duration, mode, *, rate=F(30), clock=F(30), person=False, observations=()):
+    from vibecut.analysis.focus import parse_focus
+    from vibecut.analysis.plan import CandidateWindow, ModelSelection
+    from vibecut.analysis.select import build_selection_plan, plan_duration_at
+
+    candidates, selections = [], []
+    for i, (view, start, end, times, weight) in enumerate(windows):
+        cid = f"c{i}"
+        ids = tuple(f"{view}-{t}" for t in times)
+        candidates.append(CandidateWindow(cid, "pano", F(start), F(end), view, "coverage", 0.6))
+        selections.append(ModelSelection(cid, True, weight, 1.0, "clear", img_ids=ids, times_rel=tuple(map(F, times))))
+    focus = parse_focus("剪出短片", priority="person" if person else "scenery", target_duration_s=F(target))
+    plan = build_selection_plan(tuple(candidates), tuple(selections), focus, F(duration),
+                                coverage_mode=mode, verified_fps=rate, project_fps=clock, observations=observations)
+    assert plan.total_duration_s <= target
+    assert all(a.cut_out_rel <= b.cut_in_rel for a, b in zip(plan.segments, plan.segments[1:]))
+    if plan.segments:
+        playable = plan_duration_at(plan, rate, clock)
+        assert playable is not None and 0 < playable <= target
+    return plan
+
+
+def test_redistribute_duration_without_omitting_a_requested_third():
+    windows = [("a", 0, 2, (1,), .95), ("b", 5, 11, (8,), .75), ("c", 12, 18, (15,), .85)]
+    plan = schedule(windows, 12, 18, "thirds")
+    assert plan.total_duration_s == 12
+    assert coverage_report("thirds", F(18), plan)["covered"] == 3
+    # A shorter target cannot hold three separate one-second shots.
+    short = schedule(windows, 2, 18, "thirds")
+    assert short.total_duration_s == 2 and coverage_report("thirds", F(18), short)["covered"] == 2
+
+
+def test_keep_four_recommended_moments_within_sixteen_seconds():
+    windows = [(str(i), 6 * i, 6 * i + 6, (6 * i + 3,), score)
+               for i, score in enumerate([.60, .81, .81, .72])]
+    normal = schedule(windows, 16, 24, None)
+    covered = schedule(windows, 16, 24, "4")
+    assert normal.total_duration_s == covered.total_duration_s == 16
+    assert coverage_report("4", F(24), normal)["covered"] == 3
+    assert [s.evidence[0].time_rel for s in covered.segments] == [3, 9, 15, 21]
+
+
+def test_one_recommended_event_cannot_be_split_to_fill_a_moment_count():
+    windows = [("a", 0, 8, (1, 3, 5, 7), .95)]
+    plan = schedule(windows, 8, 16, "4")
+    assert len(plan.segments) == 1 and plan.total_duration_s == 8
+    others = [(str(i), 8 + 2 * i, 10 + 2 * i, (9 + 2 * i,), .7) for i in range(3)]
+    alternatives = schedule(windows + others, 8, 16, "4")
+    report = coverage_report("4", F(16), alternatives)
+    assert report["covered"] == 4 and len({m["candidate_id"] for m in report["matches"]}) == 4
+
+
+@pytest.mark.parametrize("rate,clock", [(F(5), F(5)), (F(24000, 1001), F(30000, 1001))])
+def test_adjacent_evidence_keeps_displayed_frames_without_reusing_time(rate, clock):
+    unit = round(rate) / rate
+    moments = [i * unit + x / rate for i, x in enumerate([round(rate) - 1, 3, 2, 1])]
+    windows = [(str(i), 0, unit * 4, (t,), .85) for i, t in enumerate(moments)]
+    result = schedule(windows, 4 * unit, 4 * unit, "4", rate=rate, clock=clock)
+    assert [cut.evidence[0].time_rel for cut in result.segments] == moments
+    assert result.total_duration_s == 4 * unit
+    changed = windows[:1] + [("other", 0, 4 * unit, (moments[0],), .99)] + windows[2:]
+    repeated = schedule(changed, 4 * unit, 4 * unit, "4", rate=rate, clock=clock)
+    assert coverage_report("4", 4 * unit, repeated)["covered"] == 3
+
+
+def test_person_priority_never_uses_a_partial_evidence_frame_for_coverage():
+    from vibecut.analysis.plan import Observation
+
+    windows = [(view, t - 1, t + 1, (t,), .95) for view, t in zip("abc", (1, 5, 9))]
+    images = [Observation(f"{view}-{t}", F(t), view, ("person",), "", "good", "static",
+                          "partial" if view == "b" else "primary") for view, t in zip("abc", (1, 5, 9))]
+    result = schedule(windows, 6, 10, "thirds", person=True, observations=images)
+    assert [s.view_id for s in result.segments] == ["a", "c"]
+    assert coverage_report("thirds", F(10), result)["missing"] == ["中段"]

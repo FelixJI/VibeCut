@@ -20,6 +20,7 @@ import math
 from dataclasses import dataclass
 from fractions import Fraction
 
+from vibecut.analysis.coverage import allocate_coverage, coverage_bounds, coverage_report
 from vibecut.analysis.focus import FocusSpec
 from vibecut.analysis.frames import displays_picture, fit_frame_window
 from vibecut.analysis.framing import compare_person_moments, recurring_views, stable_person_spans, steady_person, valid_person_cut
@@ -138,15 +139,43 @@ def build_selection_plan(
     verified_fps: Fraction | None = None,
     project_fps: Fraction | None = None,
     observations: tuple[Observation, ...] | list[Observation] = (),
+    coverage_mode: str | None = None,
 ) -> SelectionPlan:
     # A single sequence must play on one clock. Never combine cuts
     # playable only at the project rate with source-rate-only cuts.
     params = params or SelectionParams()
 
-    def plan_at(fps):
+    def plan_at(fps, mode=None):
         return _build_plan(candidates, selections, focus, duration_s, params,
-                           direction_of, observations, verified_fps, fps)
+                           direction_of, observations, verified_fps, fps, mode)
 
+    normal = _ordinary_plan(plan_at, verified_fps, project_fps, focus.target_duration_s, params.tolerance_s)
+    if coverage_mode is None:
+        return normal
+
+    # Do not switch a playable project to a different clock just to improve
+    # distribution. Keep the original result on an equal score.
+    project = project_fps or verified_fps
+
+    def merit(plan):
+        length = plan.total_duration_s
+        direct = True
+        if verified_fps is not None:
+            length = plan_duration_at(plan, verified_fps, project)
+            if length is None:
+                direct = False
+                length = plan_duration_at(plan, verified_fps, verified_fps)
+        if length is None:
+            return -1, Fraction(0), False
+        return coverage_report(coverage_mode, duration_s, plan)["covered"], length, direct
+
+    choices = [normal, plan_at(project, coverage_mode)]
+    if not merit(normal)[2]:
+        choices.append(plan_at(verified_fps, coverage_mode))
+    return max(choices, key=merit)
+
+
+def _ordinary_plan(plan_at, verified_fps, project_fps, target, tolerance):
     plan = plan_at(project_fps or verified_fps)
     if (verified_fps and project_fps and project_fps != verified_fps
             and plan.status != "complete"):
@@ -157,13 +186,13 @@ def build_selection_plan(
         # when whole source frames bring a short cut within tolerance.
         if original.status == "complete":
             duration = plan_duration_at(original, verified_fps, verified_fps)
-            if duration is not None and focus.target_duration_s - duration <= params.tolerance_s:
+            if duration is not None and target - duration <= tolerance:
                 return original
     return plan
 
 
 def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
-                observations, verified_fps, output_fps):
+                observations, verified_fps, output_fps, coverage_mode):
     by_id = {c.candidate_id: c for c in candidates}
     items = []
     for sel in selections:
@@ -200,8 +229,9 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
         return score * float((1 + stability) / 2)
 
     frame_limited = False
+    times = sorted({t for _, s in items for t in s.times_rel}) if coverage_mode else ()
 
-    def available_cuts(group, remaining, occupied):
+    def available_cuts(group, remaining, occupied, placement=None):
         nonlocal frame_limited
         intervals = [(group["start"], group["end"])]
         for used_start, used_end, *_ in occupied:
@@ -215,8 +245,12 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
                 if not lo <= t < hi:
                     continue
                 left, right = lo, hi
-                a, b = _clip_window(t - lo, take, hi - lo)
-                start, end = lo + a, lo + b
+                if placement:
+                    left, right = coverage_bounds(lo, hi, t, times, verified_fps, take, placement)
+                    if not left <= t < right:
+                        continue
+                a, b = _clip_window(t - left, take, right - left)
+                start, end = left + a, left + b
                 after = None
                 if focus.priority == "person":
                     # A partial picture at the end is excluded by a half-open
@@ -255,13 +289,27 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
                 if window is not None and len(refs) > 1:
                     refs = [r for r in refs if displays_picture(*window, output_fps, r[3], verified_fps)]
                 # Track the deciding picture separately from citation order.
-                yield end - start == take, (start, end, anchor, selected, (ref, refs))
+                yield end - start == take, (start, end, anchor, selected, (ref, refs)), t
+
+    if coverage_mode:
+        def offers(length, occupied, placement):
+            for group in groups:
+                for _, cut, at in available_cuts(group, length, occupied, placement):
+                    start, end, anchor, selected, _ = cut
+                    score = (person_weight(start, end, anchor, selected)
+                             if focus.priority == "person" else selected.weight)
+                    yield at, score, cut
+
+        chosen = allocate_coverage(coverage_mode, duration_s, target, min(params.min_take_s, duration_s),
+                                   params.max_segments, output_fps if verified_fps else None, offers)
+        total = sum((end - start for start, end, *_ in chosen), Fraction(0))
+    covered = len(chosen)
 
     while len(chosen) < params.max_segments:
         remaining = target - total
         if remaining <= 0:
             break
-        if chosen and remaining <= params.tolerance_s:
+        if chosen and remaining <= params.tolerance_s and not coverage_mode:
             # The source intervals may just meet tolerance while their
             # whole output frames do not. Only spend unused source time.
             if verified_fps is None or remaining < min(params.min_take_s, duration_s):
@@ -273,8 +321,10 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
         options = []
         for group in groups:
             group_score = max(s.weight for _, s in group["items"])
-            for full, cut in available_cuts(group, remaining, chosen):
+            for full, cut, _ in available_cuts(group, remaining, chosen):
                 start, end, anchor, selected, _ = cut
+                if coverage_mode and any(anchor == used[2] for used in chosen):
+                    continue
                 score = (person_weight(start, end, anchor, selected)
                          if focus.priority == "person" else group_score)
                 options.append(((full, score, selected.weight), cut))
@@ -287,12 +337,12 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
     # A high-scoring middle cut can strand two unusably short tails.
     # Only rescue a short scenery plan when one continuous, selected view
     # meets the original budget. Other views may interleave in time order.
-    if focus.priority == "scenery" and target - total > params.tolerance_s and params.max_segments > 0:
+    if covered < 2 and focus.priority == "scenery" and target - total > params.tolerance_s and params.max_segments > 0:
         by_view = sorted(items, key=lambda item: (item[0].source_id, item[0].view_id))
         alternatives = (
             cut
             for group in _merge_selected(by_view)
-            for _, cut in available_cuts(group, target, ())
+            for _, cut, _ in available_cuts(group, target, ())
             if target - (cut[1] - cut[0]) <= params.tolerance_s
         )
         replacement = max(alternatives, key=lambda cut: cut[3].weight, default=None)
