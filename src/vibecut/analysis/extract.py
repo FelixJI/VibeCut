@@ -33,7 +33,7 @@ _THUMB_WIDTH = 192
 _THUMB_HEIGHT = 96
 
 
-def _require_ffmpeg_ok(res, what: str, *, limit: int = DEFAULT_TAIL_LIMIT) -> None:
+def _require_ffmpeg_ok(res, what: str, *, limit: int = DEFAULT_TAIL_LIMIT, failure_code: str = "error") -> None:
     if res.cancelled:
         # user cancellation during ffmpeg is a cancellation, not a failure
         raise ModelCancelledError(f"{what} cancelled")
@@ -43,7 +43,7 @@ def _require_ffmpeg_ok(res, what: str, *, limit: int = DEFAULT_TAIL_LIMIT) -> No
         raise ExtractionError(f"{what}: incomplete FFmpeg diagnostics")
     tail = res.stderr_tail.decode("utf-8", "replace").strip()[-300:]
     if res.returncode != 0 or tail:
-        raise ExtractionError(f"{what} failed rc={res.returncode}: {tail}")
+        raise ExtractionError(f"{what} failed rc={res.returncode}: {tail}", code=failure_code)
 
 
 @contextmanager
@@ -68,7 +68,7 @@ def extract_gray_stream(
 
     with tempfile.TemporaryFile() as fh:
         res = run_bounded(argv, timeout_s=timeout_s, cancel_event=cancel_event, stdout_file=fh)
-        _require_ffmpeg_ok(res, "gray stream extraction")
+        _require_ffmpeg_ok(res, "gray stream extraction", failure_code="asset-decode")
         size = fh.seek(0, 2)
         frame_size = _THUMB_WIDTH * _THUMB_HEIGHT
         if size % frame_size:
@@ -134,7 +134,7 @@ def probe_asset_timing(tools, media_path, *, expected_fps, expected_frames, canc
         return AssetTiming(first, time_base, origin, fps)
     except ArtifactValidationError as exc:
         raise ExtractionError(
-            f"全景代理或母版的登记、显示方向或比例有误，请恢复原文件或在新工程重新生成（{exc}）",
+            f"全景代理或母版的登记、显示方向或比例有误，请核对原文件和制作记录（{exc}）",
             stage="asset-geometry",
         ) from exc
     except ProbeCancelledError as exc:
@@ -142,7 +142,7 @@ def probe_asset_timing(tools, media_path, *, expected_fps, expected_frames, canc
     except ProbeTimeoutError as exc:
         raise ExtractionError("analysis asset timing probe timed out", stage="asset-timing", code="timeout") from exc
     except ProbeIncompleteError as exc:
-        raise ExtractionError(str(exc), stage="asset-geometry") from exc
+        raise ExtractionError(str(exc), stage="asset-geometry", code="incomplete") from exc
     except (ProbeError, UnsupportedSourceError, KeyError, ValueError, ZeroDivisionError) as exc:
         raise ExtractionError("cannot verify analysis asset displayed timing") from exc
 
@@ -195,7 +195,7 @@ def _project(tools, media_path, timing, pts, views, cancel_event, timeout_s, *,
         raise ExtractionError(f"perspective extraction failed: {exc}") from exc
     if cancel_event is not None and cancel_event.is_set():
         raise ModelCancelledError("perspective extraction cancelled", stage="extraction")
-    _require_ffmpeg_ok(res, f"perspective extraction at PTS {pts}", limit=tail_limit)
+    _require_ffmpeg_ok(res, f"perspective extraction at PTS {pts}", limit=tail_limit, failure_code="asset-decode")
     return res.stdout_tail if output is None else None
 
 

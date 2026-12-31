@@ -129,6 +129,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_relink.add_argument("source_id", nargs="?", help="原片的完整编号，包含 v1: 前缀")
     p_relink.add_argument("input", nargs="?", type=Path, help="原片完整副本的位置")
 
+    p_rebuild = sub.add_parser("rebuild-proxy", help="从登记原片重建一份代理，保留旧代理和已有版本")
+    p_rebuild.add_argument("project", type=Path)
+    p_rebuild.add_argument("source_id", help="需要恢复的原片完整编号")
+    p_rebuild.add_argument("--timeout", type=float, default=300, help="代理重建总时限，单位为秒")
+
     p_export = sub.add_parser("export", help="static fixed-view export")
     p_export.add_argument("project", type=Path)
     p_export.add_argument("input", type=Path, help="source file (must be ingested or will be probed on the fly)")
@@ -331,10 +336,43 @@ def _summarize(payload: dict) -> str:
     )
 
 
+def _proxy_help(source_id):
+    print("请先确认原片和磁盘可用。若代理缺失、损坏或画面有误，可运行 "
+          f"rebuild-proxy PROJECT {source_id}，请把 PROJECT 换成工程路径。", file=sys.stderr)
+
+
+def _cmd_rebuild_proxy(args):
+    from subprocess import TimeoutExpired
+
+    from vibecut.analysis.errors import AnalysisError
+    from vibecut.core.cache import CacheError
+    from vibecut.core.proc import ProcessError
+    from vibecut.media.probe import ArtifactValidationError, ProbeError
+    from vibecut.media.recovery import rebuild_proxy
+    from vibecut.render.static import ExportError
+
+    tools = _resolve_tools()
+    if tools is None:
+        return EXIT_TOOLS
+    project = _load_project(args.project)
+    with _RenderInterrupt() as cancel:
+        try:
+            asset = rebuild_proxy(project, args.source_id, tools, timeout_s=args.timeout, cancel_event=cancel,
+                                  warn=lambda message: print(message, file=sys.stderr))
+        except (AnalysisError, ArtifactValidationError, CacheError, ExportError, ProbeError,
+                ProcessError, TimeoutExpired) as exc:
+            print(f"代理重建失败  {exc}", file=sys.stderr)
+            return EXIT_RENDER
+    print(f"已重建代理  {asset.source_id}  {asset.path}")
+    print("首次分析会重新观察这份原片。旧分析和镜头版本仍可查看。")
+    return EXIT_OK
+
+
 def _cmd_add_source(args: argparse.Namespace) -> int:
-    from vibecut.core.cache import Cache
+    from vibecut.core.cache import CacheError
     from vibecut.media.probe import ArtifactValidationError, ProbeError
     from vibecut.media.proxy import ensure_proxy
+    from vibecut.media.recovery import proxy_inputs
     from vibecut.render.static import ExportError, SourceChangedError
 
     tools = _resolve_tools()
@@ -346,17 +384,20 @@ def _cmd_add_source(args: argparse.Namespace) -> int:
         source, code = _probe_or_exit(args.input, tools, args.projection)
         if source is None:
             return code
+        registered = source.source_id in project.sources
         project.add_source(source)
         source = project.sources[source.source_id]
         if args.make_proxy:
-            cache = Cache(project.path.parent / ".vibecut-cache")
+            cache, proxy = proxy_inputs(project, source.source_id)
             try:
-                asset = ensure_proxy(source, tools, cache)
+                asset = ensure_proxy(source, tools, cache, registered=proxy)
             except SourceChangedError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return EXIT_CONFLICT
-            except (ExportError, ArtifactValidationError, ProbeError, OSError) as exc:
+            except (CacheError, ExportError, ArtifactValidationError, ProbeError, OSError) as exc:
                 print(f"proxy failed: {exc}", file=sys.stderr)
+                if registered:
+                    _proxy_help(source.source_id)
                 return EXIT_RENDER
             project.assets = [a for a in project.assets if (a.source_id, a.kind) != (source.source_id, "proxy")] + [asset]
         revision = project.save()
@@ -1380,7 +1421,7 @@ def _cmd_analyze(args: argparse.Namespace, progress) -> int:
     from vibecut.analysis.sampling import parse_sample_time
     from vibecut.analysis.service import DEFAULT_MODEL, analyze, prepare_model
     from vibecut.analysis.transport import validate_endpoint
-    from vibecut.core.cache import Cache
+    from vibecut.media.recovery import proxy_inputs
 
     if args.model is not None and not args.model.strip():
         raise ValueError("--model 不能为空，请填写模型 ID 或省略此参数")
@@ -1458,10 +1499,7 @@ def _cmd_analyze(args: argparse.Namespace, progress) -> int:
             print(f"工程  {project.path}  分析重点与候选镜头", flush=True)
         else:
             project.check_source_content(source)
-        asset = next((a for a in project.media_assets()
-                      if a.source_id == source.source_id and a.kind == "proxy"), None)
-
-        cache = Cache(Path(project.path).parent / ".vibecut-cache")
+        cache, asset = proxy_inputs(project, source.source_id)
 
         try:
             clock = source.video.fps if autocut and args.source_fps else project.fps
@@ -1491,6 +1529,13 @@ def _cmd_analyze(args: argparse.Namespace, progress) -> int:
         else:
             _print_analysis_summary(result)
         code = _analysis_exit_code(result)
+        if (result.status == "failed" and source.source_id in project.sources
+                and any(d.get("code") == "asset-decode" or (
+                    "effective_samples" not in result.metering.budget
+                    and d.get("stage") in ("asset-geometry", "extraction", "io")
+                    and d.get("code") not in ("timeout", "cancelled", "incomplete")
+                ) for d in result.diagnostics)):
+            _proxy_help(source.source_id)
         if not autocut:
             return code
         if code != EXIT_OK:
@@ -1519,13 +1564,14 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
 
     from vibecut.analysis.errors import AnalysisError
     from vibecut.analysis.views import ViewSpec
-    from vibecut.core.cache import Cache
+    from vibecut.core.cache import CacheError
     from vibecut.core.contracts import CameraPath
     from vibecut.director.path import follow_sequence
     from vibecut.director.service import TRACK_HEIGHT, TRACK_WIDTH, track_subject
     from vibecut.media.ffmpeg import FFmpegMissingError
     from vibecut.media.probe import ArtifactValidationError, ProbeError
     from vibecut.media.proxy import ensure_proxy
+    from vibecut.media.recovery import proxy_inputs
     from vibecut.render.static import ExportError
 
     tools = _resolve_tools()
@@ -1556,11 +1602,13 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
             raise ValueError("source ID is absent from the project")
         if ((end - start) * project.fps).denominator != 1:
             raise ValueError("shot duration must contain whole project output frames")
-        cache = Cache(project.path.parent / ".vibecut-cache")
+        cache, proxy = proxy_inputs(project, source.source_id)
         cancel_event = threading.Event()
+        asset = None
         deadline = monotonic() + args.timeout
         try:
-            asset = ensure_proxy(source, tools, cache, timeout_s=args.timeout, cancel_event=cancel_event)
+            asset = ensure_proxy(source, tools, cache, registered=proxy, timeout_s=args.timeout,
+                                 cancel_event=cancel_event)
             declared_asset = seed.get("asset_id")
             if declared_asset is not None and declared_asset != asset.asset_id:
                 raise ValueError("seed belongs to a different normalized asset")
@@ -1574,8 +1622,10 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
             plan.validate_sources(project.sources)
             if deadline - monotonic() <= 0:
                 raise AnalysisError("tracking timed out before publication", stage="director", code="timeout")
-        except (AnalysisError, ExportError, ArtifactValidationError, ProbeError, FFmpegMissingError) as exc:
+        except (AnalysisError, CacheError, ExportError, ArtifactValidationError, ProbeError, FFmpegMissingError) as exc:
             print(f"tracking failed: {exc}", file=sys.stderr)
+            if asset is None or getattr(exc, "stage", None) == "asset-geometry":
+                _proxy_help(source.source_id)
             return EXIT_RENDER
         except KeyboardInterrupt:
             cancel_event.set()
@@ -1665,6 +1715,7 @@ def _dispatch(args, progress=None):
         "inspect": _cmd_inspect,
         "add-source": _cmd_add_source,
         "relink": _cmd_relink,
+        "rebuild-proxy": _cmd_rebuild_proxy,
         "add-x6": _cmd_add_x6,
         "export": _cmd_export,
         "check-model": _check_local_model,
