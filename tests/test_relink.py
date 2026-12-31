@@ -360,6 +360,49 @@ def test_new_location_requires_an_independent_copy(records, tmp_path, state):
     assert Project.load(project.path).revision == revision
 
 
+def test_online_source_cannot_be_redirected_during_final_scan(records, tmp_path, monkeypatch):
+    from vibecut.media import relink
+
+    project, source, other, target, proxy = records
+    card, away, returned = (tmp_path / folder for folder in ("card", "away", "returned"))
+    card.mkdir()
+    returned.mkdir()
+    target = target.rename(returned / "other.mp4")
+    second = Path(other.path).rename(card / target.name)
+    project.sources[other.source_id] = replace(other, path=str(second))
+    project.save()
+    before = project.path.read_bytes()
+    stat = relink._media_stat
+    attempts = []
+
+    def check_proxy(path):
+        if path == proxy and not attempts and list(project.path.parent.glob("*.tmp-*")):
+            attempts.append(path)
+            if os.name == "nt":
+                with pytest.raises(PermissionError):
+                    card.rename(away)
+            else:
+                card.rename(away)
+                card.symlink_to(returned, target_is_directory=True)
+        return stat(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(relink, "_media_stat", check_proxy)
+        if os.name == "nt":
+            assert relink.relink_source(project, source.source_id, target)
+            card.rename(away)  # the handle is released after commit
+        else:
+            with pytest.raises(ProjectError):
+                relink.relink_source(project, source.source_id, target)
+            assert second.samefile(target) and project.path.read_bytes() == before
+            card.unlink()
+    assert attempts == [proxy] and not list(project.path.parent.glob("*.tmp-*"))
+    away.rename(card)
+    saved = Project.load(project.path)
+    assert not Path(saved.sources[source.source_id].path).samefile(second)
+    assert second.read_bytes() == b"second" and target.read_bytes() == b"master"
+
+
 def test_reconnect_only_the_requested_original_and_its_canonical_record(records, monkeypatch, capsys):
     project, source, other, target, _ = records
     monkeypatch.setattr(cli, "_resolve_tools", lambda: pytest.fail("no media tools required"))

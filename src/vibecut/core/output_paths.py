@@ -2,10 +2,11 @@
 
 import ntpath
 import os
+from contextlib import ExitStack
 from pathlib import Path, PurePath, PureWindowsPath
 
 
-def _read_only_fd(path, _flags):
+def _read_only_fd(path, _flags, *, entry=False):
     # A normal open on Windows permits an in-place writer. Even a copy
     # and restore with ordinary file utilities can restore all timestamps.
     import ctypes
@@ -17,8 +18,11 @@ def _read_only_fd(path, _flags):
     create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
                        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
     create.restype = wintypes.HANDLE
-    # GENERIC_READ, FILE_SHARE_READ only, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL.
-    handle = create(os.fsdecode(path), 0x80000000, 1, None, 3, 0x80, None)
+    # Pin a directory junction or symlink itself with BACKUP_SEMANTICS
+    # and OPEN_REPARSE_POINT. Ordinary media reads follow the link.
+    attributes = 0x02000000 | 0x00200000 if entry else 0x80
+    # GENERIC_READ, FILE_SHARE_READ only, OPEN_EXISTING.
+    handle = create(os.fsdecode(path), 0x80000000, 1, None, 3, attributes, None)
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -27,6 +31,27 @@ def _read_only_fd(path, _flags):
     except BaseException:
         kernel.CloseHandle(wintypes.HANDLE(handle))
         raise
+
+
+def hold_path_links(path: Path, guards: ExitStack) -> None:
+    """Keep Windows directory junctions and symlinks from being swapped."""
+    if os.name != "nt":
+        return
+    current = path.absolute()
+    seen = set()
+    while True:
+        for part in (*reversed(current.parents), current):
+            if part.is_junction() or part.is_symlink():
+                name = location_key(part)
+                if name in seen:
+                    raise OSError(f"素材路径有循环链接，请检查  {path}")
+                seen.add(name)
+                fd = _read_only_fd(part, 0, entry=True)
+                guards.callback(os.close, fd)
+                current = part.parent / part.readlink() / current.relative_to(part)
+                break
+        else:
+            return
 
 
 def guarded_read(path):
