@@ -993,7 +993,10 @@ def test_autocut_never_publishes_a_false_preview(tmp_path, monkeypatch, capsys, 
         monkeypatch.setattr(cli, "_write_result_noclobber", late)
     assert run("autocut", root, src, out, "--focus", "人物优先") == (5 if status in ("late", "existing") else 4)
     assert not out.exists() and not Project.load(path).sequences
-    assert "预览版本" not in capsys.readouterr().out
+    summary = capsys.readouterr().out
+    assert "预览版本" not in summary
+    if status == "empty":
+        assert "succeeded" not in summary and "没有可预览的选片" in summary
     if status == "late":
         assert not draft.exists()
     elif status == "existing":
@@ -1239,3 +1242,277 @@ def test_autocut_checks_instance_before_proxy_reuses_name_and_keeps_cache_origin
     finally:
         a.stop()
         b.stop()
+
+
+@pytest.mark.parametrize("fill", [False, True])
+def test_progress_returns_when_stderr_pipe_has_no_reader_capacity(fill):
+    import subprocess
+    import sys
+
+    script = """
+import os
+import sys
+from vibecut.cli import _AnalysisProgress
+
+fd = sys.stderr.fileno()
+if sys.argv[1] == "full":
+    os.set_blocking(fd, False)
+    try:
+        while os.write(fd, b"x" * 4096):
+            pass
+    except BlockingIOError:
+        pass
+    os.set_blocking(fd, True)
+with _AnalysisProgress() as notify:
+    if notify:
+        notify("features", planned=14, samples=14, batches=28, requests=0)
+        for i in range(1, 29):
+            notify("stored", completed=i, hits=0, requests=i)
+        notify("selection-stopped", requests=29)
+assert os.get_blocking(fd)
+"""
+    # Drain only after exit. A blocking write would deadlock a caller waiting for stdout.
+    args = [sys.executable, "-c", script, "full" if fill else "empty"]
+    with subprocess.Popen(args, stderr=subprocess.PIPE, env=dict(os.environ, PYTHONIOENCODING="utf-8")) as proc:
+        try:
+            assert proc.wait(timeout=10) == 0
+        finally:
+            _, log = proc.communicate(timeout=10)
+    if not fill:
+        assert "观察 1/28 批" in log.decode() and "推理 29 次" in log.decode()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows nonblocking pipe short writes")
+def test_stalled_progress_pipe_stays_decodable():
+    import _winapi
+    import msvcrt
+    import subprocess
+    import sys
+
+    script = """
+from vibecut.cli import _AnalysisProgress
+
+with _AnalysisProgress() as notify:
+    notify("asset", requests=0)
+    notify("features", planned=2, samples=2, batches=4, requests=0, limit=32, budget=900, timeout=300)
+    notify("observe", completed=0, hits=0, requests=0)
+    notify("stored", completed=1, hits=0, requests=1)
+"""
+    read, write = _winapi.CreatePipe(None, 256)
+    with os.fdopen(msvcrt.open_osfhandle(read, os.O_RDONLY | os.O_BINARY), "rb") as reader:
+        with os.fdopen(msvcrt.open_osfhandle(write, os.O_WRONLY | os.O_BINARY), "wb") as writer:
+            subprocess.run([sys.executable, "-c", script], stderr=writer, timeout=10,
+                           env=dict(os.environ, PYTHONIOENCODING="utf-8"), check=True)
+        text = reader.read().decode("utf-8")
+    assert "准备全景代理" in text and text.endswith("\n")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows pipe with a short read pending")
+def test_progress_handles_continuous_short_reads():
+    import _winapi
+    import msvcrt
+    import subprocess
+    import sys
+    import threading
+
+    script = """
+from vibecut.cli import _AnalysisProgress
+
+with _AnalysisProgress() as notify:
+    notify("features", planned=2, samples=2, batches=4, requests=0, limit=32, budget=900, timeout=300)
+    notify("stored", completed=1, hits=0, requests=1)
+    notify.write("error: " + "分析记录已存在" * 16)
+"""
+    read, write = _winapi.CreatePipe(None, 128)
+    with os.fdopen(msvcrt.open_osfhandle(read, os.O_RDONLY | os.O_BINARY), "rb", buffering=0) as reader:
+        with os.fdopen(msvcrt.open_osfhandle(write, os.O_WRONLY | os.O_BINARY), "wb") as writer:
+            parts = []
+
+            def drain():
+                parts.extend(iter(lambda: reader.read(8), b""))
+
+            consumer = threading.Thread(target=drain, daemon=True)
+            consumer.start()
+            subprocess.run([sys.executable, "-c", script], stderr=writer, timeout=10,
+                           env=dict(os.environ, PYTHONIOENCODING="utf-8"), check=True)
+        consumer.join(timeout=5)
+        assert not consumer.is_alive()
+    text = b"".join(parts).decode("utf-8")
+    assert "观察 1/4 批" in text
+    assert text.endswith("error: " + "分析记录已存在" * 16)
+
+
+def test_progress_does_not_make_merged_stdout_nonblocking():
+    import subprocess
+    import sys
+
+    script = """
+import os
+import sys
+from vibecut.cli import _AnalysisProgress
+
+fd = sys.stdout.fileno()
+assert os.get_blocking(fd)
+with _AnalysisProgress() as report:
+    report("asset", requests=0)
+    assert os.get_blocking(fd)
+    print("x" * 131072, flush=True)
+assert os.get_blocking(fd)
+"""
+    result = subprocess.run([sys.executable, "-c", script], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=15)
+    assert result.returncode == 0, result.stdout[-512:]
+    assert result.stdout.rstrip().endswith(b"x" * 131072)
+
+
+@requires_ffmpeg
+def test_failed_selection_releases_lock_before_caller_drains_diagnostics(tools, tmp_path):
+    import subprocess
+    import sys
+
+    src = make_marker_equirect(tools, tmp_path / "panorama.mp4", yaw_deg=-90, pitch_deg=0,
+                               span_deg=9, frames=120)
+    root, target = tmp_path / "work", tmp_path / "preview.mp4"
+    lm = OfflineLM().start()
+    try:
+        fill_observe_script(lm, 1)
+        bad = dict(candidate_id="other", img_ids=["s00.eq-90"], relevance=0.8, confidence=0.8, reason="test")
+        for _ in range(2):
+            lm.chat_script.append({"content": select_payload([bad] * 14)})
+        # The progress and final diagnostics together exceed a Windows pipe.
+        args = [sys.executable, "-m", "vibecut.cli", "autocut", root, src, target,
+                "--projection", "equirect", "--cpu", "--focus", "风景优先，剪出4秒",
+                "--endpoint", lm.base_url, "--samples", "1"]
+        with subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              env=dict(os.environ, PYTHONIOENCODING="utf-8")) as proc:
+            try:
+                assert proc.wait(timeout=35) == 4
+            finally:
+                proc.communicate(timeout=35)
+        data = json.loads(target.with_suffix(".analysis.json").read_bytes())
+        assert data["status"] == "failed" and len(data["diagnostics"]) >= 28
+        assert [r["images"] for r in lm.chat_calls] == [8, 6, 0, 0]
+        locked = Project.load(root / PROJECT_FILENAME)
+        with locked.exclusive_lock(timeout_s=0):
+            assert not target.exists() and not locked.jobs
+    finally:
+        lm.stop()
+
+
+@requires_ffmpeg
+def test_interrupted_selection_reports_all_attempts_and_resumes(tools, tmp_path, monkeypatch, capsys):
+    from vibecut.analysis.transport import LoopbackTransport
+
+    src = make_marker_equirect(tools, tmp_path / "panorama.mp4", yaw_deg=-90, pitch_deg=0,
+                               span_deg=9, frames=120)
+    root, target = tmp_path / "work", tmp_path / "preview.mp4"
+    lm = OfflineLM().start()
+    post = LoopbackTransport.post_json
+
+    def interrupt(self, *args, **kwargs):
+        reply = post(self, *args, **kwargs)
+        if lm.chat_calls[-1]["images"] == 0:
+            raise KeyboardInterrupt
+        return reply
+
+    try:
+        args = ("autocut", root, src, target, *focus_args(lm))
+        fill_observe_script(lm, 2)
+        with monkeypatch.context() as mp:
+            mp.setattr(LoopbackTransport, "post_json", interrupt)
+            for requests in (5, 1):
+                recommend(lm)
+                before = len(lm.chat_calls)
+                assert run(*args) == 4
+                log = capsys.readouterr().err
+                assert len(lm.chat_calls) - before == requests
+                assert f"推理 {requests} 次" in log and "cancelled" in log
+                assert "已保存选片缓存" not in log
+                assert not target.exists() and not target.with_suffix(".analysis.json").exists()
+        recommend(lm)
+        assert run(*args) == 0
+        assert [r["images"] for r in lm.chat_calls] == [8, 6, 8, 6, 0, 0, 0]
+    finally:
+        lm.stop()
+
+
+@requires_ffmpeg
+def test_no_budget_without_cache_cannot_offer_saved_batches(tools, tmp_path, capsys):
+    src = make_marker_equirect(tools, tmp_path / "panorama.mp4", yaw_deg=-90, pitch_deg=0,
+                               span_deg=9, frames=120)
+    lm = OfflineLM().start()
+    try:
+        target = tmp_path / "preview.mp4"
+        assert run("autocut", tmp_path / "work", src, target, *focus_args(lm), "--max-requests", 0) == 4
+        err = capsys.readouterr().err
+        assert "没有可用的观察" in err and "观察 0/2 批" in err
+        assert not lm.chat_calls and not target.exists()
+    finally:
+        lm.stop()
+
+
+@requires_ffmpeg
+def test_progress_during_autocut_and_resume_is_separate_from_json(tools, tmp_path, monkeypatch, capsys):
+    import copy
+    import sys
+
+    source = make_marker_equirect(tools, tmp_path / "panorama.mp4", yaw_deg=-90, pitch_deg=0,
+                                  span_deg=9, frames=120)
+    root, preview = tmp_path / "work", tmp_path / "preview.mp4"
+    draft = preview.with_suffix(".analysis.json")
+    lm = OfflineLM().start()
+    events = []
+
+    class Sink:
+        mode = "interrupt"
+
+        def write(self, line):
+            if line.startswith("["):
+                events.append((len(lm.chat_calls), line))
+                if self.mode == "interrupt" and "观察已保存" in line:
+                    raise KeyboardInterrupt
+                if self.mode == "broken":
+                    raise BrokenPipeError
+            return len(line)
+
+        def flush(self):
+            pass
+
+    sink = Sink()
+    try:
+        fill_observe_script(lm, 2)
+        recommend(lm)
+        invalid = copy.deepcopy(lm.chat_script[1])
+        invalid["content"]["observations"][0]["scene"] = "长" * 61
+        lm.chat_script.insert(1, invalid)
+        args = ("autocut", root, source, preview, *focus_args(lm))
+        reopen = ("analyze", root, source, *focus_args(lm)[:-1])
+        with monkeypatch.context() as context:
+            context.setattr(sys, "stderr", sink)
+            assert run(*args) == 4
+            assert len(lm.chat_calls) == 1 and "观察 1/4 批" in events[-1][1]
+            assert not preview.exists() and not draft.exists() and not Project.load(root / PROJECT_FILENAME).jobs
+            events.clear()
+            sink.mode = "normal"
+            assert run(*args) == 0
+            assert [c["images"] for c in lm.chat_calls] == [8, 6, 6, 8, 6, 0]
+            assert any(i == 3 and "观察 2/4 批，复用 1，推理 2 次" in line for i, line in events)
+            assert any(i == 5 and "观察 4/4 批，复用 1，推理 4 次" in line for i, line in events)
+            assert any(i == 6 and "已保存选片缓存" in line for i, line in events)
+            assert not any(str(tmp_path) in line for _, line in events)
+            events.clear()
+            assert run(*reopen) == 0
+            assert any("观察 4/4 批，复用 4，推理 0 次" in line for _, line in events)
+            events.clear()
+            sink.mode = "broken"
+            assert run(*reopen) == 0
+            assert len(events) == 1
+
+        capsys.readouterr()
+        assert run(*reopen, "--json") == 0
+        captured = capsys.readouterr()
+        assert json.loads(captured.out)["plan"] == json.loads(draft.read_bytes())["plan"]
+        assert not captured.err
+        assert len(lm.chat_calls) == 6 and preview.is_file()
+    finally:
+        lm.stop()

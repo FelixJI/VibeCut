@@ -196,6 +196,7 @@ def analyze(
     transport=None,
     selection_params: SelectionParams | None = None,
     sampling_plan: SamplingPlan | None = None,
+    on_progress=None,
     project_fps: Fraction | None = None,
     coverage: str = "auto",
     prepared: PreparedModel | None = None,
@@ -218,6 +219,12 @@ def analyze(
     if prepared is not None and (prepared.config != config or transport is not None):
         raise ValueError("model preflight does not match analysis")
     metering = prepared.client.metering if prepared else MeteringReport(budget=config.budget_json())
+
+    def notify(stage, **extra):
+        if on_progress is not None:
+            on_progress(stage, requests=metering.request_count, limit=config.max_model_requests,
+                        budget=config.total_model_budget_s, timeout=config.model_timeout_s, **extra)
+
     diagnostics: list[dict] = []
     observations: list[Observation] = []
     plan: Optional[SelectionPlan] = None
@@ -246,6 +253,7 @@ def analyze(
             raise AnalysisError("project_fps must be a positive Fraction", stage="validation",
                                 code="invalid-project-fps")
 
+        notify("asset")
         with _StageTimer(metering, "asset"):
             if asset is None:
                 from vibecut.media.probe import ArtifactValidationError, ProbeError
@@ -309,6 +317,8 @@ def analyze(
         }
         metering.budget["effective_samples"] = len(sampling.times)
 
+        per_sample = (len(sampling.views) + config.max_images_per_request - 1) // config.max_images_per_request
+        notify("features", planned=config.samples, samples=len(sampling.times), batches=len(sampling.times)*per_sample)
         with _StageTimer(metering, "cheap-features"):
             features = _cheap_features(source, asset, tools, cache, sampling, config, cancel_event, metering)
 
@@ -326,6 +336,7 @@ def analyze(
         else:
             client = _client(config, metering, transport)
             try:
+                notify("probe")
                 with _StageTimer(metering, "model-probe"):
                     model_info = client.probe(cancel_event=cancel_event, allow_jit_load=config.allow_jit_load)
             except AIUnavailableError as exc:
@@ -338,7 +349,7 @@ def analyze(
 
         with _StageTimer(metering, "observe"):
             observations, partial_reason = _observe(
-                source, asset, tools, cache, client, config, sampling, metering, cancel_event, observations, asset_timing,
+                source, asset, tools, cache, client, config, sampling, metering, cancel_event, observations, asset_timing, notify,
                 layout=layout, marked=marked,
             )
 
@@ -377,11 +388,19 @@ def analyze(
                         read, project_fps=project_fps,
                     )
 
+        notify("select")
         with _StageTimer(metering, "select"):
-            plan, select_diagnostics = _select(
-                source, asset, cache, client, config, focus, candidates, observations,
-                sampling, metering, cancel_event, selection_params, project_fps, mode, subject_images=subjects.keys(),
-            )
+            try:
+                plan, select_diagnostics = _select(
+                    source, asset, cache, client, config, focus, candidates, observations,
+                    sampling, metering, cancel_event, selection_params, notify, project_fps, mode,
+                    subject_images=subjects.keys(),
+                )
+            except (AnalysisError, OSError, KeyboardInterrupt):
+                # The client's finally block has metered even an interrupted request.
+                notify("selection-stopped")
+                raise
+        notify("validating")
         if cancel_event.is_set():
             raise ModelCancelledError("cancelled before result validation")
         if pending_source_checks:
@@ -532,7 +551,7 @@ def _cheap_features(source, asset, tools, cache, sampling, config, cancel_event,
     return features
 
 
-def _observe(source, asset, tools, cache, client, config, sampling, metering, cancel_event, observations, asset_timing,
+def _observe(source, asset, tools, cache, client, config, sampling, metering, cancel_event, observations, asset_timing, notify,
              *, layout=None, marked=()):
     """Per-sample batches of perspective JPEGs; cached per batch (prompt-free)."""
     from vibecut.analysis.extract import extract_perspective_batch
@@ -543,7 +562,7 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
     # and slots are bound in the batch below, including inserted frames.
     image_sampling = (layout or sampling).identity()
     image_sampling.pop("feature_binning", None)  # the JPEGs depend only on the sampling geometry and time
-    hits = misses = 0
+    hits = misses = completed = 0
     partial_reason: Optional[str] = None
     try:
         # All batches in this stage use the same tools. Re-probe on the next job.
@@ -576,6 +595,8 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                     else:
                         hits += 1
                         observations.extend(cached)
+                        completed += 1
+                        notify("reused", completed=completed, hits=hits)
                         continue
                 misses += 1
                 if metering.request_count >= config.max_model_requests:
@@ -584,6 +605,7 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                 if metering.model_time_s >= config.total_model_budget_s:
                     partial_reason = f"observation skipped: model time budget {config.total_model_budget_s}s reached"
                     continue
+                notify("observe", completed=completed, hits=hits)
                 jpegs = extract_perspective_batch(
                     tools, asset.path, t, chunk, cancel_event=cancel_event, timing=asset_timing,
                     timeout_s=config.ffmpeg_timeout_s, max_input_bytes=config.max_request_input_bytes,
@@ -595,6 +617,8 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                     "kind": "analysis-observation-batch", "schema_version": ANALYSIS_SCHEMA_VERSION,
                     "observations": [o.to_json() for o in obs],
                 })
+                completed += 1
+                notify("stored", completed=completed, hits=hits)
     finally:
         if marked:
             # Waiting for a marked batch first must not change the chronological
@@ -604,11 +628,12 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
         # observable in the metering report (AC5/AC7)
         metering.cache["observation_batches_hit"] = hits
         metering.cache["observation_batches_miss"] = misses
+        notify("observed", completed=completed, hits=hits, limited=partial_reason is not None)
     return observations, partial_reason
 
 
 def _select(source, asset, cache, client, config, focus, candidates, observations, sampling,
-            metering, cancel_event, selection_params, project_fps=None, coverage_mode=None, *, subject_images=()):
+            metering, cancel_event, selection_params, notify, project_fps=None, coverage_mode=None, *, subject_images=()):
     diagnostics: list[dict] = []
     def finish(plan, selections):
         if coverage_mode:
@@ -695,6 +720,7 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
             diagnostics.append({"stage": "budget", "code": "budget-exceeded",
                                 "message": f"selection skipped: request budget {config.max_model_requests} reached"})
             return None, diagnostics
+        notify("select-request")
         selections, repair, dropped = client.select(
             request_focus, candidates_payload,
             {c.candidate_id: (c.start_rel, c.end_rel) for c in candidates if c.candidate_id in grounded_ids},
@@ -709,6 +735,7 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
             "selections": [s.to_json() for s in selections],
         })
 
+    notify("selection-hit" if hit is not None else "selection-stored")
     views_by_id = {v.view_id: v for v in sampling.views}
 
     def direction_of(cand: CandidateWindow, sel):

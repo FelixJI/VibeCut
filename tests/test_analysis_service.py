@@ -314,7 +314,8 @@ def test_cancelled_observe_never_starts_tool_probe():
     stop.set()
     metering = MeteringReport(budget=config.budget_json())
     with pytest.raises(ModelCancelledError):
-        _observe(None, None, None, None, None, config, sampling, metering, stop, [], None)
+        _observe(None, None, None, None, None, config, sampling, metering, stop, [], None,
+                 lambda stage, **data: None)
     assert metering.cache["observation_batches_hit"] == metering.cache["observation_batches_miss"] == 0
 
 
@@ -1034,3 +1035,29 @@ def test_marked_tail_observed_first_and_resume_keeps_the_other_slots(luma_source
     assert fresh.metering.cache["observation_batches_hit"] == 5
     assert fresh.metering.budget["marked_times"] == ["89/30"]
     assert [c["images"] for c in lm.chat_calls] == [8, 6] * 3 + [0, 8, 6, 0]
+
+
+@requires_ffmpeg
+def test_progress_counts_actual_batches_and_partial_work(luma_source, lm, tools, tmp_path):
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(luma_source, tools, cache)
+    events = []
+
+    def report(stage, **data):
+        events.append((stage, data, len(lm.chat_calls)))
+
+    cfg = _config(samples=1, max_images_per_request=5, max_model_requests=2)
+    views = _views()
+    for start in (0, 5):
+        ids = [f"s00.{v.view_id}" for v in views[start:start + 5]]
+        lm.chat_script.append({"content": observe_payload(ids)})
+    result = analyze(luma_source, asset, tools, cache, cfg, parse_focus("风景优先"), on_progress=report,
+                     transport=LoopbackTransport(lm.base_url))
+    assert result.status == "partial" and len(result.observations) == 10
+    assert [d["batches"] for stage, d, _ in events if stage == "features"] == [3]
+    assert [(d["completed"], n) for stage, d, n in events if stage == "stored"] == [(1, 1), (2, 2)]
+    end, = [d for stage, d, _ in events if stage == "observed"]
+    assert end["limited"] and end["requests"] == 2 and end["completed"] == 2
+    assert not {stage for stage, _, _ in events} & {"select-request", "selection-stored", "selection-hit"}

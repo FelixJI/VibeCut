@@ -1120,7 +1120,228 @@ def _check_local_model(args):
     return EXIT_OK if report["ok"] else EXIT_RENDER
 
 
-def _cmd_analyze(args: argparse.Namespace) -> int:
+def _pipe_write_size(fd):
+    """Keep each nonblocking request within a single pipe buffer."""
+    import os
+
+    if os.name != "nt":
+        import select
+        return select.PIPE_BUF
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    info = ctypes.WinDLL("kernel32", use_last_error=True).GetNamedPipeInfo
+    info.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.DWORD),) * 4
+    info.restype = wintypes.BOOL
+    flags, outgoing, incoming = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+    if not info(msvcrt.get_osfhandle(fd), ctypes.byref(flags), ctypes.byref(outgoing),
+                ctypes.byref(incoming), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    # PIPE_SERVER_END writes outbound, the client end writes inbound.
+    return outgoing.value if flags.value & 1 else incoming.value
+
+
+def _pipe_parts(text, encoding, limit):
+    # A pending short read can consume just the prefix of an oversized
+    # Windows write. Split at character boundaries before submitting it.
+    data = text.encode(encoding, errors="backslashreplace")
+    if len(data) <= limit:
+        yield data
+    elif len(text) < 2:
+        raise ValueError("pipe too small for one character")
+    else:
+        middle = len(text) // 2
+        yield from _pipe_parts(text[:middle], encoding, limit)
+        yield from _pipe_parts(text[middle:], encoding, limit)
+
+
+class _AnalysisProgress:
+    _stages = {
+        "asset": "准备全景代理",
+        "features": "分析画面变化",
+        "probe": "确认本地模型",
+        "observe": "读取画面并等待模型",
+        "stored": "观察已保存",
+        "reused": "已复用观察",
+        "observed": "已核实的观察进度",
+        "select-request": "等待模型选片",
+        "select": "核对可选镜头",
+        "selection-stopped": "选片已中止",
+        "selection-hit": "已复用选片缓存",
+        "selection-stored": "已保存选片缓存",
+        "validating": "核对原片与分析结果",
+    }
+
+    def __init__(self):
+        import time
+        self.stream = sys.stderr
+        self.pipe = None
+        self.restore_blocking = False
+        self.merged = False
+        self.started = time.monotonic()
+        self.disabled = False
+        self.total = self.completed = self.hits = 0
+        self.last = None
+        self.last_saved = 0
+        self.pipe_bytes = 0
+        self.last_report = self.started
+        self.waiting = False
+
+    def __enter__(self):
+        import os
+        import stat
+
+        if self.stream is None:
+            return None
+        if self.stream is sys.__stderr__:
+            try:
+                fd = self.stream.fileno()
+                if stat.S_ISFIFO(os.fstat(fd).st_mode):
+                    self.pipe = fd
+                    self.write_size = _pipe_write_size(fd)
+                    if os.get_blocking(fd):
+                        # A 2>&1 redirection shares the blocking flag. Check
+                        # the actual transition: distinct Windows pipes can
+                        # have identical stat fields.
+                        try:
+                            watch = stat.S_ISFIFO(os.fstat(1).st_mode) and os.get_blocking(1)
+                        except OSError:
+                            watch = False
+                        os.set_blocking(fd, False)
+                        self.restore_blocking = True
+                        if watch and not os.get_blocking(1):
+                            os.set_blocking(fd, True)
+                            self.restore_blocking = False
+                            self.merged = True
+            except (OSError, ValueError):
+                # If an already busy pipe refused the mode change, skip
+                # optional console output rather than trying a blocking write.
+                self.disabled = True
+        return self
+
+    def __exit__(self, *exc):
+        import os
+
+        if self.restore_blocking:
+            try:
+                os.set_blocking(self.pipe, True)
+            except OSError:
+                pass  # The caller may have closed the pipe.
+
+    def write(self, text):
+        """Also carry terminal diagnostics while this CLI's stderr is a pipe."""
+        import os
+
+        if not self.disabled:
+            try:
+                self._write_pipe(text.replace("\n", os.linesep))
+            except (OSError, ValueError):
+                self.disabled = True
+        return len(text)
+
+    def flush(self):
+        pass  # Direct writes are unbuffered.
+
+    def _write_pipe(self, text):
+        import os
+
+        if self.merged:
+            # Only the optional progress write may be lossy. Leave the
+            # ordinary stdout stream blocking before returning to the CLI.
+            try:
+                os.set_blocking(self.pipe, False)
+            except OSError:
+                return  # Windows can refuse a switch with unread writes.
+        try:
+            retries = 8
+            for data in _pipe_parts(text, self.stream.encoding or "utf-8", self.write_size):
+                if os.name == "nt":
+                    # os.write can retry a shortened byte prefix. Submit a
+                    # complete piece and give an active reader a bounded turn.
+                    import _winapi
+                    import msvcrt
+                    import time
+                    while True:
+                        written, _ = _winapi.WriteFile(msvcrt.get_osfhandle(self.pipe), data)
+                        if written or not retries:
+                            break
+                        retries -= 1
+                        time.sleep(0.001)
+                else:
+                    written = os.write(self.pipe, data)
+                if written != len(data):
+                    self.disabled = True
+                    return
+        finally:
+            if self.merged:
+                os.set_blocking(self.pipe, True)
+
+    def __call__(self, stage, *, requests, **data):
+        import time
+        if self.disabled:
+            return
+        message = self._stages[stage]
+        now = time.monotonic()
+        if stage == "features":
+            self.total = data["batches"]
+            message += f'  计划 {data["planned"]} 个时刻，实际 {data["samples"]} 个，{self.total} 批'
+            if "limit" in data:
+                message += f'  推理上限 {data["limit"]} 次，模型总预算 {data["budget"]:g} 秒，单次上限 {data["timeout"]:g} 秒'
+        if stage in ("stored", "reused", "observe", "observed"):
+            self.completed, self.hits = data["completed"], data["hits"]
+            current = self.completed, self.hits, requests
+            if stage == "observed":
+                if data["limited"]:
+                    message = "观察预算已用完，" + ("仍可使用已核实的批次" if self.completed else "没有可用的观察")
+                elif current == self.last:
+                    return
+            elif stage == "reused" and self.completed != self.total:
+                return
+            elif stage == "observe":
+                if self.waiting:
+                    return
+                self.waiting = True
+            elif stage == "stored" and self.completed != self.total:
+                if self.pipe is not None:
+                    # Spread the redirected updates over the whole clip.
+                    if self.last_saved and self.completed - self.last_saved < (self.total + 11) // 12:
+                        return
+                elif (self.last_saved and self.completed - self.last_saved < max(1, self.total // 24)
+                      and now - self.last_report < 10):
+                    return
+                self.last_saved = self.completed
+            self.last_report = now
+            self.last = current
+        if stage not in ("asset", "features", "probe"):
+            message += f"  观察 {self.completed}/{self.total} 批，复用 {self.hits}，推理 {requests} 次"
+        self._emit(message, intermediate=stage == "stored" and self.completed < self.total)
+
+    def _emit(self, message, *, intermediate):
+        import os
+        import time
+
+        try:
+            line = f"[{time.monotonic() - self.started:.1f}s] {message}"
+            # A failed write through the buffered wrapper can make interpreter
+            # shutdown return 120 even when the BrokenPipeError was handled.
+            # Never take ownership of the caller's stream.
+            if self.pipe is not None:
+                data = (line + os.linesep).encode(self.stream.encoding or "utf-8", errors="backslashreplace")
+                # Keep room for the final count and diagnostics in a typical
+                # 4 KiB pipe. Nonblocking writes also cover smaller or busy pipes.
+                if self.pipe_bytes + len(data) > (2048 if intermediate else 3072):
+                    return
+                self._write_pipe(line + os.linesep)
+                self.pipe_bytes += len(data)
+            else:
+                print(line, file=self.stream, flush=True)
+        except (OSError, ValueError):
+            self.disabled = True
+
+
+def _cmd_analyze(args: argparse.Namespace, progress) -> int:
     import threading
 
     from vibecut.analysis import AnalysisConfig, parse_focus
@@ -1215,7 +1436,8 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         try:
             clock = source.video.fps if autocut and args.source_fps else project.fps
             result = analyze(source, asset, tools, cache, config, focus, cancel_event=cancel_event,
-                             project_fps=clock, coverage=args.coverage, prepared=prepared)
+                             project_fps=clock, coverage=args.coverage, prepared=prepared,
+                             on_progress=progress)
         except KeyboardInterrupt:
             cancel_event.set()
             print("cancelled", file=sys.stderr)
@@ -1230,7 +1452,10 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
 
         if autocut:
             check_output()
-            print(f"分析状态  {result.status}  记录  {out}", flush=True)
+            status = result.status
+            if status == "succeeded" and result.plan_status == "empty":
+                status = "没有可预览的选片"
+            print(f"分析状态  {status}  记录  {out}", flush=True)
         if args.json:
             print(_stdout_json(payload, indent=1))
         else:
@@ -1384,13 +1609,27 @@ def _print_analysis_summary(result) -> None:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    from vibecut.core.project import ProjectError
-
     parser = _build_parser()
     args = parser.parse_args(argv)
     timeout = getattr(args, "timeout", None)
     if timeout is not None and not (math.isfinite(timeout) and timeout > 0):
         parser.error(f"{args.command} --timeout must be a positive finite number of seconds, got {timeout}")
+    if args.command == "autocut" or (args.command == "analyze" and not args.json):
+        with _AnalysisProgress() as progress:
+            if progress is not None and progress.pipe is not None and not progress.merged:
+                from contextlib import redirect_stderr
+
+                # Keep writes nonblocking through cancellation, failure and
+                # publication. A caller may wait for exit before draining stderr.
+                with redirect_stderr(progress):
+                    return _dispatch(args, progress)
+            return _dispatch(args, progress)
+    return _dispatch(args)
+
+
+def _dispatch(args, progress=None):
+    from vibecut.core.project import ProjectError
+
     handlers = {
         "init": _cmd_init,
         "inspect": _cmd_inspect,
@@ -1398,8 +1637,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "add-x6": _cmd_add_x6,
         "export": _cmd_export,
         "check-model": _check_local_model,
-        "analyze": _cmd_analyze,
-        "autocut": _cmd_analyze,
         "cast-candidates": _cmd_cast_candidates,
         "track-subject": _cmd_track_subject,
         "render-sequence": _cmd_sequence,
@@ -1410,6 +1647,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if getattr(args, "portrait_framing", None) and (
                 args.aspect != "9:16" or (args.command != "autocut" and not args.from_analysis)):
             raise ValueError("--portrait-framing 仅适用于 autocut 或 render-sequence --from-analysis 的 --aspect 9:16")
+        if args.command in ("analyze", "autocut"):
+            return _cmd_analyze(args, progress)
         return handlers[args.command](args)
     except ProjectError as exc:
         print(f"error: {exc}", file=sys.stderr)
