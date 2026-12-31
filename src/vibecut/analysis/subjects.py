@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from vibecut.analysis.focus import FocusSpec, excludes_people
+from vibecut.analysis.focus import FocusSpec, excludes_people, focus_clauses
 from vibecut.analysis.plan import Observation
 
 _FRAGMENT = re.compile(r"局部|远处|疑似|模糊|似乎|裁切|一角|部分|边缘|看不清|顶部|底部|边角|一小块")
@@ -206,7 +206,7 @@ def _requested(text: str, names: set[str], labels: set[str]):
     known = names | {noun for name in names if len(noun := name.partition("色")[2]) >= 2}
     wanted, avoid, required = set(), set(), []
     avoid_people = excludes_people(text)
-    for word, noun, include, joint in _phrases(text, names):
+    for word, noun, include, joint in _phrases(focus_clauses(text), names):
         # A location qualifies a subject, unless the entire expression is
         # already a known name. Never nominate the background in its place.
         place = _PLACE.match(noun)

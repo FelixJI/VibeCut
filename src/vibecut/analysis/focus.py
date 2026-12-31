@@ -66,8 +66,10 @@ _ACTION_TERMS = ("运动", "动作", "跳", "跑", "奔跑", "滑", "滑雪", "�
 # A following verb cannot disambiguate 尽量别有人 from 辨别有人的画面.
 # Require a clause boundary or an explicit modifier for imperative 别.
 _DONT = r"(?:(?<!\w)|请|千万|一定|务必|尽量|尽可能|最好|还是|可|切记|记得|注意|但|也|都|就|(?:镜头|画面)[中里]?)别"
-# Keep the positive clause of 只要旋转木马别让人物入镜 intact.
-_SWITCH = re.compile(rf"((?:只要|只留|保留|拍|想要|剪出|只看)\w{{2,{MAX_TERM_LEN}}}?)(?=别[让拍])")
+# A new camera instruction can follow its subject without punctuation,
+# regardless of the verb that introduced that subject. Keep lexical 别
+# (分别让, 识别拍摄, ...) inside its word.
+_SWITCH = re.compile(r"(?<=\w)(?<![特分识辨甄鉴判])(?=别[让拍])")
 _EXCLUDE_PREFIX = ("不要", "排除", "不含", _DONT + "拍", "避免")
 _INCLUDE_PREFIX = ("包含", "要包括", "需要", "优先拍", "重点拍")
 # A directly excluded person is not a reason to enter person-only selection.
@@ -76,9 +78,17 @@ _PEOPLE_WORDS = ("人物", "人像", "人们", "有人", "人群", "行人", "�
 _PERSON_NAMES = "|".join(sorted(set(_PERSON_TERMS + _PEOPLE_WORDS), key=lambda s: (-len(s), s)))
 _HINT_VERBS = "|".join((*_INCLUDE_PREFIX, "包括"))
 _PERSON_MODIFIERS = r"再|让|把|有|出现|拍[到摄]?|看到?|其他|任何|带有|(?:镜头|画面)[中里]|" + _HINT_VERBS
+_REMOVE = r"(?:[剪裁删][去掉除]|去掉|排除|避开)"
+# Negating a removal preserves the person in either word order:
+# 不要裁掉人物的头 and 不要把人物的头裁掉.
+_KEEP_PERSON = re.compile(
+    r"(?:不(?:要|许|能|可|想要?|需要|希望|应该?)?|避免|勿|" + _DONT + r")\s*(?:再\s*)?"
+    rf"(?:{_REMOVE}\s*(?={_PERSON_NAMES})|(?:把|将|让)\s*"
+    rf"(?P<person>{_PERSON_NAMES})(?:的\w{{1,3}}?)?\s*(?:被|给)?{_REMOVE})"
+)
 _EXCLUSION = (
     r"(?:" + "|".join(_EXCLUDE_PREFIX)
-    + r"|不想要?|不需要|不希望|避开|不带|不拍|不让|[剪裁删][去掉除]|去掉|不|没有|无|勿|" + _DONT + ")"
+    + r"|不想要?|不需要|不希望|不带|不拍|不让|不|没有|无|勿|" + _REMOVE + "|" + _DONT + ")"
 )
 _NEGATED_HINT = re.compile(_EXCLUSION + r"(?:\s*(?:再|" + _HINT_VERBS + r")){1,4}")
 _EXCLUDED_PERSON = re.compile(
@@ -91,9 +101,14 @@ _PEOPLE_AFTER = re.compile(
 )
 
 
+def focus_clauses(text: str) -> str:
+    """Resolve linked commands for matching without rewriting the model prompt."""
+    return _KEEP_PERSON.sub(r"保留\g<person>", _SWITCH.sub("，", text))
+
+
 def excludes_people(text: str) -> bool:
     """Use the same direct exclusions for priority and for visual evidence."""
-    text = _SWITCH.sub(r"\1，", text)
+    text = focus_clauses(text)
     return bool(_PEOPLE_AFTER.search(text)) or any(
         m["who"] in _PEOPLE_WORDS or m["who"] == "人" for m in _EXCLUDED_PERSON.finditer(text)
     )
@@ -296,7 +311,7 @@ def parse_focus(
 
     # Keep the user's wording intact, but never repeat a negated request
     # as an affirmative instruction in the structured selection prompt.
-    clauses = _SWITCH.sub(r"\1，", text)
+    clauses = focus_clauses(text)
     include = _extract_terms_after(_NEGATED_HINT.sub(" ", clauses), _INCLUDE_PREFIX)
     exclude = _extract_terms_after(clauses, _EXCLUDE_PREFIX)
 

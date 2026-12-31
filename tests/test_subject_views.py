@@ -6,7 +6,7 @@ from fractions import Fraction as F
 import pytest
 
 from vibecut.analysis.candidates import candidate_observations
-from vibecut.analysis.focus import parse_focus
+from vibecut.analysis.focus import excludes_people, parse_focus
 from vibecut.analysis.plan import CandidateWindow, Observation
 from vibecut.analysis.sampling import plan_sampling
 from vibecut.analysis.subjects import subject_evidence
@@ -164,6 +164,7 @@ def test_excluded_people_and_word_fragments_do_not_force_person_only_selection(t
     "请识别有人的画面", "分别给演员和舞者一个镜头",
     "请辨别有人的画面，保留他们清晰入镜的片段", "请甄别有人的画面，保留他们清晰入镜的片段",
     "请分别让演员入镜", "请识别让人物入镜的画面", "分别拍人物",
+    "请保留导演分别让演员入镜的片段", "请保留导演分别拍人物的片段",
     "请剪出独舞的片段", "剪出独舞片段", "剪出街舞比赛", "双人舞的片段", "只保留街舞的精彩片段", "保留民族舞的镜头",
 ])
 def test_performers_still_use_person_framing(text):
@@ -172,11 +173,32 @@ def test_performers_still_use_person_framing(text):
     assert "人物" not in focus.exclude_terms
 
 
-@pytest.mark.parametrize("text", ["只要旋转木马别让人物入镜", "只要旋转木马别拍人物", "拍旋转木马别让人物入镜"])
-def test_unpunctuated_switch_keeps_the_subject_and_the_exclusion(text):
-    rows = [replace(picture(str(i), "旋转木马"), person_framing=role)
-            for i, role in enumerate(("primary", "absent"))]
+@pytest.mark.parametrize("text", [
+    "不要裁掉人物的头，保留完整构图", "不要剪掉人物，保留他们完整入镜的片段",
+    "别剪去演员", "请勿删掉舞者", "不要把人物剪掉", "请不要让人物被裁掉", "不要把人物的头裁掉",
+])
+def test_negating_removal_keeps_person_framing(text):
     focus = parse_focus(text)
+    assert focus.text == text and focus.priority == "person"
+    assert not focus.exclude_terms and not excludes_people(text)
+
+
+def test_protecting_people_does_not_veto_a_subject_or_clear_another_exclusion():
+    rows = [replace(picture("a", "纸鸢"), person_framing="primary"),
+            replace(picture("b", "纸鸢", "风车"), person_framing="primary")]
+    focus = parse_focus("保留纸鸢，不要剪掉人物，不要风车", priority="balanced")
+    assert set(subject_evidence(focus, rows)) == {"a"}
+
+
+@pytest.mark.parametrize("verb, subject, command", [
+    ("只要", "旋转木马", "别让人物入镜"), ("只要", "旋转木马", "别拍人物"),
+    ("拍", "旋转木马", "别让人物入镜"), ("找", "旋转木马", "别拍人物"),
+    ("找", "旋转木马", "别让人物入镜"), ("只要", "街区", "别拍人物"), ("保留", "广告", "别让人物入镜"),
+])
+def test_unpunctuated_switch_keeps_the_subject_and_the_exclusion(verb, subject, command):
+    rows = [replace(picture(str(i), subject), person_framing=role)
+            for i, role in enumerate(("primary", "absent"))]
+    focus = parse_focus(verb + subject + command)
     assert focus.priority != "person"
     assert set(subject_evidence(focus, rows)) == {"1"}
 
@@ -185,6 +207,7 @@ def test_unpunctuated_switch_keeps_the_subject_and_the_exclusion(text):
     "不要有人", "不要有人物", "避开人物", "不要出现人物", "排除行人", "剪去人物",
     "请不要拍人物", "不需要人物", "不要包含人物", "不要包括人物", "请勿拍摄人物",
     "尽量别出现人物", "最好别有人", "尽可能别再让人物入镜", "最好别包含人物",
+    "裁掉人物", "剪掉人物", "删掉人物", "去掉人物",
     "不含人物", "请避开人物", "请剪去人物", "不要人物入镜", "别让行人出镜", "别让人物入镜",
     "不要让人物入镜", "请不要让人物入镜", "别让任何人物出镜", "不要再出现人物", "不要拍到其他人",
     "不要让画面里出现人物", "不出现人物", "不要把人物拍进去", "人物不要入镜", "人物也去掉",
