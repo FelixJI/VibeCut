@@ -16,7 +16,7 @@ from vibecut.analysis.plan import Observation
 _FRAGMENT = re.compile(r"局部|远处|疑似|模糊|似乎|裁切|一角|部分|边缘|看不清|顶部|底部|边角|一小块")
 _ABSENT = re.compile(r"未见|没有(?:看到|出现|看见)?|没(?:有)?(?:看到|看见)|看不(?:见|到)|未出现|不在画面|无法看到")
 _NEGATIVE = re.compile(
-    r"不|(?<![特分])别|排除|避开|避免|禁止|忽略|拒绝|除外|以外|之外|除了|[剪裁删][掉去除]|跳过|移除|剔除|删|略过|没(?:有)?|无|"
+    r"不|请?勿|(?<![特分])别|排除|避开|避免|禁止|忽略|拒绝|除外|以外|之外|除了|[剪裁删][掉去除]|跳过|移除|剔除|删|略过|没(?:有)?|无|"
     r"去除|舍弃|抛弃|舍去|舍掉|排掉|除去|去掉|过滤|\b(?:no|not|avoid|exclude|without|skip)\b", re.I,
 )
 _POSITIVE = re.compile(
@@ -31,7 +31,7 @@ _SUFFIX = re.compile(r"的?(?:画面|时刻|部分|片段|镜头|为主(?:体)?|
 _REJECT_ACTION = re.compile(
     r"^(?:请|让|含|想看|想要|同时|任何|不要再|不要|不想|避免|拒绝|排除|千万|把|别|不|出现|拍到|拍|看到|看见|有|保留|选|留|要|带有|带)+"
 )
-_BOUNDARY = re.compile(r"不要|不带|不含|没(?:有)?|排除|避开|别拍|别让|不让|[剪裁删][去掉除]|不想看|只想看|只保留|只留|只要|改拍|改为|只拍")
+_BOUNDARY = re.compile(r"不要|请勿|勿拍|勿留|不带|不含|没(?:有)?|排除|避开|别拍|别让|不让|[剪裁删][去掉除]|不想看|只想看|只保留|只留|只要|改拍|改为|只拍")
 _JOIN = re.compile(r"、|以及|或者|和|与|或")
 _SAME_IMAGE = re.compile(
     r"(?:必须|需要|要|一起)?(?:同框|(?:同时|一起|一同)(?:出现|入镜|在画面[中里])|在?同一(?:个)?画面(?:中|里)?(?:出现)?)"
@@ -139,7 +139,7 @@ def _clauses(sentence: str):
 def _phrases(text, names):
     # A negation applies to the rest of a list until an explicit positive
     # instruction. A trailing negative verb can also qualify earlier nouns.
-    literal_names = sorted((n for n in names if n.startswith("无")), key=len, reverse=True)
+    literal_names = sorted((n for n in names if n.startswith(("无", "勿"))), key=len, reverse=True)
     for sentence in re.split(r"[。.！？!?;；\n]", text):
         parts = list(_clauses(sentence))
         marks = []

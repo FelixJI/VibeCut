@@ -234,6 +234,15 @@ def test_a_person_blocking_another_subject_does_not_nominate_that_subject(verb):
         assert set(subject_evidence(focus, rows)) == {"a"}
 
 
+@pytest.mark.parametrize("exclude", ["请勿拍空中的热气球", "请勿拍热气球", "勿拍热气球"])
+def test_negative_request_after_framing_excludes_single_and_joint_views(exclude):
+    rows = [replace(picture("sail", "黄色帆船"), person_framing="primary"),
+            picture("other", "热气球"), picture("both", "黄色帆船", "热气球")]
+    for framing in ("，不要把人物挡住", "，", ""):
+        focus = parse_focus("只保留湖上黄色帆船" + framing + exclude)
+        assert set(subject_evidence(focus, rows)) == {"sail"}
+
+
 def test_protecting_people_does_not_veto_a_subject_or_clear_another_exclusion():
     rows = [replace(picture("a", "纸鸢"), person_framing="primary"),
             replace(picture("b", "纸鸢", "风车"), person_framing="primary")]
@@ -285,6 +294,7 @@ def test_negated_requests_never_set_an_affirmative_model_hint(negative, subject)
 
 
 def test_literal_negative_character_in_an_observed_name():
+    assert set(subject_evidence(parse_focus("保留勿忘我"), [picture("flower", "勿忘我")])) == {"flower"}
     rows = [picture("device", "无人机"), picture("operator", "飞手")]
     assert set(subject_evidence(parse_focus("只要无人机，避开飞手"), rows)) == {"device"}
     focus = parse_focus("只保留湖上黄色帆船，不要把人物挡住无人机的镜头留下")
