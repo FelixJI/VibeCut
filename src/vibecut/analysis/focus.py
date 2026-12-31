@@ -101,17 +101,16 @@ _KEEP_PERSON = re.compile(
     # 把/将 mark the person as the object even without 被. With 让 the
     # person may be blocking another subject, so keep that exclusion.
     rf"|(?:把|将)\s*(?P<blocked>{_PERSON_NAMES}){_BODY_PART}\s*给?{_BLOCK}"
-    # In 不要把人物挡住热气球的镜头留下, 挡住 still has an object.
-    # Only split at the end of a clause or a new editing instruction.
-    rf"(?:住|起来)?了?(?=\s*(?:$|[，,。.、；;！!？?]|不要|{REQUEST_PREFIX}))"
+    r"(?:住|起来)?了?(?:就(?:好|行|可以|够)了?|即可)?"
     rf"|(?:(?:把|将|让|拍[到摄]?|看到?)\s*)?(?P<before>{_PERSON_NAMES})"
     # An explicit cut verb can also qualify a short possessive such as 人物的手臂.
     rf"(?:{_BODY_PART}\s*(?:{_FRAME_LOSS})|的\w{{1,3}}?\s*{_CUT}))"
 )
-_EXCLUSION = (
+_EXCLUDE_REQUEST = (
     r"(?:" + "|".join(_EXCLUDE_PREFIX)
-    + r"|不想要?|不需要|不希望|不带|不拍|不让|不|没有|无|勿|" + _REMOVE + "|" + _DONT + ")"
+    + r"|不想要?|不需要|不希望|不带|不拍|不让|勿|" + _REMOVE + "|" + _DONT + ")"
 )
+_EXCLUSION = rf"(?:{_EXCLUDE_REQUEST}|不|没有|无)"
 _NEGATED_HINT = re.compile(_EXCLUSION + r"(?:\s*(?:再|" + _HINT_VERBS + r")){1,4}")
 _EXCLUDED_PERSON = re.compile(
     _EXCLUSION + r"(?:\s*(?:" + _PERSON_MODIFIERS + r")){0,4}\s*"
@@ -122,13 +121,27 @@ _PEOPLE_AFTER = re.compile(
     + r"|人)(?:也|都)?(?:(?:不要|别|不)(?:出现|入镜|出镜)?|去掉|剪去|剪掉|删掉)(?!\w)"
 )
 
+# A new negative instruction ends 把人物挡住. A bare 无 can start a noun.
+_BLOCK_END = re.compile(
+    rf"\s*(?:$|[，,。.、；;！!？?]|(?:(?:并且?|同时|然后|再|请|也)\s*)?"
+    rf"(?:{_EXCLUDE_REQUEST}|{REQUEST_PREFIX}))"
+)
+
 
 def focus_clauses(text: str, *, count_protected: bool = False) -> str:
     """Keep both clause boundaries when a framing instruction has no commas."""
     # Count the protected person for priority. Do not nominate an unrelated
     # person as the requested subject, or send a contradictory exclusion.
-    replacement = r"，\g<before>\g<after>\g<blocked>，" if count_protected else "，"
-    return _KEEP_PERSON.sub(replacement, _SWITCH.sub("，", text))
+    def separate(match: re.Match[str]) -> str:
+        # Decide after matching the whole framing verb. Backtracking into
+        # the possessive would read "脸挡住" as a body part and consume 排除.
+        if match["blocked"] and not _BLOCK_END.match(match.string, match.end()):
+            # The verb still has an object, as in 不要把人物挡住热气球的镜头留下.
+            return match[0]
+        person = match["before"] or match["after"] or match["blocked"]
+        return f"，{person}，" if count_protected else "，"
+
+    return _KEEP_PERSON.sub(separate, _SWITCH.sub("，", text))
 
 
 def excludes_people(text: str) -> bool:

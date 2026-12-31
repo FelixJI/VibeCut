@@ -205,6 +205,21 @@ def test_framing_constraint_preserves_the_adjacent_subject(framing):
         assert set(subject_evidence(focus, rows)) == {"a", "b"}
 
 
+@pytest.mark.parametrize("framing", [
+    "不要把人物挡住", "不要把人物的脸挡住", "不要将人物的脸遮挡",
+    "不要把人物挡住就好", "不要把人物的脸挡住即可",
+])
+def test_blocking_constraint_keeps_the_person_and_the_next_exclusion(framing):
+    sail = replace(picture("a", "黄色帆船"), person_framing="primary")
+    rows = [sail, picture("b", "热气球"), picture("c", "黄色帆船", "热气球")]
+    prefix = "只保留湖上黄色帆船，" + framing
+    assert set(subject_evidence(parse_focus(prefix), [sail])) == {"a"}
+    for sep in ("，", "\n", " ", ""):
+        focus = parse_focus(prefix + sep + "排除热气球")
+        assert focus.exclude_terms == ("热气球",)
+        assert set(subject_evidence(focus, rows)) == {"a"}
+
+
 @pytest.mark.parametrize("verb", ["遮挡", "挡住"])
 def test_a_person_blocking_another_subject_does_not_nominate_that_subject(verb):
     rows = [picture("a", "黄色帆船"), replace(picture("b", "热气球"), person_framing="primary"),
@@ -272,6 +287,8 @@ def test_negated_requests_never_set_an_affirmative_model_hint(negative, subject)
 def test_literal_negative_character_in_an_observed_name():
     rows = [picture("device", "无人机"), picture("operator", "飞手")]
     assert set(subject_evidence(parse_focus("只要无人机，避开飞手"), rows)) == {"device"}
+    focus = parse_focus("只保留湖上黄色帆船，不要把人物挡住无人机的镜头留下")
+    assert set(subject_evidence(focus, [*rows, picture("boat", "黄色帆船")])) == {"boat"}
 
 
 @pytest.mark.parametrize("remove", ["剪去", "剪掉", "裁掉", "裁去", "剪除", "删去"])
