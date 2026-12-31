@@ -34,9 +34,14 @@ _DISTRIBUTE = re.compile(
 _MOMENTS = re.compile(r"(?<![第\d零一二两三四五六七八九十百千万])([2-8二两三四五六七八])"
                       rf"个(?:采样|观察)?(?:时刻|时间点)[里中]?{_EACH}")
 _NEGATIVE = re.compile(r"(?:不|勿|(?<![特分识])别|无需|没(?:有)?必要|避免|禁止|排除|跳过|放弃)[^，,。；;！？但]*$")
-_REJECTED = re.compile(r"[，,。！？?!；;]*(?:就|并|我|还是)?(?:不要了|不是|不合适|算了|没有?必要|"
-                       r"不需要(?=[，,。！？?!；;]|$)|不可取|并非|是[假错])"
-                       r"|[，,。！？?!]不要?(?:[，,。！？?!]|$)")
+# A stand-alone cancellation retracts the request. A following object
+# ("不需要字幕") limits that object instead of cancelling the distribution.
+_PUNCT = r"[，,。.！？?!；;]"
+_REJECTED = re.compile(
+    rf"{_PUNCT}*(?:我)?(?:就|并|还是)?(?:不是|不合适|算了|没有?必要|不可取|并非|是[假错]|"
+    rf"(?:不需要|不要|不用)(?:了|(?={_PUNCT}|$)))"
+    rf"|{_PUNCT}不(?={_PUNCT}|$)"
+)
 _LOCAL = re.compile(r"(?:仅|只)(?:要|选|取|保留|留|看|关注)(?:开头|结尾|中间|中段|前|后|最后)")
 
 

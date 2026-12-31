@@ -46,6 +46,14 @@ from vibecut.analysis.plan import EvidenceRef, SegmentDraft, SelectionPlan
     ("首中尾各选一段，排除黑场", "thirds"),
     ("四个时刻各取一段，不要黑场", "4"),
     ("首中尾各取一段，不需要字幕", "thirds"),
+    ("四个时刻各选一次我不需要了，剪出16秒", None),
+    ("四个时刻各选一次，我不需要了，剪出16秒", None),
+    ("四个时刻各选一次，还是不要，剪出16秒", None),
+    ("首中尾各取一段，还是不要，剪出12秒", None),
+    ("首中尾各取一段，我还是不需要了。", None),
+    ("首中尾各取一段，不需要字幕，剪出12秒", "thirds"),
+    ("四个时刻各选一次，还是不要片尾，剪出16秒", "4"),
+    ("首中尾各取一段，不用加字幕，剪出12秒", "thirds"),
     ("首中尾各有2秒黑场，请去掉", None),
     ("首中尾各4秒左右的地方拍到了人", None),
     ("不要按四个时刻各取四秒，只保留最后一段", None),
@@ -83,6 +91,7 @@ def test_explicit_coverage_controls():
     assert resolve_coverage("给我一段风景", "thirds") == "thirds"
     assert resolve_coverage("覆盖首中尾", "focus") is None
     assert resolve_coverage("首中尾各一段", "5") == "5"
+    assert resolve_coverage("首中尾各取一段，还是不要", "thirds") == "thirds"
     for invalid in ("1", "9", "end", "3.0", "02"):
         with pytest.raises(ValueError):
             resolve_coverage("海边", invalid)
