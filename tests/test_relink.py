@@ -327,6 +327,44 @@ def test_offline_source_reappears_as_link_to_replacement(records, tmp_path, when
     assert not Path(saved.sources[source.source_id].path).samefile(missing)
 
 
+@pytest.mark.parametrize("restore", [True, False])
+def test_existing_hardlink_cannot_claim_an_offline_name(records, tmp_path, monkeypatch, restore):
+    from vibecut.media import relink
+
+    project, source, other, target, proxy = records
+    offline = tmp_path / "card"
+    saved = replace(other, path=str(offline / "other.mp4"))
+    project.sources[other.source_id] = saved
+    project.save()
+    before = project.path.read_bytes()
+    incoming = tmp_path / "returned"
+    incoming.mkdir()
+    os.link(target, incoming / "other.mp4")
+    stat = relink._media_stat
+
+    def restore_during_proxy_check(path):
+        if (restore and path == proxy and incoming.exists()
+                and list(project.path.parent.glob("*.tmp-*"))):
+            incoming.rename(offline)
+        return stat(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(relink, "_media_stat", restore_during_proxy_check)
+        with pytest.raises(ProjectError):
+            relink.relink_source(project, source.source_id, target)
+    assert target.stat().st_nlink == 2
+    assert project.path.read_bytes() == before and project.sources[source.source_id] == source
+    assert not list(project.path.parent.glob("*.tmp-*"))
+    if restore:
+        assert Path(saved.path).samefile(target)
+        offline.rename(incoming)
+    offline.mkdir()
+    Path(other.path).rename(saved.path)
+    assert relink.relink_source(project, source.source_id, target)
+    assert Project.load(project.path).sources[other.source_id] == saved
+    assert not target.samefile(saved.path)
+
+
 def test_reconnect_only_the_requested_original_and_its_canonical_record(records, monkeypatch, capsys):
     project, source, other, target, _ = records
     monkeypatch.setattr(cli, "_resolve_tools", lambda: pytest.fail("no media tools required"))
