@@ -81,8 +81,9 @@ _PERSON_MODIFIERS = r"再|让|把|有|出现|拍[到摄]?|看到?|其他|任何|
 _REMOVE = r"(?:[剪裁删][去掉除]|去掉|排除|避开)"
 _BODY_PART = r"(?:的?(?:头部?|脑袋|脸部?|面部|手脚?|双?脚|身体|上半身|下半身))?"
 _CROP = r"(?:裁切|裁剪|[切截裁剪]断|切掉)"
+_CUT = rf"(?:被|给)?(?:{_REMOVE}|{_CROP})"
 _FRAME_LOSS = (
-    rf"(?:被|给)?(?:{_REMOVE}|{_CROP}|遮挡|挡住)"
+    rf"{_CUT}|被(?:遮挡|挡住)"
     r"|(?:出|移出|离开|走出|跑出)(?:画面?|框|镜头)"
     r"|的?(?:只(?:有|露出?|剩下?|拍到))?(?:一半|一部分|半截|局部)"
 )
@@ -91,8 +92,9 @@ _FRAME_LOSS = (
 _KEEP_PERSON = re.compile(
     r"(?:不(?:要|许|能|可|想要?|需要|希望|应该?)?|避免|勿|" + _DONT + r")\s*(?:再\s*)?"
     rf"(?:(?:{_REMOVE}|{_CROP})\s*(?P<after>{_PERSON_NAMES}){_BODY_PART}"
-    rf"|(?:(?:把|将|让|拍[到摄]?|看到?)\s*)?(?P<before>{_PERSON_NAMES}){_BODY_PART}\s*"
-    rf"(?:{_FRAME_LOSS}))"
+    rf"|(?:(?:把|将|让|拍[到摄]?|看到?)\s*)?(?P<before>{_PERSON_NAMES})"
+    # An explicit cut verb can also qualify a short possessive such as 人物的手臂.
+    rf"(?:{_BODY_PART}\s*(?:{_FRAME_LOSS})|的\w{{1,3}}?\s*{_CUT}))"
 )
 _EXCLUSION = (
     r"(?:" + "|".join(_EXCLUDE_PREFIX)

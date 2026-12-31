@@ -177,6 +177,8 @@ def test_performers_still_use_person_framing(text):
     "不要裁掉人物的头，保留完整构图", "不要剪掉人物，保留他们完整入镜的片段",
     "不要让人物出画，保留完整构图", "避免人物被裁切", "不要拍到人物的一半",
     "别让人物出框", "尽量别让人物的头被裁掉", "不要让人物只露一半",
+    "不要把人物的腿裁掉", "不要把人物的手臂剪掉",
+    "不要人物被遮挡", "避免人物被挡住",
     "别剪去演员", "请勿删掉舞者", "不要把人物剪掉", "请不要让人物被裁掉", "不要把人物的头裁掉",
 ])
 def test_negating_removal_keeps_person_framing(text):
@@ -188,6 +190,7 @@ def test_negating_removal_keeps_person_framing(text):
 @pytest.mark.parametrize("framing", [
     "不要裁掉人物的头", "不要剪掉人物", "不要把人物剪掉",
     "不要让人物出画", "避免人物被裁切", "不要拍到人物的一半",
+    "不要把人物的腿裁掉", "不要把人物的手臂剪掉", "不要人物被遮挡", "避免人物被挡住",
 ])
 def test_framing_constraint_preserves_the_adjacent_subject(framing):
     rows = [picture("a", "黄色帆船"), replace(picture("b", "黄色帆船"), person_framing="primary"),
@@ -195,6 +198,14 @@ def test_framing_constraint_preserves_the_adjacent_subject(framing):
     for sep in ("", "，"):
         for text in ("找湖上黄色帆船" + sep + framing, framing + sep + "找湖上黄色帆船"):
             assert set(subject_evidence(parse_focus(text), rows)) == {"a", "b"}
+
+
+@pytest.mark.parametrize("verb", ["遮挡", "挡住"])
+def test_a_person_blocking_another_subject_does_not_nominate_that_subject(verb):
+    rows = [picture("a", "黄色帆船"), replace(picture("b", "热气球"), person_framing="primary"),
+            replace(picture("c", "黄色帆船", "热气球"), person_framing="primary")]
+    focus = parse_focus(f"只保留湖上黄色帆船，不要人物{verb}热气球的镜头")
+    assert set(subject_evidence(focus, rows)) == {"a"}
 
 
 def test_protecting_people_does_not_veto_a_subject_or_clear_another_exclusion():
