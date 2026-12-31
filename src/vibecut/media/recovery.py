@@ -25,9 +25,15 @@ def _plain_folder(path):
     return path.is_dir() and not path.is_symlink() and not path.is_junction()
 
 
+def _cache_base(project: Project) -> Path:
+    # Keep project aliases out of new proxy records. Leave the cache
+    # directory itself unresolved so rebuild can reject junctions and links.
+    return project.path.parent.resolve() / ".vibecut-cache"
+
+
 def proxy_inputs(project: Project, source_id: str) -> tuple[Cache, NormalizedAsset | None]:
     """Follow the committed proxy, never a directory found by scanning."""
-    base = project.path.absolute().parent / ".vibecut-cache"
+    base = _cache_base(project)
     proxy = _proxy(project.media_assets(), source_id)
     if proxy is not None:
         folder = Path(proxy.path).parent
@@ -79,7 +85,7 @@ def rebuild_proxy(project: Project, source_id: str, tools, *, timeout_s, cancel_
             raise SourceUnavailableError(
                 f"原片缺失，请先恢复原文件或使用 relink PROJECT {source_id} NEW_FILE", code="missing-source",
             ) from exc
-        base = project.path.absolute().parent / ".vibecut-cache"
+        base = _cache_base(project)
         base.mkdir(exist_ok=True)
         if not _plain_folder(base):
             raise ProjectError("重建代理需要工程内的普通缓存目录")

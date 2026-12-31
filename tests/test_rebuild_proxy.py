@@ -118,13 +118,26 @@ def test_missing_registered_proxy_cannot_be_replaced_by_registration_or_tracking
 
     monkeypatch.setattr(cli, "_resolve_tools", lambda: tools)
     src = make_marker_equirect(tools, tmp_path / "原片.mp4", yaw_deg=-90, pitch_deg=0, span_deg=9, frames=60)
-    root = tmp_path / "工程"
+    other = tmp_path / "其他"
+    other.mkdir()
+    root = other / ".." / "工程"
     assert run("init", root, "--fps", "30") == 0
     register = ("add-source", root, src, "--projection", "equirect", "--make-proxy")
     assert run(*register) == 0
     project = root / PROJECT_FILENAME
     asset, = Project.load(project).assets
     proxy = Path(asset.path)
+    assert proxy.parent.samefile(root / ".vibecut-cache")
+    assert run(*register) == 0
+    assert Project.load(project).assets == [asset]
+
+    # Older cache hits can also have saved the longer spelling. Reopen
+    # via the shorter path before exercising the missing-file cases.
+    previous = Project.load(project)
+    previous.assets = [replace(asset, path=str(root / ".vibecut-cache" / proxy.name))]
+    previous.save()
+    assert run("add-source", tmp_path / "工程", *register[2:]) == 0
+    assert Path(Project.load(project).assets[0].path).samefile(proxy)
     receipt = proxy.with_name(proxy.name.split(".", 1)[0] + ".json")
     seed = tmp_path / "seed.json"
     seed.write_text(json.dumps({

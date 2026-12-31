@@ -189,8 +189,14 @@ def ensure_proxy(
             raise ArtifactValidationError("已有代理制作记录或对应文件不可用") from exc
     if target is not None:
         expected = asset(target)
+        # tempfile returns an absolute path, while the project path can
+        # still contain "..". Check the directory itself to establish ownership.
+        try:
+            in_cache = target.parent.samefile(cache.root)
+        except OSError as exc:
+            raise ArtifactValidationError("无法核对代理文件所在的缓存目录") from exc
         if ((registered is not None and registered != expected)
-                or target.parent != cache.root or not target.name.startswith(key + ".")
+                or not in_cache or not target.name.startswith(key + ".")
                 or registered_proxy_size(target, expected) != (width, height)):
             raise ArtifactValidationError("已登记代理与原片、制作记录或当前工具不符")
         validate(target)
