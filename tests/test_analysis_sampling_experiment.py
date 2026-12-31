@@ -241,9 +241,10 @@ def _stubbed_analyze(monkeypatch, tmp_path, *, plan, config=None, features=(), n
     monkeypatch.setattr(extract, "probe_asset_timing", lambda *a, **k: NS(fps=fps))
     monkeypatch.setattr(service, "_cheap_features", lambda *args: features)
     monkeypatch.setattr(service.ModelClient, "probe", lambda *a, **k: probes.append(1) or {"id": "fixture"})
-    monkeypatch.setattr(service, "_observe", lambda *args: ([], None))
+    monkeypatch.setattr(service, "_observe", lambda *args, layout, marked: ([], None))
 
-    def select(*args):
+    def select(*args, subject_images):
+        assert not subject_images
         captured["candidates"], captured["sampling"] = args[6], args[8]
         return None, []
     monkeypatch.setattr(service, "_select", select)
@@ -385,7 +386,8 @@ def test_explicit_nominated_plan_observes_cut_frames_on_source_without_audio(too
     assert all((c.start_rel * FPS).denominator == 1 and (c.end_rel * FPS).denominator == 1 for c in result.candidates)
     # Cheap features are binned at the *actual* sample boundaries: the decoded gray
     # frame at 1.5 s belongs to sample 45 (the cut), giving each side three frames.
-    key = cachekeys.cheap_features_key(source_fingerprint=source.content_fingerprint, asset_id=asset.asset_id,
+    visual_id = cachekeys.visual_asset_id(asset)
+    key = cachekeys.cheap_features_key(source_fingerprint=source.content_fingerprint, asset_id=visual_id,
                                        tool_identity=tools.identity(), sampling_identity=plan.identity())
     hit = cache.get(key)
     assert hit is not None and hit[0]["kind"] == "analysis-cheap-features"
@@ -393,7 +395,7 @@ def test_explicit_nominated_plan_observes_cut_frames_on_source_without_audio(too
     assert set(feats) == frames_of(plan) and sum(f.sectors[0].frames for f in feats.values()) == 6
     assert feats[44].sectors[0].frames == feats[45].sectors[0].frames == 3
     default_plan = plan_sampling(duration, samples=2, verified_fps=FPS)
-    default_key = cachekeys.cheap_features_key(source_fingerprint=source.content_fingerprint, asset_id=asset.asset_id,
+    default_key = cachekeys.cheap_features_key(source_fingerprint=source.content_fingerprint, asset_id=visual_id,
                                                tool_identity=tools.identity(), sampling_identity=default_plan.identity())
     assert default_key != key and cache.get(default_key) is None  # never written through the default identity
 

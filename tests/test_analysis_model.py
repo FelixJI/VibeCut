@@ -115,6 +115,154 @@ def test_observe_happy_path_meters_images():
         lm.stop()
 
 
+@pytest.mark.parametrize("scene", ["x" * 61, "湖" * 61, "   "], ids=["english", "chinese", "blank"])
+def test_scene_repair_describes_the_same_images_without_selection_instructions(monkeypatch, scene):
+    lm = OfflineLM().start()
+    try:
+        client, meter = _client(lm)
+        sent = []
+        send = client.transport.post_json
+
+        def inspect(path, payload, **kwargs):
+            sent.append(payload["messages"])
+            return send(path, payload, **kwargs)
+
+        monkeypatch.setattr(client.transport, "post_json", inspect)
+        meta = _observe_meta()
+        bad = observe_payload(list(meta), scene=scene, subjects=["invalid-batch-only"])
+        valid = observe_payload(list(reversed(meta)), scene="湖" * 60, subjects=["红色气球"])
+        lm.chat_script.extend([{"content": bad}, {"content": valid}])
+        obs, repairs = client.observe(_observe_images(), meta)
+        assert len(repairs) == meter.retry_count == 1
+        assert [r["images"] for r in meter.requests] == [2, 2]
+        assert {o.img_id: (o.time_rel, o.view_id) for o in obs} == meta
+        assert all(o.scene == "湖" * 60 and o.subjects == ("红色气球",) for o in obs)
+        first, retry = sent
+        assert retry[:-1] == first
+        assert "invalid-batch-only" not in json.dumps(retry)
+        correction = retry[-1]["content"][0]["text"]
+        assert "scene" in correction and "subjects" in correction
+        assert "候选" not in correction and "img_ids" not in correction
+    finally:
+        lm.stop()
+
+
+@pytest.mark.parametrize("extra", [
+    '"img_id": "s00.eq-030",',
+    r'"sc\u0065ne": "' + "山" * 61 + '",',
+    '"time_rel": "27/1",',
+], ids=["other-image", "overlong-scene", "invented-time"])
+def test_observe_retries_ambiguous_or_misplaced_fields(extra):
+    lm = OfflineLM().start()
+    try:
+        client, meter = _client(lm)
+        meta = _observe_meta()
+        raw = json.dumps(observe_payload(list(meta), scene="错误首答"))
+        ambiguous = raw.replace('{"img_id"', "{" + extra + '"img_id"', 1)
+        lm.chat_script.extend([
+            {"raw": json.dumps({"choices": [{"message": {"content": ambiguous}}]})},
+            {"content": observe_payload(list(reversed(meta)), scene="湖边")},
+        ])
+        obs, repairs = client.observe(_observe_images(), meta)
+        assert len(repairs) == meter.retry_count == 1
+        assert {o.img_id: (o.time_rel, o.view_id) for o in obs} == meta
+        assert all(o.scene == "湖边" for o in obs)
+    finally:
+        lm.stop()
+
+
+def test_repeated_selection_list_cannot_turn_a_bad_result_into_no_matches():
+    windows, candidates = _three_candidates()
+    lm = OfflineLM().start()
+    try:
+        client, meter = _client(lm)
+        content = '{"selections":[{"candidate_id":"unknown"}],"selections":[]}'
+        lm.chat_script.extend([{"raw": json.dumps({"choices": [{"message": {"content": content}}]})}] * 2)
+        with pytest.raises(StructuredOutputError):
+            client.select({}, candidates, windows)
+        assert meter.request_count == 2 and meter.retry_count == 1
+    finally:
+        lm.stop()
+
+
+def _escaped_reply(payload):
+    # Round-trip both JSON layers exactly as a service returning \u escapes.
+    return {"raw": json.dumps({"choices": [{"message": {"content": json.dumps(payload)}}]})}
+
+
+@pytest.mark.parametrize("field,value", [("scene", "天空\ud83c"), ("subjects", ["气球\udf88"])])
+def test_observe_repairs_unpaired_surrogate_before_caching(field, value):
+    lm = OfflineLM().start()
+    try:
+        client, meter = _client(lm)
+        meta = _observe_meta()
+        bad = observe_payload(list(meta))
+        bad["observations"][0][field] = value
+        good = observe_payload(list(meta), scene="蓝天🎈", subjects=["红色气球"])
+        lm.chat_script.extend([_escaped_reply(bad), _escaped_reply(good)])
+        obs, repairs = client.observe(_observe_images(), meta)
+        assert len(repairs) == meter.retry_count == 1
+        assert {o.img_id for o in obs} == set(meta)
+        assert all(o.scene == "蓝天🎈" and o.subjects == ("红色气球",) for o in obs)
+    finally:
+        lm.stop()
+
+
+def test_duplicate_service_content_cannot_replace_a_failed_batch():
+    lm = OfflineLM().start()
+    try:
+        client, meter = _client(lm)
+        reply = _escaped_reply(observe_payload(list(_observe_meta())))
+        reply["raw"] = reply["raw"].replace('"content":', '"content":"invalid","content":', 1)
+        lm.chat_script.append(reply)
+        with pytest.raises(ModelAPIError) as exc:
+            client.observe(_observe_images(), _observe_meta())
+        assert exc.value.code == "bad-json"
+        assert meter.request_count == 1 and meter.retry_count == 0
+    finally:
+        lm.stop()
+
+
+def test_contradictory_model_inventory_is_not_a_vision_confirmation(monkeypatch):
+    reply = b'{"data":[{"id":"local","type":"llm","type":"vlm","state":"loaded"}]}'
+    transport = LoopbackTransport("http://127.0.0.1:1234")
+    monkeypatch.setattr(transport, "request", lambda *args, **kwargs: (200, {}, reply))
+    meter = MeteringReport()
+    client = ModelClient(transport, "local", metering=meter)
+    with pytest.raises(ModelAPIError) as exc:
+        client.probe()
+    assert exc.value.code == "bad-json"
+    assert meter.request_count == 0 and len(meter.requests) == 1
+
+
+def test_invalid_unicode_service_envelope_is_a_metered_api_error():
+    lm = OfflineLM().start()
+    try:
+        client, meter = _client(lm)
+        lm.chat_script.append({"raw": json.dumps({"choices": [{"message": {"content": "\ud83c"}}]})})
+        with pytest.raises(ModelAPIError) as exc:
+            client.observe(_observe_images(), _observe_meta())
+        assert exc.value.code == "bad-json"
+        assert meter.request_count == 1 and meter.retry_count == 0
+    finally:
+        lm.stop()
+
+
+def test_invalid_unicode_reason_does_not_discard_valid_selection():
+    windows, payload = _three_candidates()
+    lm = OfflineLM().start()
+    try:
+        client, meter = _client(lm)
+        items = [_item("c0001", "a", "气球\ud83c"), _item("c0002", "b", "气球🎈")]
+        lm.chat_script.append(_escaped_reply(select_payload(items)))
+        sels, repairs, dropped = client.select({"priority": "scenery"}, payload, windows)
+        assert [(s.candidate_id, s.reason) for s in sels] == [("c0002", "气球🎈")]
+        assert len(dropped) == 1 and dropped[0].startswith("c0001:")
+        assert not repairs and meter.request_count == 1
+    finally:
+        lm.stop()
+
+
 def test_observe_repair_retry_once_then_fail():
     lm = OfflineLM().start()
     try:
@@ -381,5 +529,23 @@ def test_select_final_failure_still_attaches_every_confirmed_invalid_item():
             client.select({"priority": "person"}, payload, windows)
         dropped = getattr(exc.value, "dropped_items", [])
         assert len(dropped) == 2 and dropped[-1].startswith("c0001:")  # both rounds stay observable
+    finally:
+        lm.stop()
+
+
+@pytest.mark.parametrize("phase", ["first", "repair", "truncated"])
+def test_wrong_reply_model_is_not_observed_or_repaired(phase):
+    lm = OfflineLM().start()
+    try:
+        client, usage = _client(lm)
+        if phase == "repair":
+            lm.chat_script.append({"content": observe_payload(["wrong-img"])})
+        content = json.dumps(observe_payload([k for k, _ in _observe_images()]))
+        choice = {"message": {"content": content}, "finish_reason": "length" if phase == "truncated" else "stop"}
+        lm.chat_script.append({"raw": json.dumps({"model": MODEL + "-other", "choices": [choice]})})
+        with pytest.raises(ModelAPIError) as err:
+            client.observe(_observe_images(), _observe_meta())
+        assert (err.value.stage, err.value.code) == ("model-request", "model-mismatch")
+        assert usage.request_count == len(lm.chat_calls) == (2 if phase == "repair" else 1)
     finally:
         lm.stop()

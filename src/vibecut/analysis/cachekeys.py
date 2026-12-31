@@ -27,11 +27,28 @@ never serve a selection computed by the previous algorithm.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from vibecut.analysis.model import OBSERVE_PROMPT_VERSION, SELECT_PROMPT_VERSION, SELECTION_ALGORITHM_VERSION
 from vibecut.analysis.plan import ANALYSIS_SCHEMA_VERSION, VISUAL_CACHE_SCHEMA_VERSION
-from vibecut.core.cache import identity_digest
+from vibecut.core.cache import identity_digest, payload_generation
+from vibecut.core.contracts import NormalizedAsset
+
+
+def visual_asset_id(asset: NormalizedAsset) -> str:
+    """Scope all three visual caches to the verified proxy publication.
+
+    The source/config id alone survives a lost producer manifest. New
+    proxies carry a separate immutable generation, checked by the asset
+    probe before any cache lookup. Legacy publications keep their hot
+    entries. Neither the user's path nor the edit revision enters a key.
+    """
+    if getattr(asset, "kind", None) == "proxy":
+        generation = payload_generation(Path(asset.path))
+        if generation is not None:
+            return f"{asset.asset_id}:proxy:{generation}"
+    return asset.asset_id
 
 
 def cheap_features_key(*, source_fingerprint: str, asset_id: str, tool_identity: str, sampling_identity: dict) -> str:

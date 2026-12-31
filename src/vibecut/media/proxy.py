@@ -20,7 +20,7 @@ from typing import Optional
 
 from vibecut.core.cache import Cache, CacheError, copy_file_checked, normalized_key
 from vibecut.core.contracts import CONTRACT_VERSION, ColorContract, MediaSource, NormalizedAsset, TimeMap
-from vibecut.media.ffmpeg import FFmpegMissingError, FFmpegTools
+from vibecut.media.ffmpeg import FFmpegMissingError, FFmpegTools, complete_diagnostics
 from vibecut.media.probe import (
     ArtifactValidationError, ProbeCancelledError, ProbeError, ProbeTimeoutError, UnsupportedSourceError,
     content_fingerprint, probe_display_transform, validate_output,
@@ -31,7 +31,7 @@ def registered_proxy_size(path: Path, proxy: NormalizedAsset) -> tuple[int, int]
     """Read the producer's width and height without scanning for generations."""
     match = re.fullmatch(r"([0-9a-f]{64})(?:\.payload-[^.]+)?\.bin", path.name)
     if not match or proxy.asset_id != f"v1:{match[1][:16]}":
-        raise ArtifactValidationError("代理文件与登记编号不符，请用原片重新登记代理")
+        raise ArtifactValidationError("代理文件与登记编号不符，请核对原片和代理")
     # Neither a loose copy nor an unpublished generation can attest
     # to the target size by reporting its own coded dimensions.
     try:
@@ -39,7 +39,7 @@ def registered_proxy_size(path: Path, proxy: NormalizedAsset) -> tuple[int, int]
     except CacheError as exc:
         raise ArtifactValidationError("invalid proxy cache record") from exc
     if hit is None or hit[1] != path:
-        raise ArtifactValidationError("无法核对已发布的代理文件，请用原片重新登记代理")
+        raise ArtifactValidationError("无法核对已发布的代理文件，请核对代理及制作记录")
     meta, _ = hit
     if meta.get("kind") != "proxy" or meta.get("source_id") != proxy.source_id:
         raise ArtifactValidationError("代理记录与原片不符")
@@ -104,6 +104,7 @@ def ensure_proxy(
     height: int = PROXY_HEIGHT,
     timeout_s: float = 300.0,
     cancel_event: Optional[threading.Event] = None,
+    registered: NormalizedAsset | None = None,
 ) -> NormalizedAsset:
     """Create (or reuse) the cached normalised proxy for a source."""
     from vibecut.render.static import ArtifactProcessError, ExportError, SourceChangedError
@@ -124,6 +125,15 @@ def ensure_proxy(
             raise SourceChangedError(f"source content changed since ingest: {source.path}")
         remaining()
 
+    def check_process(result, stage: str) -> None:
+        remaining()
+        if result.cancelled:
+            raise ExportError(f"proxy {stage} cancelled")
+        if result.timed_out:
+            raise ArtifactProcessError(f"proxy {stage} timed out")
+        if not complete_diagnostics(result):
+            raise ArtifactProcessError(f"incomplete proxy {stage} diagnostics。代理视频的处理信息未读完，请重试")
+
     def validate(target: Path) -> None:
         try:
             validate_output(
@@ -139,10 +149,11 @@ def ensure_proxy(
             tools.ffmpeg_argv("-xerror", "-i", str(target), "-map", "0:v:0", "-f", "null", "-"),
             timeout_s=remaining(), cancel_event=cancel_event,
         )
+        check_process(decoded, "decode")
         # -loglevel error is pinned by ffmpeg_argv: any stderr line proves a
         # decode error even on builds (6.1.x) that exit rc=0.
         diag = decoded.stderr_tail.decode("utf-8", "replace").strip()[-300:]
-        if decoded.returncode != 0 or decoded.cancelled or decoded.timed_out or diag:
+        if decoded.returncode != 0 or diag:
             raise ExportError(
                 "proxy payload could not be completely decoded" + (f": {diag}" if diag else "")
             )
@@ -167,10 +178,29 @@ def ensure_proxy(
     except FFmpegMissingError as exc:
         raise ExportError(f"proxy tools unavailable: {exc}") from exc
     key = _proxy_key(source, identity, width, height)
-    hit = cache.get(key)
-    if hit is not None and hit[1] is not None:
-        validate(hit[1])
-        return asset(hit[1])
+    # A published proxy and its observations share a cache generation.
+    # Never silently regenerate a missing payload over those observations.
+    if registered is not None:
+        target = Path(registered.path)
+    else:
+        try:
+            target = cache.published_payload(key)
+        except CacheError as exc:
+            raise ArtifactValidationError("已有代理制作记录或对应文件不可用") from exc
+    if target is not None:
+        expected = asset(target)
+        # tempfile returns an absolute path, while the project path can
+        # still contain "..". Check the directory itself to establish ownership.
+        try:
+            in_cache = target.parent.samefile(cache.root)
+        except OSError as exc:
+            raise ArtifactValidationError("无法核对代理文件所在的缓存目录") from exc
+        if ((registered is not None and registered != expected)
+                or not in_cache or not target.name.startswith(key + ".")
+                or registered_proxy_size(target, expected) != (width, height)):
+            raise ArtifactValidationError("已登记代理与原片、制作记录或当前工具不符")
+        validate(target)
+        return expected
 
     cache.root.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f"{key}.tmp-", suffix=".mp4", dir=cache.root)
@@ -187,12 +217,11 @@ def ensure_proxy(
             "-f", "mp4", "-y", str(tmp),
         )
         res = tools.run(argv, timeout_s=remaining(), cancel_event=cancel_event)
-        if res.cancelled:
-            raise ExportError("proxy render cancelled")
+        check_process(res, "render")
         # rc=0 + non-empty stderr is still a failure: ffmpeg_argv pins
         # -loglevel error, so any stderr byte is error-level evidence.
         tail = res.stderr_tail.decode("utf-8", "replace").strip()[-500:]
-        if res.timed_out or res.returncode != 0 or tail:
+        if res.returncode != 0 or tail:
             raise ArtifactProcessError(f"proxy ffmpeg rc={res.returncode}: {tail}")
         check_source()
         payload = cache.put_atomic(
@@ -200,7 +229,7 @@ def ensure_proxy(
             meta={"kind": "proxy", "source_id": source.source_id,
                   "width": width, "height": height, "color": ColorContract("bt709", "bt709", "bt709", "tv", 8).to_json()},
             payload_writer=lambda target: copy_file_checked(tmp, target, remaining),
-            validator=validate,
+            validator=validate, versioned_payload=True,
         )
         return asset(payload)
     finally:

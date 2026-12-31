@@ -7,11 +7,10 @@ Verified server contract (recorded from the local service, not guessed):
     holding a JSON *string* which we parse ourselves.
   * images travel as ``image_url`` parts with ``data:image/jpeg;base64,...``
     data URIs;
-  * ``GET /api/v0/models`` self-reports id + load state + model type
-    (LM Studio native; ``type: vlm`` marks vision capability); the portable
-    ``/v1/models`` fallback lists ids without state. Probe never triggers a
-    JIT load of a not-loaded model unless the caller explicitly opts in
-    (``allow_jit_load=True``): unattended GPU work needs user authorization.
+  * Inventory starts at ``/api/v1/models``, falls back on 404 to
+    ``/api/v0/models`` and then ``/v1/models``. An inventory request
+    never loads a model. Only explicit permission and a named target
+    can allow the first inference to start a known unloaded instance.
 
 Budget/cancel semantics: every request is metered (count, images, bytes,
 duration, status); each request type gets at most ONE bounded repair retry;
@@ -41,12 +40,13 @@ from vibecut.analysis.errors import (
     ModelOOMError,
     NoVisionError,
     StructuredOutputError,
+    ValidationFailureError,
 )
 from vibecut.analysis.plan import MeteringReport, ModelSelection, Observation
 
-OBSERVE_PROMPT_VERSION = "observe-v3-person-framing"
+OBSERVE_PROMPT_VERSION = "observe-v4-brief-scenes"
 SELECT_PROMPT_VERSION = "select-v9-stable-moments"
-SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v10"
+SELECTION_ALGORITHM_VERSION = "verified-cut-framing-v11"
 
 _CHAT_PATH = "/v1/chat/completions"
 _OOM_MESSAGE = re.compile(r"\b(?:oom|out of memory|not enough memory)\b")
@@ -121,6 +121,8 @@ class ModelClient:
     ) -> None:
         self.transport = transport
         self.model_id = model_id
+        self._model_key = self._variant = self._quantization = None
+        self.options = ()
         self.metering = metering
         self.request_timeout_s = float(request_timeout_s)
         self.temperature = temperature
@@ -156,7 +158,10 @@ class ModelClient:
                 code, data = self.transport.post_json(path, payload, cancel_event=cancel_event, timeout_s=timeout)
             if cancel_event is not None and cancel_event.is_set():
                 raise ModelCancelledError(f"cancelled after {kind} response")
-            response_bytes = len(json.dumps(data, ensure_ascii=False).encode("utf-8")) if data is not None else 0
+            try:
+                response_bytes = len(json.dumps(data, ensure_ascii=False).encode("utf-8")) if data is not None else 0
+            except UnicodeEncodeError as exc:
+                raise ModelAPIError("invalid Unicode in model service response", code="bad-json") from exc
             status = f"http-{code}"
             if isinstance(data, dict) and isinstance(data.get("choices"), list) and data["choices"]:
                 choice = data["choices"][0]
@@ -182,62 +187,29 @@ class ModelClient:
     # -- availability -------------------------------------------------------
 
     def probe(self, *, cancel_event: Optional[threading.Event] = None, allow_jit_load: bool = False) -> dict:
-        """Probe availability/load state; returns recorded model info.
+        """Resolve an instance via read-only inventory requests, never inference."""
+        from vibecut.analysis.model_list import model_options, select_model
+        self.options = ()
+        for path in ("/api/v1/models", "/api/v0/models", "/v1/models"):
+            status, data = self._request(path, kind="probe", cancel_event=cancel_event)
+            if status == 404:
+                continue
+            if status != 200:
+                raise AIUnavailableError(f"无法获取模型清单，HTTP {status}", code="probe-error")
+            parsed = model_options(path, data)
+            self.options = tuple(parsed[key] for key in sorted(parsed))
+            info = select_model(parsed, self.model_id, allow_jit_load=allow_jit_load)
+            self.model_id = info["id"]
+            self._model_key = info["key"]
+            self._variant = info["variant"]
+            self._quantization = info["quantization"]
+            return {**info, "api": path}
+        raise AIUnavailableError("服务没有提供可用的模型清单", code="probe-error")
 
-        ``allow_jit_load=True`` accepts a not-loaded model and relies on the
-        first real chat request to load it (explicit user authorization of
-        the GPU window; the probe itself still triggers no inference).
-        """
-        info: dict[str, Any] = {"requested_id": self.model_id}
-        status, data = self._request("/api/v0/models", kind="probe", cancel_event=cancel_event)
-        states: dict[str, Any] = {}
-        if status == 200 and isinstance(data, dict):
-            for entry in data.get("data", []) if isinstance(data.get("data"), list) else []:
-                if isinstance(entry, dict) and isinstance(entry.get("id"), str):
-                    # LM Studio native fields: state + type ("vlm" = vision);
-                    # "vision" bool kept for other OpenAI-compatible servers.
-                    mtype = entry.get("type")
-                    vision = entry.get("vision")
-                    if vision is None and isinstance(mtype, str):
-                        vision = "vlm" in mtype.lower() or "vision" in mtype.lower()
-                    states[entry["id"]] = {"state": entry.get("state"), "vision": vision}
-        else:
-            status, data = self._request("/v1/models", kind="probe", cancel_event=cancel_event)
-            if status == 200 and isinstance(data, dict):
-                for entry in data.get("data", []) if isinstance(data.get("data"), list) else []:
-                    if isinstance(entry, dict) and isinstance(entry.get("id"), str):
-                        states[entry["id"]] = {"state": None, "vision": None}
-        if not states:
-            raise AIUnavailableError(
-                f"no models reported by {self.transport.base_url} (http {status})", code="not-started"
-            )
-        info["available"] = sorted(states)
-        if self.model_id is None:
-            # deterministic auto-pick: prefer loaded + vision-capable models
-            def _rank(mid: str):
-                st = states[mid]
-                return (0 if st.get("state") == "loaded" else 1,
-                        0 if st.get("vision") is not False else 1, mid)
-
-            self.model_id = min(states, key=_rank)
-            info["requested_id"] = None
-        if self.model_id not in states:
-            raise AIUnavailableError(
-                f"model {self.model_id!r} not present; available: {sorted(states)}", code="model-not-found"
-            )
-        state = states[self.model_id]
-        info.update({"id": self.model_id, "state": state.get("state"), "vision": state.get("vision")})
-        if state.get("vision") is False:
-            raise NoVisionError(f"model {self.model_id!r} self-reports no vision capability")
-        if state.get("state") == "not-loaded":
-            if not allow_jit_load:
-                raise AIUnavailableError(
-                    f"model {self.model_id!r} is not loaded (JIT load requires an actual inference "
-                    f"request; refusing to trigger unattended GPU work from probe)",
-                    code="model-not-loaded",
-                )
-            info["jit_load"] = True  # explicitly authorized: first chat request loads it
-        return info
+    def origin(self, endpoint: str) -> dict:
+        return {"endpoint": getattr(self.transport, "base_url", endpoint.rstrip("/")),
+                "key": self._model_key or self.model_id, "variant": self._variant,
+                "quantization": self._quantization}
 
     # -- chat ---------------------------------------------------------------
 
@@ -268,6 +240,8 @@ class ModelClient:
         code, data = self._request(_CHAT_PATH, kind=kind, payload=payload, images=images, cancel_event=cancel_event)
         if code != 200:
             raise self._map_api_error(code, data)
+        if isinstance(data, dict) and "model" in data and data["model"] != self.model_id:
+            raise ModelAPIError("实际返回模型与请求不符，拒绝使用该结果", code="model-mismatch")
         if isinstance(data, dict) and isinstance(data.get("choices"), list) and data["choices"]:
             choice = data["choices"][0]
             if isinstance(choice, dict) and choice.get("finish_reason") == "length":
@@ -321,12 +295,20 @@ class ModelClient:
         try:
             raw = self._chat(base_messages, schema, schema_name, kind=kind, images=images, max_tokens=max_tokens, cancel_event=cancel_event)
             return validator(raw), []
-        except (validate.ValidationFailureError, StructuredOutputError) as first_error:
+        except (ValidationFailureError, StructuredOutputError) as first_error:
             if self.max_repair_retries == 0:
                 raise
             if cancel_event is not None and cancel_event.is_set():
                 raise ModelCancelledError("cancelled before repair retry") from first_error
-            feedback = f"上一次输出未通过业务验证：{first_error}。请严格修正：只使用已提供的 ID，仅引用本候选提供的 img_ids，禁止框/位置/时间字段；仅输出简短 JSON。"
+            if kind == "observe":
+                feedback = (
+                    f"上一次观察未通过验证：{first_error}。请重新逐图填写 observations，"
+                    "每个已给的 img_id 恰好一次。scene 只写一个简短中文场景词组，"
+                    "尽量在 12 字以内。用 subjects 列出图中可见的主体，"
+                    "每项一个短语，不要写完整句子。只输出符合 schema 的 JSON。"
+                )
+            else:
+                feedback = f"上一次输出未通过业务验证：{first_error}。请严格修正：只使用已提供的 ID，仅引用本候选提供的 img_ids，禁止框/位置/时间字段；仅输出简短 JSON。"
             retry_messages = list(base_messages) + [
                 {"role": "user", "content": [{"type": "text", "text": feedback}]},
             ]
@@ -356,8 +338,10 @@ class ModelClient:
               "primary 表示人物为清晰主体且关键面部或动作完整入镜，清晰背影也可；"
               "partial 表示边缘裁掉主体关键部分或仅见人体局部；secondary 表示人物仅在背景或次要位置；"
               "absent 表示未见人物；证据不足为 unknown。不要借用其他图中的内容。只能使用上面列出的 img_id，不得虚构；"
-              f"subjects 最多 {validate.MAX_SUBJECTS} 项，每项用不超过 {validate.MAX_SUBJECT_LEN} 个字符的短语，"
-              f"没有可见主体时用空列表。scene 用不超过 {validate.MAX_SCENE_LEN} 个字符的非空短句。"
+              "描述用中文短语。subjects 保留可辨认的主体、颜色或动作，局部入镜时请注明，"
+              f"最多 {validate.MAX_SUBJECTS} 项，每项不超过 {validate.MAX_SUBJECT_LEN} 个字符，没有主体用空列表。"
+              "scene 只概括环境，用一个非空中文词组，尽量在 12 字以内，不重复列出主体，"
+              f"最多 {validate.MAX_SCENE_LEN} 个字符。"
               "文本中不要出现 URL、路径或命令。仅输出 JSON。"
         )
         content: list[dict] = [{"type": "text", "text": text}]
@@ -369,7 +353,18 @@ class ModelClient:
         ]
 
         def to_observations(raw):
-            return validate.observations_for_batch(raw, {img_id: meta[img_id] for img_id in img_ids})
+            # Only the application may add source time and view metadata.
+            # The cache reader shares the validator but reads enriched rows.
+            rows = raw.get("observations") if isinstance(raw, dict) else None
+            if isinstance(rows, list):
+                fields = OBSERVE_RESPONSE_SCHEMA["properties"]["observations"]["items"]["properties"]
+                if raw.keys() != {"observations"} or any(
+                    isinstance(row, dict) and not row.keys() <= fields.keys() for row in rows
+                ):
+                    raise ValidationFailureError("unexpected fields in observation response")
+            return validate.observations_for_batch(
+                raw, {img_id: meta[img_id] for img_id in img_ids}, require_framing=True,
+            )
 
         return self._chat_with_repair(
             messages, OBSERVE_RESPONSE_SCHEMA, "view_observations",
@@ -426,6 +421,13 @@ class ModelClient:
             )
         instruction = ("只返回符合重点的候选。" if compare_times
                        else "只返回符合重点且足够覆盖目标时长的少量候选，不逐一评分所有候选。")
+        if focus_payload.get("compare_subject_times"):
+            instruction = (
+                "先遍历全部候选，逐一核实用户要拍的具体主体和排除项。"
+                "请返回每个不同时刻直接拍到所需主体的最佳候选，即使相似也不要遗漏后面的时刻。"
+                "同一时刻只选一张构图合适的证据，不要用局部、远处或其他方向的画面冒充。"
+                "候选长度不是可用时长，由应用决定最终片长。"
+            )
         text = (
             f"{instruction}{ranking}"
             "selections 中每项表示选中；img_ids 必须来自该候选的 observed。"
@@ -447,8 +449,6 @@ class ModelClient:
                 # every returned item was invalid -> bounded repair retry;
                 # a well-formed EMPTY list is a legitimate "no matches"
                 # answer (zero-match policy, AC4) and is never retried.
-                from vibecut.analysis.errors import ValidationFailureError
-
                 rejected_attempts.extend(dropped)
                 raise ValidationFailureError("no valid selections after validation: " + "; ".join(dropped[:3]))
             return valid, dropped

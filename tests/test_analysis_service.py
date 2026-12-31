@@ -124,6 +124,34 @@ def test_invalid_cached_proxy_returns_analysis_failure(luma_source, tools, tmp_p
 
 
 @requires_ffmpeg
+def test_variant_and_quantization_both_bind_observations_and_selection(
+        luma_source, lm, tools, tmp_path, monkeypatch):
+    cache = Cache(tmp_path / "cache")
+    transport = LoopbackTransport(lm.base_url)
+    row = {"key": "disk", "type": "llm", "capabilities": {"vision": True},
+           "loaded_instances": [{"id": lm.model_id}], "variants": ["stable", "large"]}
+
+    def inventory(path, **kwargs):
+        assert path == "/api/v1/models"
+        return 200, {"models": [row]}
+
+    monkeypatch.setattr(transport, "get_json", inventory)
+    # Identical observations must not hide a stale selection from another configuration.
+    for variant, quant, expected in (("stable", "Q4_K_M", 3), ("stable", "Q8_0", 3),
+                                     ("large", "Q8_0", 3), ("stable", "Q4_K_M", 0)):
+        row.update(selected_variant=variant, quantization={"name": quant})
+        if expected:
+            fill_observe_script(lm, 1)
+            lm.chat_script.append({"content": select_payload([])})
+        start = len(lm.chat_calls)
+        result = analyze(luma_source, None, tools, cache, _config(samples=1),
+                         parse_focus("风景优先，剪出2秒"), transport=transport)
+        assert result.status == "succeeded"
+        assert len(lm.chat_calls) - start == result.metering.request_count == expected
+        assert len(result.observations) == 14 and not lm.chat_script
+
+
+@requires_ffmpeg
 def test_hot_run_and_focus_change_cache_semantics(luma_source, lm, tools, tmp_path, monkeypatch):
     cache = Cache(tmp_path / "cache")
     from vibecut.media.proxy import ensure_proxy
@@ -286,7 +314,8 @@ def test_cancelled_observe_never_starts_tool_probe():
     stop.set()
     metering = MeteringReport(budget=config.budget_json())
     with pytest.raises(ModelCancelledError):
-        _observe(None, None, None, None, None, config, sampling, metering, stop, [], None)
+        _observe(None, None, None, None, None, config, sampling, metering, stop, [], None,
+                 lambda stage, **data: None)
     assert metering.cache["observation_batches_hit"] == metering.cache["observation_batches_miss"] == 0
 
 
@@ -307,6 +336,7 @@ def test_missed_view_reuses_observations_but_not_empty_selection(luma_source, lm
     fill_observe_script(lm, 3)
     for request in lm.chat_script:
         for o in request["content"]["observations"]:
+            o["person_framing"] = "unknown"
             o["quality"] = "acceptable" if o["img_id"] == image else "poor"
     lm.chat_script.append({"content": {"selections": []}})
     control = plan_sampling(Fraction(3), samples=3, verified_fps=Fraction(30))
@@ -335,8 +365,7 @@ def test_missed_view_reuses_observations_but_not_empty_selection(luma_source, lm
     hot = analyze(*args, focus, transport=transport)
     assert hot.plan == new.plan and hot.metering.cache["selection"] == "hit"
     assert hot.metering.request_count == 0 and len(lm.chat_calls) == 8
-    # A legacy person batch without framing does not gain scenery candidates.
-    lm.chat_script.append({"content": {"selections": []}})
+    # A batch with no clear person does not gain scenery candidates.
     people = analyze(*args, parse_focus("人物优先"), transport=transport)
     assert "edge_windows_miss" not in people.metering.cache
     assert people.candidates == old.candidates and people.plan_status == "empty"
@@ -415,7 +444,7 @@ def test_zero_request_budget_reuses_complete_and_sparse_cache(luma_source, lm, t
     def unexpected_extract(*args, **kwargs):
         pytest.fail("exhausted budget should not extract a model input")
 
-    monkeypatch.setattr(extract, "extract_perspective_jpeg", unexpected_extract)
+    monkeypatch.setattr(extract, "extract_perspective_batch", unexpected_extract)
     config = _config(samples=1, max_model_requests=0)
     hot = analyze(luma_source, asset, tools, cache, config, focus, transport=transport)
     assert hot.status == "succeeded" and hot.plan == cold.plan
@@ -564,7 +593,43 @@ def test_selection_plan_duration_and_evidence(luma_source, lm, tools, tmp_path):
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("damage", ["missing-observations", "invalid-subject"])
+def test_missing_framing_cannot_seed_a_person_cut_or_a_cache_hit(luma_source, lm, tools, tmp_path):
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(luma_source, tools, cache)
+    args = (luma_source, asset, tools, cache, _config(samples=1), parse_focus("人物优先，剪出2秒"))
+    transport = LoopbackTransport(lm.base_url)
+    ids = [f"s00.{v.view_id}" for v in _views()]
+    first, second = [
+        observe_payload(batch, scene="湖面", subjects=[], framing="unknown")
+        for batch in (ids[:8], ids[8:])
+    ]
+    incomplete = observe_payload(ids[8:], scene="湖面", subjects=[], framing="unknown")
+    del incomplete["observations"][-1]["person_framing"]
+    lm.chat_script.extend({"content": batch} for batch in (first, incomplete, incomplete))
+    failed = analyze(*args, transport=transport)
+    assert failed.status == "failed" and failed.plan is None
+    assert [o.img_id for o in failed.observations] == ids[:8]
+    assert failed.metering.retry_count == 1
+    assert [r["images"] for r in lm.chat_calls] == [8, 6, 6]
+
+    lm.chat_script.extend({"content": batch} for batch in (incomplete, second))
+    recovered = analyze(*args, transport=transport)
+    assert recovered.status == "succeeded" and recovered.plan_status == "empty"
+    assert recovered.metering.cache["observation_batches_hit"] == 1
+    assert recovered.metering.retry_count == 1
+    assert [o.img_id for o in recovered.observations] == ids
+    assert all(o.person_framing == "unknown" for o in recovered.observations)
+    assert any(d["code"] == "no-person-framing" for d in recovered.diagnostics)
+    hot = analyze(*args, transport=transport)
+    assert hot.plan == recovered.plan and hot.metering.request_count == 0
+    assert hot.metering.cache["observation_batches_hit"] == 2
+    assert [r["images"] for r in lm.chat_calls] == [8, 6, 6, 6, 6]
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("damage", ["missing-observations", "invalid-subject", "missing-framing"])
 def test_observation_cache_repairs_only_invalid_batch(luma_source, lm, tools, tmp_path, damage):
     import json
     from vibecut.media.proxy import ensure_proxy
@@ -586,6 +651,8 @@ def test_observation_cache_repairs_only_invalid_batch(luma_source, lm, tools, tm
             lm.chat_script.append({"content": observe_payload([row["img_id"] for row in rows])})
             if damage == "missing-observations":
                 del item["observations"]
+            elif damage == "missing-framing":
+                del rows[0]["person_framing"]
             else:
                 rows[0]["subjects"] = [""]
         else:
@@ -809,3 +876,188 @@ def test_rejected_source_checks_do_not_affect_retries(lm, tools, tmp_path, monke
     assert (retry.candidates[-1].start_rel, retry.candidates[-1].end_rel) == (11, 15)
     hot = analyze(*args, transport=transport)
     assert hot.candidates == retry.candidates and hot.metering.cache["edge_frames_decoded"] == 0
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("fault", ["undrained", "damaged", "short-scan", "cancel"])
+def test_failed_view_batch_never_reaches_model_and_retry_reuses_prior_batch(
+        fault, luma_source, lm, tools, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(luma_source, tools, cache)
+    fill_observe_script(lm, 2)
+    lm.chat_script.append({"content": {"selections": []}})
+    produced = []
+    cancel = threading.Event()
+    run = type(tools).run
+
+    def interrupt_second(self, argv, **options):
+        result = run(self, argv, **options)
+        if argv[-2:] != ("avi", "pipe:1"):
+            return result
+        assert result.returncode == 0 and result.pipes_drained
+        produced.append(argv.count("-map"))
+        if len(produced) == 2:
+            if fault == "undrained":
+                return replace(result, pipes_drained=False)
+            if fault == "cancel":
+                # Even a late stop must win. No temporary JPEG handle can
+                # prevent directory cleanup on Windows.
+                cancel.set()
+                return replace(result, pipes_drained=False)
+            # Return a length-consistent packet with both JPEG markers.
+            # Even valid tables cannot make up for missing picture data.
+            data = result.stdout_tail
+            start = data.index(b"05dc", data.index(b"movi") + 4)
+            size = int.from_bytes(data[start + 4:start + 8], "little")
+            image = data[start + 8:start + 8 + size]
+            assert len(image) > 64 and image.endswith(b"\xff\xd9")
+            cut = 64
+            if fault == "short-scan":
+                size_field = image.index(b"\xff\xda") + 2
+                start_scan = size_field + int.from_bytes(image[size_field:size_field + 2], "big")
+                cut = start_scan + (len(image) - 2 - start_scan) * 3 // 4
+            short = image[:cut] + image[-2:]
+            packet = len(short).to_bytes(4, "little") + short + bytes(len(short) % 2)
+            return replace(result, stdout_tail=data[:start + 4] + packet + data[start + 8 + size + size % 2:])
+        return result
+
+    def observe():
+        return analyze(luma_source, asset, tools, cache, _config(samples=2), parse_focus("人物优先"),
+                       transport=LoopbackTransport(lm.base_url, request_timeout_s=10.0), cancel_event=cancel)
+
+    monkeypatch.setattr(type(tools), "run", interrupt_second)
+    report = observe()
+    assert report.status == ("cancelled" if fault == "cancel" else "failed")
+    assert report.plan is None and len(report.observations) == 8
+    assert produced == [8, 6]
+    assert [r["images"] for r in lm.chat_calls] == [8]
+
+    cancel.clear()
+    resumed = observe()
+    assert resumed.status in ("succeeded", "partial")
+    assert len(resumed.observations) == 28 and resumed.observations[:8] == report.observations
+    assert resumed.metering.cache["observation_batches_hit"] == 1
+    assert produced == [8, 6, 6, 8, 6]
+    assert [r["images"] for r in lm.chat_calls] == [8, 6, 8, 6, 0]
+
+
+@requires_ffmpeg
+def test_full_candidate_list_refines_only_the_new_view_before_reusing_its_selection(lm, tools, tmp_path):
+    from conftest import _encode_gray_video
+    from vibecut.analysis.sampling import plan_sampling
+    from vibecut.media.probe import probe_source
+    from vibecut.media.proxy import ensure_proxy
+
+    # At 12 s the last detailed picture is still visible. The following
+    # 59 frames of a centred four-second offer would be completely black.
+    fps = Fraction(30)
+    stripes = (bytes(16) + bytes([230]) * 16) * 10 * 160
+    frames = [stripes] * 361 + [bytes(len(stripes))] * 359
+    raw = _encode_gray_video(tools, tmp_path / "tail.mp4", frames, 320, 160, fps, crf=4)
+    source = probe_source(raw, tools, declared_projection="equirect")
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(source, tools, cache)
+    image = "s01.p+180"
+    fill_observe_script(lm, 3)
+    for reply in lm.chat_script:
+        for item in reply["content"]["observations"]:
+            item.update(person_framing="absent", subjects=["stripes"],
+                        quality="good" if item["img_id"] == image else "poor")
+    args = (source, asset, tools, cache, _config(), parse_focus("风景优先，剪出4秒"))
+    transport = LoopbackTransport(lm.base_url)
+    # An explicit sampling plan retains the unmodified candidates.
+    control = plan_sampling(Fraction(24), samples=3, verified_fps=fps)
+    lm.chat_script.append({"content": {"selections": []}})
+    base = analyze(*args, project_fps=fps, transport=transport, sampling_plan=control)
+    assert base.plan_status == "empty" and len(base.candidates) == 24
+    assert not any(c.view_id == "p+180" and c.start_rel <= 12 < c.end_rel for c in base.candidates)
+
+    lm.chat_script.append({"content": select_payload([
+        dict(candidate_id="c0025", img_ids=[image], relevance=0.97, confidence=0.91, reason="clear"),
+    ])})
+    new = analyze(*args, project_fps=fps, transport=transport)
+    assert len(new.candidates) == 24 and len(set(base.candidates) & set(new.candidates)) == 23
+    assert {c.view_id for c in base.candidates} == {c.view_id for c in new.candidates}
+    assert new.observations == base.observations and new.metering.cache["observation_batches_hit"] == 6
+    assert new.metering.cache["edge_windows_miss"] == 1 and new.metering.cache["edge_black_miss"] == 1
+    assert new.metering.request_count == 1 and new.metering.cache["selection"] == "miss"
+    take, = new.plan.segments
+    assert (take.cut_in_rel, take.cut_out_rel) == (Fraction(241, 30), Fraction(361, 30))
+    assert (take.evidence[0].img_id, take.evidence[0].time_rel) == (image, 12)
+    hot = analyze(*args, project_fps=fps, transport=transport)
+    assert hot.plan == new.plan and hot.metering.request_count == 0
+    assert hot.metering.cache["edge_frames_decoded"] == 0 and hot.metering.cache["selection"] == "hit"
+    assert [c["images"] for c in lm.chat_calls] == [8, 6] * 3 + [0, 0]
+
+
+@requires_ffmpeg
+def test_marked_tail_observed_first_and_resume_keeps_the_other_slots(luma_source, lm, tools, tmp_path, monkeypatch):
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(luma_source, tools, cache)
+    transport = LoopbackTransport(lm.base_url)
+    focus = parse_focus("沿途风景")
+    fill_observe_script(lm, 3)
+    lm.chat_script.append({"content": select_payload([])})
+    cold = analyze(luma_source, asset, tools, cache, _config(), focus, transport=transport)
+    assert cold.status == "succeeded" and len(cold.observations) == 42
+
+    # The last frame displaces only the 2.5 s slot. Stopping immediately
+    # after the first cache commit exposes the order of the actual requests.
+    config = AnalysisConfig(samples=3, marked_times=(Fraction("2.99"),))
+    for offset in (0, 8):
+        ids = ["f89." + v.view_id for v in _views()[offset:offset+8]]
+        lm.chat_script.append({"content": observe_payload(ids)})
+    lm.chat_script.append({"content": select_payload([])})
+    cancel = threading.Event()
+    persist = cache.put_atomic
+
+    def stop_after_save(*args, **kwargs):
+        saved = persist(*args, **kwargs)
+        if kwargs.get("meta", {}).get("kind") == "analysis-observation-batch":
+            cancel.set()
+        return saved
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cache, "put_atomic", stop_after_save)
+        partial = analyze(luma_source, asset, tools, cache, config, focus, transport=transport, cancel_event=cancel)
+    assert partial.status == "cancelled" and len(partial.observations) == 8
+    assert {o.time_rel for o in partial.observations} == {Fraction(89, 30)}
+
+    fresh = analyze(luma_source, asset, tools, cache, config, focus, transport=transport)
+    assert fresh.status == "succeeded" and len(fresh.observations) == 42
+    assert fresh.observations[:28] == cold.observations[:28]
+    assert fresh.observations[28:36] == partial.observations
+    assert fresh.metering.cache["observation_batches_hit"] == 5
+    assert fresh.metering.budget["marked_times"] == ["89/30"]
+    assert [c["images"] for c in lm.chat_calls] == [8, 6] * 3 + [0, 8, 6, 0]
+
+
+@requires_ffmpeg
+def test_progress_counts_actual_batches_and_partial_work(luma_source, lm, tools, tmp_path):
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(luma_source, tools, cache)
+    events = []
+
+    def report(stage, **data):
+        events.append((stage, data, len(lm.chat_calls)))
+
+    cfg = _config(samples=1, max_images_per_request=5, max_model_requests=2)
+    views = _views()
+    for start in (0, 5):
+        ids = [f"s00.{v.view_id}" for v in views[start:start + 5]]
+        lm.chat_script.append({"content": observe_payload(ids)})
+    result = analyze(luma_source, asset, tools, cache, cfg, parse_focus("风景优先"), on_progress=report,
+                     transport=LoopbackTransport(lm.base_url))
+    assert result.status == "partial" and len(result.observations) == 10
+    assert [d["batches"] for stage, d, _ in events if stage == "features"] == [3]
+    assert [(d["completed"], n) for stage, d, n in events if stage == "stored"] == [(1, 1), (2, 2)]
+    end, = [d for stage, d, _ in events if stage == "observed"]
+    assert end["limited"] and end["requests"] == 2 and end["completed"] == 2
+    assert not {stage for stage, _, _ in events} & {"select-request", "selection-stored", "selection-hit"}

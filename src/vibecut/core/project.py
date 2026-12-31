@@ -27,7 +27,7 @@ from copy import deepcopy
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from vibecut.core.contracts import (
     CONTRACT_VERSION,
@@ -39,7 +39,7 @@ from vibecut.core.contracts import (
     parse_frac,
     write_json_atomic,
 )
-from vibecut.core.output_paths import location_key
+from vibecut.core.output_paths import guarded_read, location_key, output_name_error
 from vibecut.core.sequence import SequencePlan
 
 PROJECT_SCHEMA_VERSION = 2  # v2 adds sequences; old readers must not silently discard them
@@ -197,6 +197,9 @@ class Project:
         if self._lock_owner == threading.get_ident():
             yield self._lock_fd
             return
+        # All writers must agree on one sidecar, including a command that
+        # acquired its lock before a recovery operation even started.
+        self._check_lock_name()
         lock_path = self.lock_path
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o666)
@@ -251,7 +254,7 @@ class Project:
 
     # -- mutation & save ---------------------------------------------------
 
-    def save(self) -> int:
+    def save(self, *, before_replace: Callable[[], None] | None = None) -> int:
         """Atomically persist the project, guarding against stale revisions.
 
         Recheck the project ID, schema and revision under the write lock.
@@ -262,11 +265,56 @@ class Project:
             payload = self.to_payload()
             new_revision = self._loaded_revision + 1
             payload["revision"] = new_revision
-            write_json_atomic(self.path, payload)
+            if before_replace is None:
+                write_json_atomic(self.path, payload)
+            else:
+                write_json_atomic(self.path, payload, before_replace=before_replace)
             self.revision = new_revision
             self._loaded_revision = new_revision
             self._on_disk_id = self.project_id
         return new_revision
+
+    @contextlib.contextmanager
+    def recovery_lock(self) -> Iterator[Callable[[Callable[[], None] | None], None]]:
+        """Lock a saved project and guard against independently edited copies."""
+        self._check_recovery_path()
+        with self.exclusive_lock(timeout_s=0):
+            # Two copies can share an ID and revision after different edits.
+            # Keep the saved state before making any in-memory changes.
+            expected = self.to_payload()
+
+            def verify(final_check: Callable[[], None] | None) -> None:
+                self._check_recovery_path()
+                with guarded_read(self.path):
+                    if Project.load(self.path).to_payload() != expected:
+                        raise StaleRevisionError("工程内容在恢复期间发生变化，请重新打开工程")
+                    # Keep the verified project protected while checking
+                    # media that may have changed during its read.
+                    if final_check is not None:
+                        final_check()
+
+            verify(None)
+            yield verify
+
+    def _check_recovery_path(self) -> None:
+        """An alias would take a different lock and replace only that name."""
+        import stat
+
+        try:
+            record = self.path.lstat()
+        except FileNotFoundError:
+            raise StaleRevisionError(f"project file disappeared: {self.path}") from None
+        if not stat.S_ISREG(record.st_mode) or record.st_nlink > 1:
+            raise ProjectError("请直接使用独立的普通工程文件，避免通过文件链接保存到另一份工程")
+        self._check_lock_name()
+
+    def _check_lock_name(self) -> None:
+        if os.name == "nt":
+            # Win32 can open the same file by its short name or discard a
+            # trailing dot/space, but adding ".lock" creates a different name.
+            if (output_name_error(self.path)
+                    or self.path.name.casefold() != self.path.resolve().name.casefold()):
+                raise ProjectError("请使用工程文件的完整名称或指定工程目录")
 
     def check_revision(self) -> None:
         """Call under the project lock before beginning a long-running job."""
@@ -284,6 +332,18 @@ class Project:
             )
 
     # -- domain helpers ----------------------------------------------------
+
+    def media_assets(self) -> Iterator[NormalizedAsset]:
+        """Resolve older project-local proxy paths without rewriting saved records."""
+        for asset in self.assets:
+            saved = Path(asset.path)
+            # Older cache hits recorded e.g. trip/.vibecut-cache/name.bin.
+            # Keep that exact generation in this project's cache. Never search
+            # the caller's directory or rewrite a legacy record on unrelated saves.
+            if asset.kind == "proxy" and not saved.is_absolute() and saved.parent.name == ".vibecut-cache":
+                path = self.path.absolute().parent / ".vibecut-cache" / saved.name
+                asset = replace(asset, path=str(path))
+            yield asset
 
     def check_source_content(self, source: MediaSource) -> None:
         """A changed file cannot become a new source by using a second name."""
@@ -305,7 +365,10 @@ class Project:
             old, new = Path(existing.path).resolve(), Path(source.path).resolve()
             if old != new:
                 if location_key(old) != location_key(new) or not _same_file(old, new):
-                    raise ProjectError("source relocation is unsupported; use the ingested path or a new project")
+                    raise ProjectError(
+                        f"source relocation requires explicit confirmation。原片已移动时，请使用 "
+                        f"relink PROJECT {source.source_id} NEW_FILE，或用原路径重新登记"
+                    )
                 source = replace(source, path=existing.path)
             if source.stabilization_provenance == "none":
                 source = replace(source, stabilization_provenance=existing.stabilization_provenance)
