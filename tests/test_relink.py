@@ -449,6 +449,45 @@ def test_missing_card_returns_after_its_last_check(records, tmp_path, monkeypatc
     assert Project.load(project.path).sources[other.source_id].path == str(second)
 
 
+@pytest.mark.parametrize("present", [False, True])
+def test_reconnect_with_a_stable_relative_link_for_another_card(records, tmp_path, monkeypatch, present):
+    project, source, other, target, _ = records
+    card = tmp_path / "old" / "card"
+    card.parent.mkdir()
+    vault = tmp_path / "vault"
+    live = vault / "live"
+    live.mkdir(parents=True)
+    relative = Path("..") / "vault" / "live"
+    try:
+        card.symlink_to(relative, target_is_directory=True)
+    except OSError as exc:
+        if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+            raise
+        # Standard Windows accounts may not have symlink privileges.
+        # Keep real directory I/O and simulate only readlink's spelling.
+        from _winapi import CreateJunction
+
+        CreateJunction(str(live), str(card))
+        read = Path.readlink
+        monkeypatch.setattr(Path, "readlink", lambda path: relative if path == card else read(path))
+    if not present:
+        live.rename(vault / "away")
+    second = card / "other.mp4"
+    project.sources[other.source_id] = replace(other, path=str(second))
+    project.save()
+    assert run("relink", project.path, source.source_id, target) == 0
+    saved = Project.load(project.path)
+    assert saved.revision == project.revision + 1
+    assert saved.sources[other.source_id].path == str(second)
+    assert saved.sources[source.source_id].path == str(target)
+    if not present:
+        (vault / "away").rename(live)
+    Path(other.path).rename(live / second.name)
+    assert second.read_bytes() == b"second"
+    assert run("relink", project.path, source.source_id, target) == 0
+    assert Project.load(project.path).revision == saved.revision
+
+
 @pytest.mark.parametrize("live_folder", [False, True])
 def test_offline_alias_cannot_redirect_to_the_returning_source(records, tmp_path, monkeypatch, live_folder):
     from vibecut.media import relink

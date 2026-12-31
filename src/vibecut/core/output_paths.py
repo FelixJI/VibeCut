@@ -50,7 +50,12 @@ def hold_path_links(path: Path, guards: ExitStack) -> Path:
                 seen.add(name)
                 fd = _read_only_fd(part, 0, entry=True)
                 guards.callback(os.close, fd)
-                current = part.parent / part.readlink() / current.relative_to(part)
+                target = part.readlink()
+                if not target.is_absolute():
+                    # Resolve relative links against their own parent before
+                    # comparing names or looking for the next Windows link.
+                    target = Path(ntpath.normpath(part.parent / target))
+                current = target / current.relative_to(part)
                 break
         else:
             return current
