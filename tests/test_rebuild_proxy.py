@@ -1,6 +1,7 @@
 """Recover a single proxy without discarding older edits or observations."""
 
 import json
+import os
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -70,6 +71,8 @@ def test_rebuild_replaces_only_the_registered_proxy_and_its_cached_observations(
 @pytest.mark.parametrize("failure,expected", [
     ("write", 4), ("cancel", 4), ("invalid", 4), ("disk", 4), ("stale", 5),
     ("foreign", 4), ("after-save", 0), ("uncertain", 5),
+    ("sync-cancel", 4), ("sync-stale", 5), ("sync-source", 0 if os.name == "nt" else 4),
+    ("sync-verify", 5),
 ])
 def test_failed_rebuild_keeps_the_last_project_and_only_removes_owned_files(
         tmp_path, monkeypatch, capsys, failure, expected):
@@ -99,7 +102,10 @@ def test_failed_rebuild_keeps_the_last_project_and_only_removes_owned_files(
         path = cache.put_atomic("test-proxy", {}, payload_writer=lambda p: p.write_bytes(b"replacement"))
         return replace(original, path=str(path))
 
+    signals = []
+
     def validate(tools, path, **kwargs):
+        signals.append(kwargs["cancel_event"])
         assert path.read_bytes() == b"replacement"
         if failure == "foreign":
             (path.parent / "keep.txt").write_bytes(b"other writer")
@@ -110,12 +116,48 @@ def test_failed_rebuild_keeps_the_last_project_and_only_removes_owned_files(
             kwargs["cancel_event"]._request(None, None)
 
     save, load = Project.save, Project.load
+    sync = os.fsync
+    checked = []
+
+    def advance():
+        latest = json.loads(before)
+        latest["revision"] += 1
+        project.path.write_text(json.dumps(latest), encoding="utf-8")
+
+    def during_save(fd):
+        sync(fd)
+        checked.append(failure)
+        if failure == "sync-cancel":
+            signals[0]._request(None, None)
+        elif failure == "sync-stale":
+            advance()
+        elif failure == "sync-verify":
+            from vibecut.analysis.edge_inputs import EdgeInputs
+
+            verify = EdgeInputs.verify
+
+            def late_revision(inputs):
+                verify(inputs)
+                advance()
+
+            monkeypatch.setattr(EdgeInputs, "verify", late_revision)
+        elif os.name == "nt":
+            with pytest.raises(PermissionError):
+                active.write_bytes(b"external")
+        else:
+            other = active.with_suffix(".new")
+            other.write_bytes(b"external")
+            other.replace(active)
 
     def persist(current, **kwargs):
         if failure == "disk":
             raise OSError("cannot save")
         if failure == "stale":
             raise StaleRevisionError("changed while encoding")
+        if failure.startswith("sync-"):
+            with monkeypatch.context() as local:
+                local.setattr(os, "fsync", during_save)
+                return save(current, **kwargs)
         save(current, **kwargs)
         if failure == "uncertain":
             def unavailable(path):
@@ -131,10 +173,13 @@ def test_failed_rebuild_keeps_the_last_project_and_only_removes_owned_files(
     monkeypatch.setattr(Project, "save", persist)
     assert run("rebuild-proxy", project.path, source.source_id) == expected
     latest = load(project.path)
-    assert latest.sources == project.sources and active.read_bytes() == b"original"
+    if failure.startswith("sync-"):
+        assert checked == [failure] and not list(project.path.parent.glob("*.tmp-*"))
+    swapped = failure == "sync-source" and os.name != "nt"
+    assert latest.sources == project.sources and active.read_bytes() == (b"external" if swapped else b"original")
     assert old.read_bytes() == b"prior proxy"
     created = list(base.glob("rebuilt-*"))
-    if failure in ("after-save", "uncertain"):
+    if failure in ("after-save", "uncertain") or expected == 0:
         asset, = latest.assets
         assert latest.revision == project.revision + 1
         assert [Path(asset.path).parent] == created
@@ -142,7 +187,11 @@ def test_failed_rebuild_keeps_the_last_project_and_only_removes_owned_files(
         if failure == "uncertain":
             assert "重开工程" in capsys.readouterr().err
     else:
-        assert project.path.read_bytes() == before and latest.assets == [original]
+        assert latest.assets == [original]
+        if failure in ("sync-stale", "sync-verify"):
+            assert latest.revision == project.revision + 1
+        else:
+            assert project.path.read_bytes() == before
         if failure == "foreign":
             root, = created
             remaining, = root.iterdir()

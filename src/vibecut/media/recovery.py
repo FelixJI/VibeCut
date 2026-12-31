@@ -52,7 +52,7 @@ def _discard(root, identity, owned):
 def rebuild_proxy(project: Project, source_id: str, tools, *, timeout_s, cancel_event, warn):
     """Publish by updating only the project's proxy pointer after validation."""
     from vibecut.analysis.edge_inputs import EdgeInputs
-    from vibecut.analysis.errors import ExtractionError, ModelCancelledError
+    from vibecut.analysis.errors import ExtractionError, ModelCancelledError, SourceUnavailableError
     from vibecut.analysis.extract import probe_asset_timing
     from vibecut.media.proxy import ensure_proxy
 
@@ -66,14 +66,18 @@ def rebuild_proxy(project: Project, source_id: str, tools, *, timeout_s, cancel_
             raise ExtractionError("代理重建超时", code="timeout")
         return seconds
 
-    with project.exclusive_lock(timeout_s=0), closing(EdgeInputs()) as inputs:
-        project.check_revision()
+    with project.recovery_lock() as verify_project, closing(EdgeInputs()) as inputs:
         source = project.sources.get(source_id)
         if source is None:
             raise ValueError("请指定已登记原片的完整编号")
         old = _proxy(project, source_id)
         remaining()
-        inputs.rewind(source.path)
+        try:
+            inputs.rewind(source.path)
+        except FileNotFoundError as exc:
+            raise SourceUnavailableError(
+                f"原片缺失，请先恢复原文件或使用 relink PROJECT {source_id} NEW_FILE", code="missing-source",
+            ) from exc
         base = project.path.absolute().parent / ".vibecut-cache"
         base.mkdir(exist_ok=True)
         if not _plain_folder(base):
@@ -99,22 +103,25 @@ def rebuild_proxy(project: Project, source_id: str, tools, *, timeout_s, cancel_
                                    expected_frames=source.video.nb_frames, proxy=asset,
                                    timeout_s=remaining(), cancel_event=cancel_event)
 
-                def check():
-                    project.check_revision()
+                def check_media():
                     if not _plain_folder(root) or not os.path.samestat(identity, root.stat()):
                         raise ProjectError("代理恢复目录发生变化")
                     inputs.verify()
                     current.verify()
                     remaining()
 
-                check()
+                def check():
+                    check_media()
+                    verify_project(check_media)
+
+                check_media()
                 previous = project.assets
                 project.assets = [asset if a is old else a for a in previous] if old else [*previous, asset]
                 # A signal can arrive after the atomic replacement. Never
                 # remove files that an on-disk project might have adopted.
                 discard = False
                 try:
-                    project.save()
+                    project.save(before_replace=check)
                 except BaseException as exc:
                     project.assets = previous
                     try:
