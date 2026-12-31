@@ -21,7 +21,6 @@ overwritten by a late response, and manual locks stay untouched.
 from __future__ import annotations
 
 import math
-import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass, replace
@@ -135,6 +134,7 @@ def analyze(
     transport=None,
     selection_params: SelectionParams | None = None,
     sampling_plan: SamplingPlan | None = None,
+    project_fps: Fraction | None = None,
 ) -> AnalysisResult:
     """Run the full bounded analysis; returns a result object, never raises.
 
@@ -146,6 +146,9 @@ def analyze(
     the effective request/view/size budgets, and runs through exactly the
     same asset, probe and source-content checks. ``None`` keeps the default
     uniform sampling flow. Changed candidates invalidate only the selection.
+
+    When provided, project_fps is the exact display rate for checking
+    adjusted shot boundaries. It does not change how images are sampled.
     """
     cancel_event = cancel_event or threading.Event()
     metering = MeteringReport(budget=config.budget_json())
@@ -157,10 +160,15 @@ def analyze(
     model_info: Optional[dict] = None
     candidates: tuple[CandidateWindow, ...] = ()
     asset_id = ""
+    pending_source_checks = {}
+    edge_inputs = None
     partial_reason: Optional[str] = None
 
     try:
         validate_endpoint(config.endpoint)
+        if project_fps is not None and (not isinstance(project_fps, Fraction) or project_fps <= 0):
+            raise AnalysisError("project_fps must be a positive Fraction", stage="validation",
+                                code="invalid-project-fps")
 
         with _StageTimer(metering, "asset"):
             if asset is None:
@@ -177,6 +185,14 @@ def analyze(
                     raise ExtractionError(f"proxy unavailable: {exc}") from exc
             if cancel_event.is_set():
                 raise ModelCancelledError("cancelled while preparing asset")
+            if sampling_plan is None and focus.priority != "person":
+                from vibecut.analysis.edge_inputs import EdgeInputs
+
+                # Protect the asset as soon as we get it, before the
+                # potentially long source check. Local edges use only
+                # the original, acquired on the first uncached interval.
+                edge_inputs = EdgeInputs()
+                edge_inputs.rewind(asset.path)
             from vibecut.media.probe import content_fingerprint
             if content_fingerprint(Path(source.path)) != source.content_fingerprint:
                 raise SourceUnavailableError("source content changed since ingest", code="source-changed")
@@ -190,6 +206,7 @@ def analyze(
             duration = _source_duration_s(source)
             from vibecut.analysis.extract import probe_asset_timing
             asset_timing = probe_asset_timing(tools, asset.path, expected_fps=source.video.fps,
+                                              proxy=asset if asset.kind == "proxy" else None,
                                               expected_frames=source.video.nb_frames, cancel_event=cancel_event,
                                               timeout_s=min(30.0, config.ffmpeg_timeout_s))
 
@@ -255,20 +272,58 @@ def analyze(
         if focus.priority == "person":
             candidates = person_candidates(candidates, observations, max_candidates=config.max_candidates)
         elif sampling_plan is None:
+            original_ids = {c.candidate_id for c in candidates}
             candidates = observed_candidates(candidates, observations, sampling,
                                              verified_fps=asset_timing.fps, max_candidates=config.max_candidates,
-                                             min_take_s=selection_params.min_take_s)
+                                             min_take_s=selection_params.min_take_s, focus=focus,
+                                             project_fps=project_fps, max_segment_s=selection_params.max_segment_s)
+            # Replacing a duplicate changes the pictures, even at a full
+            # budget. Only the new windows need local edge verification.
+            added = tuple(c for c in candidates if c.candidate_id not in original_ids)
+            if added:
+                from vibecut.analysis.edges import refine_edges, signal_reader
+
+                with _StageTimer(metering, "shot-edges"):
+                    read = signal_reader(
+                        source, tools, cache, lambda: _tool_identity(tools, config, cancel_event),
+                        metering, cancel_event, time.monotonic() + config.ffmpeg_timeout_s,
+                        pending=pending_source_checks, inputs=edge_inputs,
+                    )
+                    retained = tuple(c for c in candidates if c.candidate_id in original_ids)
+                    candidates = retained + refine_edges(
+                        added, observations, sampling, asset_timing.fps, selection_params.min_take_s,
+                        read, project_fps=project_fps,
+                    )
 
         with _StageTimer(metering, "select"):
             plan, select_diagnostics = _select(
                 source, asset, cache, client, config, focus, candidates, observations,
-                sampling, metering, cancel_event, selection_params,
+                sampling, metering, cancel_event, selection_params, project_fps,
             )
         if cancel_event.is_set():
             raise ModelCancelledError("cancelled before result validation")
-        if content_fingerprint(Path(source.path)) != source.content_fingerprint:
+        if pending_source_checks:
+            from vibecut.media.probe import stream_fingerprint
+
+            def check_cancel():
+                if cancel_event.is_set():
+                    raise ModelCancelledError("cancelled during result validation")
+
+            # Use the same final content check, on the file actually
+            # decoded. No extra full-source pass or new cache identity.
+            current = stream_fingerprint(edge_inputs.rewind(source.path), check=check_cancel)
+        else:
+            current = content_fingerprint(Path(source.path))
+        if current != source.content_fingerprint:
             plan = None
             raise SourceUnavailableError("source content changed during analysis", code="source-changed")
+        if cancel_event.is_set():
+            raise ModelCancelledError("cancelled during result validation")
+        if pending_source_checks:
+            from vibecut.analysis.edges import publish_source_checks
+            publish_source_checks(pending_source_checks, edge_inputs, cache, cancel_event)
+            if cancel_event.is_set():
+                raise ModelCancelledError("cancelled while publishing local source checks", stage="shot-edges")
         diagnostics.extend(select_diagnostics)
         plan_status = plan.status if plan is not None else None
         status = "partial" if partial_reason or any(d["code"] == "budget-exceeded" for d in select_diagnostics) else "succeeded"
@@ -297,6 +352,9 @@ def analyze(
         plan_status = None
         status = "failed"
         diagnostics.append({"stage": "io", "code": "os-error", "message": str(exc)[:200]})
+    finally:
+        if edge_inputs is not None:
+            edge_inputs.close()
 
     return AnalysisResult(
         status=status, plan_status=plan_status, source_id=source.source_id, asset_id=asset_id,
@@ -394,7 +452,7 @@ def _cheap_features(source, asset, tools, cache, sampling, config, cancel_event,
 
 def _observe(source, asset, tools, cache, client, config, sampling, metering, cancel_event, observations, asset_timing):
     """Per-sample batches of perspective JPEGs; cached per batch (prompt-free)."""
-    from vibecut.analysis.extract import extract_perspective_jpeg
+    from vibecut.analysis.extract import extract_perspective_batch
     from vibecut.analysis.errors import ValidationFailureError
     from vibecut.analysis.validate import observations_for_batch
 
@@ -402,7 +460,6 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
     image_sampling.pop("feature_binning", None)  # the JPEGs depend only on the sampling geometry and time
     hits = misses = 0
     partial_reason: Optional[str] = None
-    out_dir = Path(tempfile.mkdtemp(prefix="vibecut-analysis-views-"))
     try:
         # All batches in this stage use the same tools. Re-probe on the next job.
         build = _tool_identity(tools, config, cancel_event)
@@ -425,7 +482,7 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                 hit = cache.get(key)
                 if hit is not None:
                     try:
-                        cached = observations_for_batch(hit[0], meta)
+                        cached = observations_for_batch(hit[0], meta, require_framing=True)
                     except ValidationFailureError:
                         pass  # Rebuild this derived batch through the normal request budget.
                     else:
@@ -439,13 +496,11 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                 if metering.model_time_s >= config.total_model_budget_s:
                     partial_reason = f"observation skipped: model time budget {config.total_model_budget_s}s reached"
                     continue
-                images: list[tuple[str, bytes]] = []
-                for iid, tt, v in img_metas:
-                    jpeg = extract_perspective_jpeg(
-                        tools, asset.path, tt, v, out_dir,
-                        cancel_event=cancel_event, timing=asset_timing, timeout_s=config.ffmpeg_timeout_s,
-                    )
-                    images.append((iid, jpeg.read_bytes()))
+                jpegs = extract_perspective_batch(
+                    tools, asset.path, t, chunk, cancel_event=cancel_event, timing=asset_timing,
+                    timeout_s=config.ffmpeg_timeout_s, max_input_bytes=config.max_request_input_bytes,
+                )
+                images = list(zip(meta, jpegs, strict=True))
                 obs, _repair = client.observe(images, meta, cancel_event=cancel_event)
                 observations.extend(obs)
                 cache.put_atomic(key, meta={
@@ -453,9 +508,6 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                     "observations": [o.to_json() for o in obs],
                 })
     finally:
-        import shutil
-
-        shutil.rmtree(out_dir, ignore_errors=True)
         # counters survive cancellation/failure: confirmed batches stay
         # observable in the metering report (AC5/AC7)
         metering.cache["observation_batches_hit"] = hits
@@ -463,7 +515,7 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
     return observations, partial_reason
 
 
-def _select(source, asset, cache, client, config, focus, candidates, observations, sampling, metering, cancel_event, selection_params):
+def _select(source, asset, cache, client, config, focus, candidates, observations, sampling, metering, cancel_event, selection_params, project_fps=None):
     diagnostics: list[dict] = []
     obs_by_view_time: dict[tuple[str, Fraction], Observation] = {}
     for o in observations:
@@ -560,7 +612,8 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
 
     duration = sampling.duration_s
     plan = build_selection_plan(candidates, tuple(selections), focus, duration, selection_params,
-                                direction_of=direction_of, observations=observations)
+                                direction_of=direction_of, observations=observations,
+                                verified_fps=source.video.fps, project_fps=project_fps)
     if focus.priority == "person" and selections and not plan.segments:
         diagnostics.append({"stage": "select", "code": "no-usable-person-cut",
                             "message": "裁切后没有满足时长和人物构图要求的片段，请复核候选。"})

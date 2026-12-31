@@ -58,15 +58,35 @@ def test_sdk_terminal_requires_positive_evidence_and_error_wins(failure):
         insta360._sdk_report(lines, direction_lock=request_direction, source_bits=10, width=320)
 
 
-def test_raw_lenses_require_identical_verified_display_pts(monkeypatch):
-    def video(index):
-        return {
-            "index": index, "codec_type": "video", "codec_name": "hevc", "width": 320, "height": 320,
-            "time_base": "1/1000", "avg_frame_rate": "25", "start_pts": 40, "pix_fmt": "yuv420p10le",
-            "color_primaries": "bt709", "color_transfer": "bt709", "color_space": "bt709", "color_range": "tv",
-        }
+def _lens(index):
+    return {
+        "index": index, "codec_type": "video", "codec_name": "hevc", "width": 320, "height": 320,
+        "time_base": "1/1000", "avg_frame_rate": "25", "start_pts": 40, "pix_fmt": "yuv420p10le",
+        "color_primaries": "bt709", "color_transfer": "bt709", "color_space": "bt709", "color_range": "tv",
+    }
 
-    spec = {"format": {"format_name": "mov,mp4"}, "streams": [video(0), video(1)]}
+
+@pytest.mark.parametrize("fault", ["count", "absent", "unknown", "duplicate"])
+def test_x6_raw_input_requires_complete_track_inventory(monkeypatch, fault):
+    tracks = [_lens(0), _lens(1), {"index": 2, "codec_type": "audio", "time_base": "1/1000",
+                                  "start_pts": 40, "duration_ts": 120}]
+    report = {"format": {"format_name": "mov,mp4", "nb_streams": 3}, "streams": tracks}
+    if fault == "count":
+        report["format"]["nb_streams"] = 4
+    elif fault == "absent":
+        tracks.pop()
+    elif fault == "unknown":
+        tracks[-1]["codec_type"] = "unknown"
+    else:
+        tracks[1]["index"] = 0
+    monkeypatch.setattr(insta360, "_ffprobe_json", lambda *args, **kwargs: report)
+    monkeypatch.setattr(insta360, "_video_packet_pts", lambda *args, **kwargs: [40, 80, 120])
+    with pytest.raises(probe.ProbeIncompleteError):
+        insta360._raw_input(Path("synthetic.insv"), None, lambda: 2, None)
+
+
+def test_raw_lenses_require_identical_verified_display_pts(monkeypatch):
+    spec = {"format": {"format_name": "mov,mp4", "nb_streams": 2}, "streams": [_lens(0), _lens(1)]}
     grids = {0: [40, 80, 120], 1: [40, 80, 120]}
     monkeypatch.setattr(insta360, "_ffprobe_json", lambda *args, **kwargs: spec)
     monkeypatch.setattr(insta360, "_video_packet_pts", lambda tools, path, track, **kwargs: grids[track])
@@ -195,7 +215,7 @@ def test_process_failure_after_creating_partial_does_not_commit_master(tmp_path,
     def fake_run(argv, *, stdout_file=None, stderr_file=None, **kwargs):
         if "-help" in argv:
             return SimpleNamespace(cancelled=False, timed_out=False, pipes_drained=True,
-                                   returncode=4294967295, stdout_tail=HELP_OUTPUT)
+                                   stderr_tail=b"", returncode=4294967295, stdout_tail=HELP_OUTPUT)
         Path(argv[argv.index("-output") + 1]).write_bytes(b"partial")
         if failure == "early-stderr":
             stderr_file.write(b"error: asynchronous write failed\n" + b"diagnostic\n" * 65536)
@@ -370,6 +390,21 @@ def test_auto_run_without_sdk_accessory_report_fails_before_caching(tmp_path, mo
     assert sdk.source.read_bytes() == b"synthetic demo input"
 
 
+def test_sdk_help_with_a_truncated_prefix_cannot_identify_the_sdk(tmp_path, monkeypatch):
+    sdk = _fake_sdk(tmp_path, monkeypatch)
+    tail = HELP_OUTPUT.rjust(65536, b"x")
+
+    def fake_run(argv, **kwargs):
+        assert "-help" in argv, "the SDK must not run"
+        return SimpleNamespace(cancelled=False, timed_out=False, pipes_drained=True,
+                               stderr_tail=b"", returncode=4294967295, stdout_tail=tail)
+
+    monkeypatch.setattr(insta360, "run_bounded", fake_run)
+    with pytest.raises(insta360.X6ImportError, match="incomplete"):
+        insta360.ensure_x6_master(sdk.source, sdk.exe, sdk.models, sdk.tools, sdk.cache, width=320)
+    assert not sdk.invocations
+
+
 @pytest.mark.parametrize("failure, diagnostic", (("timeout", "timed out"), ("version", "version 3.1.5"), ("drain", "pipes")))
 def test_sdk_help_diagnoses_timeout_drain_and_version_separately(tmp_path, monkeypatch, failure, diagnostic):
     sdk = _fake_sdk(tmp_path, monkeypatch)
@@ -377,7 +412,7 @@ def test_sdk_help_diagnoses_timeout_drain_and_version_separately(tmp_path, monke
     def fake_run(argv, **kwargs):
         assert "-help" in argv, "the SDK must not run"
         return SimpleNamespace(cancelled=False, timed_out=failure == "timeout", pipes_drained=failure != "drain",
-                               returncode=4294967295,
+                               stderr_tail=b"", returncode=4294967295,
                                stdout_tail=b"SDK version: 3.1.4\n" if failure == "version" else HELP_OUTPUT)
 
     monkeypatch.setattr(insta360, "run_bounded", fake_run)
@@ -511,18 +546,209 @@ def test_probe_default_gives_every_step_its_own_30s_but_an_explicit_deadline_is_
     monkeypatch.setattr(probe, "_video_packet_pts", slow_step(real_packets))
     source = probe.probe_source(src, tools, declared_projection="equirect")  # the plain CLI call: no explicit timeout
     assert completed == [source.content_fingerprint] * 2  # both hashes ran to the end
-    assert budgets == [30.0, 30.0]  # each ffprobe keeps its own 30 s: no shared window, nothing counted
+    # Container, initial display geometry, then the actual packet clock.
+    assert budgets == [30.0, 30.0, 30.0]
     monkeypatch.setattr(probe, "content_fingerprint", real_fingerprint)
     completed.clear()
     budgets.clear()
     source = probe.probe_source(src, tools, declared_projection="equirect", timeout_s=100.0)  # the X6 deadline
-    assert budgets == [100.0, 82.0]  # one total budget for the whole probe
+    assert budgets == [100.0, 82.0, 64.0]  # one total budget for all three stages
+    budgets.clear()
+    with pytest.raises(probe.ProbeTimeoutError, match="source probe timed out"):
+        probe.probe_source(src, tools, declared_projection="equirect", timeout_s=30.0)
+    assert budgets == [30.0, 12.0]  # no packet scan starts after the deadline
     completed.clear()
     budgets.clear()
     monkeypatch.setattr(probe, "content_fingerprint", slow_fingerprint)
     with pytest.raises(probe.ProbeTimeoutError, match="source probe timed out"):
         probe.probe_source(src, tools, declared_projection="equirect", timeout_s=300.0)
     assert completed == [] and budgets == []  # the deadline cuts the hash off inside its first pass
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("failure", [
+    "metadata", "launch", "truncated-json", "missing-metadata", "probe-denied", "decode-denied",
+    "decode", "timeout", "cancelled",
+    "width", "codec_name", "time_base", "color_space", "pix_fmt", "index",
+    "packet-denied", "empty-denied", "partial-in-bounds", "unknown-format",
+    "packet-prefix", "packet-saturated", "unknown-container", "unknown-track", "empty-streams",
+])
+def test_inconclusive_master_check_does_not_trigger_restitch(tmp_path, tools, monkeypatch, failure):
+    from dataclasses import replace
+    from vibecut.media.ffmpeg import FFmpegTools
+
+    rendered = make_luma_step_video(tools, tmp_path / "scene.mp4", width=320, height=160,
+                                    fps=F(10), frames=10, step_frame=4)
+    sdk = _fake_sdk(tmp_path, monkeypatch, rendered=rendered)
+
+    def run():
+        return insta360.ensure_x6_master(sdk.source, sdk.exe, sdk.models, tools, sdk.cache, width=320)
+
+    first, _ = run()
+    before = {p.name: p.read_bytes() for p in sdk.cache.root.iterdir()}
+    real_run = FFmpegTools.run
+
+    def interrupted(self, argv, **kwargs):
+        metadata = first.path in argv and argv[0] == str(self.ffprobe) and "-show_format" in argv
+        if metadata and failure == "launch":
+            raise PermissionError("cannot start ffprobe")
+        result = real_run(self, argv, **kwargs)
+        if metadata:
+            if failure == "metadata":
+                return replace(result, pipes_drained=False)
+            if failure == "truncated-json":
+                return replace(result, stdout_tail=result.stdout_tail[:20])
+            if failure == "missing-metadata":
+                return replace(result, stdout_tail=b"{}")
+            if failure in ("width", "codec_name", "time_base", "color_space", "pix_fmt", "index"):
+                data = json.loads(result.stdout_tail)
+                del data["streams"][0][failure]
+                return replace(result, stdout_tail=json.dumps(data).encode())
+            if failure == "unknown-format":
+                data = json.loads(result.stdout_tail)
+                data["streams"][0]["pix_fmt"] = "N/A"
+                return replace(result, stdout_tail=json.dumps(data).encode())
+            if failure in ("unknown-container", "unknown-track", "empty-streams"):
+                data = json.loads(result.stdout_tail)
+                if failure == "unknown-container":
+                    data["format"]["format_name"] = "unknown"
+                elif failure == "unknown-track":
+                    data["streams"][0]["codec_type"] = "unknown"
+                else:
+                    data["format"]["nb_streams"], data["streams"] = 0, []
+                return replace(result, stdout_tail=json.dumps(data).encode())
+            if failure == "partial-in-bounds":
+                return replace(result, stderr_tail=b"[mov,mp4 @ 1] stream 0, offset 0x1: partial file")
+            if failure == "probe-denied":
+                return replace(result, returncode=1, stderr_tail=b"Permission denied")
+        if first.path in argv and "null" in argv:
+            if failure == "decode-denied":
+                return replace(result, returncode=1, stderr_tail=b"Permission denied")
+            if failure in ("decode", "timeout", "cancelled"):
+                return replace(result, pipes_drained=False, timed_out=failure == "timeout",
+                               cancelled=failure == "cancelled")
+        return result
+
+    scan = probe._run_ffprobe_to_tempfile
+
+    def short_table(argv, **kwargs):
+        path = scan(argv, **kwargs)
+        if failure == "packet-prefix" and first.path in argv:
+            rows = path.read_bytes().splitlines(keepends=True)
+            assert len(rows) >= 10
+            path.write_bytes(b"".join(rows[:9]))
+        return path
+
+    real_packets = probe.run_bounded
+
+    def packets(argv, **kwargs):
+        result = real_packets(argv, **kwargs)
+        if first.path in argv and "-show_packets" in argv and failure == "packet-saturated":
+            return replace(result, stderr_tail=b" " * 65536)
+        if first.path in argv and "-show_packets" in argv and failure in ("packet-denied", "empty-denied"):
+            if failure == "empty-denied":
+                kwargs["stdout_file"].truncate(0)
+            return replace(result, stderr_tail=b"Permission denied")
+        return result
+
+    expected = {"timeout": probe.ProbeTimeoutError, "cancelled": probe.ProbeCancelledError}
+    with monkeypatch.context() as patch:
+        patch.setattr(FFmpegTools, "run", interrupted)
+        patch.setattr(probe, "run_bounded", packets)
+        patch.setattr(probe, "_run_ffprobe_to_tempfile", short_table)
+        with pytest.raises(expected.get(failure, probe.ProbeIncompleteError)):
+            run()
+    assert {p.name: p.read_bytes() for p in sdk.cache.root.iterdir()} == before
+    again, receipt = run()
+    assert again.path == first.path and receipt["cache_hit"] and len(sdk.invocations) == 1
+
+
+@requires_ffmpeg
+def test_incomplete_audio_recheck_preserves_cached_master_and_project(tmp_path, tools, monkeypatch):
+    from dataclasses import replace
+    from vibecut.media.ffmpeg import FFmpegTools
+
+    video = make_luma_step_video(tools, tmp_path / "video.mp4", width=320, height=160,
+                                 fps=F(10), frames=10, step_frame=4)
+    rendered = tmp_path / "with-audio.mp4"
+    result = tools.run(tools.ffmpeg_argv(
+        "-i", str(video), "-f", "lavfi", "-i", "anullsrc=r=48000:d=1",
+        "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", str(rendered),
+    ), timeout_s=15)
+    assert result.returncode == 0
+    sdk = _fake_sdk(tmp_path, monkeypatch, rendered=rendered)
+    expected = insta360._Input(F(10), 10, F(0), (F(0), F(1)), ColorContract("bt709", "bt709", "bt709", "tv", 10))
+    monkeypatch.setattr(insta360, "_raw_input", lambda *_: expected)
+    project = Project.create(sdk.cache.root.parent, fps=F(10))
+    with project.exclusive_lock():
+        project.save()
+    first, _ = insta360.ensure_x6_master(sdk.source, sdk.exe, sdk.models, tools, sdk.cache, width=320)
+    before = {p.name: p.read_bytes() for p in sdk.cache.root.iterdir()}
+    output = tmp_path / "output.mp4"
+    args = ["add-x6", str(project.path), str(sdk.source), str(output), "--sdk-demo", str(sdk.exe),
+            "--model-root", str(sdk.models), "--master-width", "320"]
+    real_run = FFmpegTools.run
+
+    def incomplete(self, argv, **kwargs):
+        result = real_run(self, argv, **kwargs)
+        if change == "first-codec" and first.path in argv and "-show_format" in argv:
+            report = json.loads(result.stdout_tail)
+            audio, = (stream for stream in report["streams"] if stream["codec_type"] == "audio")
+            audio["codec_name"] = "ac3"
+            return replace(result, stdout_tail=json.dumps(report).encode())
+        if change != "first-codec" and first.path in argv and "-select_streams" in argv and "a" in argv:
+            report = json.loads(result.stdout_tail)
+            track, = report["streams"]
+            if change == "absent":
+                report = {}
+            elif change in ("duplicate", "added"):
+                report["streams"].append(dict(track, index=track["index"] if change == "duplicate" else 2))
+            else:
+                track.update(change)
+            return replace(result, stdout_tail=json.dumps(report).encode())
+        return result
+
+    for change in [
+        "first-codec", "absent", "duplicate", "added", {"index": True}, {"duration_ts": True}, {"duration_ts": 24000},
+        {"time_base": "1/24000"}, {"start_pts": 4800}, {"start_pts": False}, {"sample_rate": "44100"},
+    ]:
+        with monkeypatch.context() as patch:
+            patch.setattr(FFmpegTools, "run", incomplete)
+            assert main(args) == EXIT_RENDER
+        assert not output.exists() and not Project.load(project.path).sources
+        assert {p.name: p.read_bytes() for p in sdk.cache.root.iterdir()} == before
+    assert main(args) == EXIT_OK and len(sdk.invocations) == 1
+    assert output.read_bytes() == rendered.read_bytes()
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("damage", ["unreadable", "missing-packets"])
+def test_unreadable_media_in_cached_master_still_triggers_restitch(tmp_path, tools, monkeypatch, damage):
+    rendered = make_luma_step_video(tools, tmp_path / "scene.mp4", width=320, height=160,
+                                    fps=F(10), frames=10, step_frame=4)
+    sdk = _fake_sdk(tmp_path, monkeypatch, rendered=rendered)
+
+    def run():
+        return insta360.ensure_x6_master(sdk.source, sdk.exe, sdk.models, tools, sdk.cache, width=320)
+
+    first, _ = run()
+    if damage == "missing-packets":
+        # Preserve the MP4 sample table but cut off the entire mdat payload.
+        faststart = tmp_path / "faststart.mp4"
+        result = tools.run(tools.ffmpeg_argv(
+            "-i", str(rendered), "-c", "copy", "-movflags", "+faststart", str(faststart),
+        ), timeout_s=15)
+        assert result.returncode == 0
+        master = Path(first.path)
+        raw = faststart.read_bytes()
+        assert raw.index(b"moov") < raw.index(b"mdat")
+        master.write_bytes(raw[:raw.index(b"mdat") + 4])
+    else:
+        Path(first.path).write_bytes(b"broken synthetic master")
+    second, receipt = run()
+    assert second.path != first.path and not receipt["cache_hit"]
+    again, hot = run()
+    assert again.path == second.path and hot["cache_hit"] and len(sdk.invocations) == 2
 
 
 @requires_ffmpeg

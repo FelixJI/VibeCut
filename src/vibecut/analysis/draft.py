@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import math
 from fractions import Fraction
 
+from vibecut.analysis.frames import fit_frame_window
 from vibecut.analysis.plan import ANALYSIS_SCHEMA_VERSION
 from vibecut.analysis.sampling import plan_sampling
 from vibecut.analysis.select import SelectionParams
@@ -64,6 +64,9 @@ def _observations(data: dict, source: MediaSource, duration: Fraction):
 
 
 def _evidence(segment, view: ViewSpec, candidates, images, start, end) -> list[Fraction]:
+    # Validate every reference. On a different output clock, a secondary
+    # image cannot substitute for the one that justified the selected cut.
+    anchor = _id(segment, "anchor_img_id") if "anchor_img_id" in segment else None
     times = []
     seen = set()
     for ref in _rows(segment, "evidence"):
@@ -84,7 +87,10 @@ def _evidence(segment, view: ViewSpec, candidates, images, start, end) -> list[F
         lo, hi = _time(candidate, "start_rel"), _time(candidate, "end_rel")
         if not (t == _time(image, "time_rel") and start <= t < end and lo <= t < hi):
             raise ValueError("证据时刻不匹配或在镜头、候选窗口之外")
-        times.append(t)
+        if anchor is None or iid == anchor:
+            times.append(t)
+    if not times:
+        raise ValueError("选片主图缺少对应的镜头证据")
     # Selection merges windows before cutting, then keeps at most four
     # references *inside* the cut. A neighbouring window's own sample can
     # be outside the cut, so check continuity using all observed windows.
@@ -104,41 +110,12 @@ def _whole_frames(start: Fraction, end: Fraction, fps: Fraction, times: list[Fra
                   source: MediaSource) -> tuple[Fraction, Fraction]:
     """Match the displayed source picture at each output PTS."""
     rate = source.video.fps
-    first = math.ceil(start * rate) / rate
-    if (end - start) * fps < 1:
-        raise ValueError("镜头不足一帧，无法以工程帧率导出")
-
-    # Only move the cut inward. Either the original phase works, or we
-    # can put an evidence picture exactly on its preceding output tick.
-    starts = {start, first} | {t - int((t - start) * fps) / fps for t in times}
-
-    best = None
-    for left in sorted(starts):
-        # The fps filter holds the first in-window picture back to output
-        # time zero. Bound the visible cut as well as the stored start.
-        visible = math.ceil(left * rate) / rate
-        if visible - start > 1 / fps:
-            break
-        # The renderer needs a common signed 32-bit FFmpeg time base.
-        if math.lcm(rate.numerator, left.denominator) >= 2**31:
-            continue
-        frames = int((end - left) * fps)
-        if frames < 1:
-            break
-        retained = 0
-        for t in times:
-            # The first output tick at or after t must precede the next
-            # displayed source picture and the end of this shot.
-            n = math.ceil((t - left) * fps)
-            if left <= t and n < frames and n / fps < t - left + 1 / rate:
-                retained += 1
-        # Avoid dropping a valid output frame just to snap to an input PTS.
-        score = retained, frames, visible == left
-        if retained and (best is None or score > best[0]):
-            best = score, left, left + frames / fps
-    if best is None:
-        raise ValueError("无法在一个输出帧误差内保留镜头的图像证据，请尝试 --source-fps 使用原片帧率")
-    return best[1], best[2]
+    result = fit_frame_window(start, end, fps, times, rate)
+    if result is not None:
+        return result
+    message = ("镜头不足一帧，无法以当前帧率导出" if (end - start) * fps < 1
+               else "无法在一个输出帧误差内保留镜头的图像证据")
+    raise ValueError(message)
 
 
 def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_fps: Fraction,
@@ -175,7 +152,7 @@ def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_
     segments = _index(plan, "segments", "segment_id")
     if len(segments) > limits.max_segments:
         raise ValueError("镜头数量超出标准选片上限")
-    clips = []
+    shots = []
     previous_end = total = Fraction(0)
     for segment in segments.values():
         view = views.get(_id(segment, "view_id"))
@@ -188,12 +165,7 @@ def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_
         previous_end = end
         total += end - start
         times = _evidence(segment, view, candidates, images, start, end)
-        left, right = _whole_frames(start, end, project_fps, times, source)
-        fov = view.h_fov_deg if aspect == "16:9" else view.vfov_deg()
-        held = CameraView(view.yaw_deg, view.pitch_deg, view.roll_deg, fov)
-        camera = CameraPath(CONTRACT_VERSION, ((left, held), (right, held)), provenance="derived")
-        path = BoundCameraPath(source_id, aspect, camera, schema_version=2)
-        clips.append(SequenceClip(source_id, left, right, path))
+        shots.append((start, end, times, view))
 
     target = _time(plan, "target_duration_s")
     if (not 1 <= target <= 600 or not isinstance(data.get("focus"), dict)
@@ -201,6 +173,21 @@ def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_
             or total != _time(plan, "total_duration_s") or total > target
             or (target - total > limits.tolerance_s) != (plan["status"] == "short")):
         raise ValueError("选片时长、目标与短缺状态不一致")
+    clips = []
+    for start, end, times, view in shots:
+        try:
+            left, right = _whole_frames(start, end, project_fps, times, source)
+        except ValueError as exc:
+            # A different clock is a useful retry only for the entire edit.
+            rate = source.video.fps
+            if project_fps != rate and all(fit_frame_window(a, b, rate, ts, rate) for a, b, ts, _ in shots):
+                raise ValueError(f"{exc}，请尝试 --source-fps 使用原片帧率") from exc
+            raise ValueError(f"{exc}，请重新分析并检查目标时长和选段范围") from exc
+        fov = view.h_fov_deg if aspect == "16:9" else view.vfov_deg()
+        held = CameraView(view.yaw_deg, view.pitch_deg, view.roll_deg, fov)
+        camera = CameraPath(CONTRACT_VERSION, ((left, held), (right, held)), provenance="derived")
+        path = BoundCameraPath(source_id, aspect, camera, schema_version=2)
+        clips.append(SequenceClip(source_id, left, right, path))
     sequence = SequencePlan(tuple(clips), project_fps, aspect, audio=source.audio is not None)
     sequence.validate_sources(sources)
     return sequence

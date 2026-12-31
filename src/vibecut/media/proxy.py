@@ -9,9 +9,10 @@ stale object handed in after the file changed cannot produce a false hit.
 from __future__ import annotations
 
 import math
-import threading
 import os
+import re
 import tempfile
+import threading
 import time
 from fractions import Fraction
 from pathlib import Path
@@ -19,8 +20,33 @@ from typing import Optional
 
 from vibecut.core.cache import Cache, CacheError, copy_file_checked, normalized_key
 from vibecut.core.contracts import CONTRACT_VERSION, ColorContract, MediaSource, NormalizedAsset, TimeMap
-from vibecut.media.ffmpeg import FFmpegMissingError, FFmpegTools
-from vibecut.media.probe import ProbeCancelledError, ProbeTimeoutError, content_fingerprint, validate_output
+from vibecut.media.ffmpeg import FFmpegMissingError, FFmpegTools, complete_diagnostics
+from vibecut.media.probe import (
+    ArtifactValidationError, ProbeCancelledError, ProbeError, ProbeTimeoutError, UnsupportedSourceError,
+    content_fingerprint, probe_display_transform, validate_output,
+)
+
+
+def registered_proxy_size(path: Path, proxy: NormalizedAsset) -> tuple[int, int]:
+    """Read the producer's width and height without scanning for generations."""
+    match = re.fullmatch(r"([0-9a-f]{64})(?:\.payload-[^.]+)?\.bin", path.name)
+    if not match or proxy.asset_id != f"v1:{match[1][:16]}":
+        raise ArtifactValidationError("代理文件与登记编号不符，请用原片重新登记代理")
+    # Neither a loose copy nor an unpublished generation can attest
+    # to the target size by reporting its own coded dimensions.
+    try:
+        hit = Cache(path.parent).get(match[1])
+    except CacheError as exc:
+        raise ArtifactValidationError("invalid proxy cache record") from exc
+    if hit is None or hit[1] != path:
+        raise ArtifactValidationError("无法核对已发布的代理文件，请用原片重新登记代理")
+    meta, _ = hit
+    if meta.get("kind") != "proxy" or meta.get("source_id") != proxy.source_id:
+        raise ArtifactValidationError("代理记录与原片不符")
+    w, h = meta.get("width"), meta.get("height")
+    if type(w) is not int or type(h) is not int or not (w > 0 and h > 0):
+        raise ArtifactValidationError("invalid registered proxy dimensions")
+    return w, h
 
 
 def _source_duration_s(source: MediaSource) -> Fraction:
@@ -98,6 +124,15 @@ def ensure_proxy(
             raise SourceChangedError(f"source content changed since ingest: {source.path}")
         remaining()
 
+    def check_process(result, stage: str) -> None:
+        remaining()
+        if result.cancelled:
+            raise ExportError(f"proxy {stage} cancelled")
+        if result.timed_out:
+            raise ArtifactProcessError(f"proxy {stage} timed out")
+        if not complete_diagnostics(result):
+            raise ArtifactProcessError(f"incomplete proxy {stage} diagnostics。代理视频的处理信息未读完，请重试")
+
     def validate(target: Path) -> None:
         try:
             validate_output(
@@ -113,10 +148,11 @@ def ensure_proxy(
             tools.ffmpeg_argv("-xerror", "-i", str(target), "-map", "0:v:0", "-f", "null", "-"),
             timeout_s=remaining(), cancel_event=cancel_event,
         )
+        check_process(decoded, "decode")
         # -loglevel error is pinned by ffmpeg_argv: any stderr line proves a
         # decode error even on builds (6.1.x) that exit rc=0.
         diag = decoded.stderr_tail.decode("utf-8", "replace").strip()[-300:]
-        if decoded.returncode != 0 or decoded.cancelled or decoded.timed_out or diag:
+        if decoded.returncode != 0 or diag:
             raise ExportError(
                 "proxy payload could not be completely decoded" + (f": {diag}" if diag else "")
             )
@@ -131,6 +167,11 @@ def ensure_proxy(
         )
 
     check_source()
+    try:
+        probe_display_transform(Path(source.path), tools, source.video.index,
+                                timeout_s=remaining(), cancel_event=cancel_event)
+    except (ProbeError, UnsupportedSourceError) as exc:
+        raise ExportError(f"proxy source preflight failed: {exc}") from exc
     try:
         identity = tools.identity(timeout_s=min(15, remaining()), cancel_event=cancel_event)
     except FFmpegMissingError as exc:
@@ -156,12 +197,11 @@ def ensure_proxy(
             "-f", "mp4", "-y", str(tmp),
         )
         res = tools.run(argv, timeout_s=remaining(), cancel_event=cancel_event)
-        if res.cancelled:
-            raise ExportError("proxy render cancelled")
+        check_process(res, "render")
         # rc=0 + non-empty stderr is still a failure: ffmpeg_argv pins
         # -loglevel error, so any stderr byte is error-level evidence.
         tail = res.stderr_tail.decode("utf-8", "replace").strip()[-500:]
-        if res.timed_out or res.returncode != 0 or tail:
+        if res.returncode != 0 or tail:
             raise ArtifactProcessError(f"proxy ffmpeg rc={res.returncode}: {tail}")
         check_source()
         payload = cache.put_atomic(
