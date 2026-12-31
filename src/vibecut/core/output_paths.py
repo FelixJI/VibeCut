@@ -2,7 +2,103 @@
 
 import ntpath
 import os
+from contextlib import ExitStack
 from pathlib import Path, PurePath, PureWindowsPath
+
+
+def _read_only_fd(path, _flags, *, entry=False, share_writes=False):
+    # A normal open on Windows permits an in-place writer. Even a copy
+    # and restore with ordinary file utilities can restore all timestamps.
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    # Pin a directory junction or symlink itself with BACKUP_SEMANTICS
+    # and OPEN_REPARSE_POINT. Ordinary media reads follow the link.
+    attributes = 0x02000000 | 0x00200000 if entry else 0x80
+    # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING. A parent directory
+    # must still allow unrelated entries to be created or moved.
+    share = 3 if share_writes else 1
+    handle = create(os.fsdecode(path), 0x80000000, share, None, 3, attributes, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        # Ownership transfers to the descriptor, then to open().
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+        raise
+
+
+def hold_path_links(path: Path, guards: ExitStack) -> Path:
+    """Follow even dangling links and keep Windows links from being swapped."""
+    if os.name != "nt":
+        return path.resolve()
+    current = path.absolute()
+    seen = set()
+    while True:
+        for part in (*reversed(current.parents), current):
+            if part.is_junction() or part.is_symlink():
+                name = location_key(part)
+                if name in seen:
+                    raise OSError(f"素材路径有循环链接，请检查  {path}")
+                seen.add(name)
+                fd = _read_only_fd(part, 0, entry=True)
+                guards.callback(os.close, fd)
+                target = part.readlink()
+                if not target.is_absolute():
+                    # Resolve relative links against their own parent before
+                    # comparing names or looking for the next Windows link.
+                    target = Path(ntpath.normpath(part.parent / target))
+                current = target / current.relative_to(part)
+                break
+        else:
+            return current
+
+
+def watch_directory_names(directory: Path, guards: ExitStack):
+    """Return a non-blocking check for entries changed during a save."""
+    if os.name != "nt":
+        def snapshot():
+            info = directory.stat()
+            return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+        before = snapshot()
+        return lambda: snapshot() != before
+
+    import ctypes
+    from ctypes import wintypes
+
+    # Missing files cannot be opened. Pin the nearest existing directory
+    # and listen for new names there, without watching unrelated subtrees.
+    real = directory.resolve(strict=True)
+    fd = _read_only_fd(real, 0, entry=True, share_writes=True)
+    guards.callback(os.close, fd)
+    hold_path_links(directory, guards)
+    if not os.path.samestat(os.fstat(fd), directory.stat()):
+        raise OSError(f"离线素材目录已变化，请核对后重试  {directory}")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    start = kernel.FindFirstChangeNotificationW
+    start.argtypes = (wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD)
+    start.restype = wintypes.HANDLE
+    handle = start(str(real), False, 0x01 | 0x02)  # file and directory names
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    event = wintypes.HANDLE(handle)
+    guards.callback(kernel.FindCloseChangeNotification, event)
+    # Zero timeout. Only WAIT_TIMEOUT means no change was reported.
+    return lambda: kernel.WaitForSingleObject(event, 0) != 0x102
+
+
+def guarded_read(path):
+    """Keep a validated file open without allowing Windows writers."""
+    opener = _read_only_fd if os.name == "nt" else None
+    return open(path, "rb", buffering=0, opener=opener)
 
 
 def temporary_label(path: PurePath) -> str:
@@ -82,6 +178,10 @@ class StagedFile:
             return False
         return (os.path.samestat(self._written, current)
                 and (not exclusive or current.st_nlink == 1)
+                # POSIX permits writes through other handles. A writer can
+                # restore mtime but cannot set ctime back with utime.
+                and (not exclusive or os.name != "posix"
+                     or self._written.st_ctime_ns == current.st_ctime_ns)
                 and self._written.st_size == current.st_size
                 and self._written.st_mtime_ns == current.st_mtime_ns)
 

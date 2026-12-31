@@ -4,6 +4,7 @@ Commands:
   init        create a project directory
   inspect     probe a source and print its MediaSource contract
   add-source  ingest a probed source into a project (fingerprint baseline)
+  relink      list sources or reconnect a relocated copy
   export      run the static fixed-view export and record job events
   autocut     analyze a panorama and create an editable preview
   shots       list versions and inspect their shots
@@ -121,6 +122,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("input", type=Path)
     p_add.add_argument("--projection", choices=["equirect"], default=None)
     p_add.add_argument("--make-proxy", action="store_true", help="also build the cached proxy")
+
+    p_relink = sub.add_parser("relink", help="列出原片，或为已改名、换盘的原片重新指定位置",
+                              description="只给工程路径可查看原片编号和位置。重连时还需提供编号和新位置。")
+    p_relink.add_argument("project", type=Path)
+    p_relink.add_argument("source_id", nargs="?", help="原片的完整编号，包含 v1: 前缀")
+    p_relink.add_argument("input", nargs="?", type=Path, help="原片完整副本的位置")
 
     p_export = sub.add_parser("export", help="static fixed-view export")
     p_export.add_argument("project", type=Path)
@@ -517,23 +524,36 @@ def _cmd_export(args: argparse.Namespace) -> int:
         return _export_locked(args, project, tools)
 
 
-def _project_assets(project):
-    from dataclasses import replace
+def _cmd_relink(args):
+    from vibecut.media.probe import ProbeCancelledError
+    from vibecut.media.relink import relink_source, source_file_present
 
-    for asset in project.assets:
-        saved = Path(asset.path)
-        # Older cache hits recorded e.g. trip/.vibecut-cache/name.bin.
-        # Keep that exact generation in this project's cache. Never search
-        # the caller's directory or rewrite a legacy record on unrelated saves.
-        if asset.kind == "proxy" and not saved.is_absolute() and saved.parent.name == ".vibecut-cache":
-            path = project.path.absolute().parent / ".vibecut-cache" / saved.name
-            asset = replace(asset, path=str(path))
-        yield asset
+    project = _load_project(args.project)
+    if args.source_id is None:
+        if not project.sources:
+            print("工程还没有登记原片")
+            return EXIT_OK
+        for source in project.sources.values():
+            state = "文件在位" if source_file_present(source.path) else "文件缺失"
+            print(f"{source.source_id}  {state}  {source.path!r}")
+        print("原片已移动时，请用 relink PROJECT 原片编号 新位置 重新关联。")
+        return EXIT_OK
+    if args.input is None:
+        raise ValueError("请在原片编号后提供新位置，或只给工程路径查看原片清单")
+    with _RenderInterrupt() as cancel:
+        try:
+            changed = relink_source(project, args.source_id, args.input, cancel_event=cancel)
+        except ProbeCancelledError:
+            print("已取消原片重连，原记录保留", file=sys.stderr)
+            return EXIT_RENDER
+    status = "已重新关联" if changed else "原片位置未变"
+    print(f"{status}  {args.source_id}  工程修订 {project.revision}  {project.sources[args.source_id].path}")
+    return EXIT_OK
 
 
 def _project_media_paths(project) -> tuple[Path, ...]:
     # An unplugged drive must not make a registered path available for reuse.
-    return tuple(Path(item.path) for item in (*project.sources.values(), *_project_assets(project)))
+    return tuple(Path(item.path) for item in (*project.sources.values(), *project.media_assets()))
 
 
 def _export_locked(args, project, tools) -> int:
@@ -609,6 +629,7 @@ def _display_yaw(yaw):
 
 def _cmd_shots(args):
     from vibecut.editing import resolve_sequence
+    from vibecut.media.relink import source_file_present
 
     if args.keys and len(args.keys) > 1:
         raise ValueError("--keys 只能指定一次，请每次查看一个镜头")
@@ -649,6 +670,8 @@ def _cmd_shots(args):
                 origin = "自动选段，手动机位已锁定"
             source = project.sources.get(clip.source_id)
             name = f"{Path(source.path).name!r} " if source else ""
+            if source and not source_file_present(source.path):
+                print(f"  原片缺失  {source.path!r}，可用 relink PROJECT {source.source_id} NEW_FILE")
             print(f"  {number}  输出帧 [{start}, {stop})  共 {stop - start} 帧  "
                   f"{_sequence_seconds(start / plan.project_fps)}–{_sequence_seconds(stop / plan.project_fps)}  "
                   f"原片 {name}{clip.source_id!r} "
@@ -698,11 +721,13 @@ def _sequence_input(args, project):
 
 def _analysis_sequence(args, project, data):
     from vibecut.analysis.draft import sequence_from_analysis
+    from vibecut.media.relink import source_file_present
 
     plan = sequence_from_analysis(data, project.sources, project.fps, args.aspect or "16:9",
                                   use_source_fps=args.source_fps)
-    if not Path(project.sources[plan.clips[0].source_id].path).is_file():
-        raise ValueError("分析所用的原片不存在，请恢复已登记的素材")
+    if not source_file_present(project.sources[plan.clips[0].source_id].path):
+        raise ValueError(f"分析所用的原片不存在，请恢复已登记的素材，或使用 "
+                         f"relink PROJECT {plan.clips[0].source_id} NEW_FILE")
     target = Fraction(data["plan"]["target_duration_s"])
     print(f"分析 {data['status']}，选片 {data['plan_status']}，{len(plan.clips)} 段，{plan.aspect}，{plan.project_fps} fps，"
           f"实际 {float(plan.duration_rel):.3f}s，目标 {float(target):.3f}s，"
@@ -743,6 +768,7 @@ def _report_portrait(plan, reasons):
 def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
     import vibecut.core.jobs as jobs
     from vibecut.core.cache import Cache
+    from vibecut.media.relink import source_file_present
     from vibecut.render.dynamic import render_sequence
     from vibecut.render.static import PortraitRequest, StaticRenderConfig
 
@@ -786,6 +812,10 @@ def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
                                  on_ready=register if defer_registration and not portrait else None)
         if job_id not in project.sequences:
             _report_render_events(result)
+            if result.status == "failed":
+                for source_id in dict.fromkeys(c.source_id for c in plan.clips):
+                    if not source_file_present(project.sources[source_id].path):
+                        print(f"原片缺失，请恢复原文件或使用 relink PROJECT {source_id} NEW_FILE", file=sys.stderr)
             return _render_failure(result)
         code = _record_result(project, result, job_id, show_events=True)
     if code == EXIT_OK and args.preview and (args.command == "autocut" or portrait is not None):
@@ -1428,7 +1458,7 @@ def _cmd_analyze(args: argparse.Namespace, progress) -> int:
             print(f"工程  {project.path}  分析重点与候选镜头", flush=True)
         else:
             project.check_source_content(source)
-        asset = next((a for a in _project_assets(project)
+        asset = next((a for a in project.media_assets()
                       if a.source_id == source.source_id and a.kind == "proxy"), None)
 
         cache = Cache(Path(project.path).parent / ".vibecut-cache")
@@ -1634,6 +1664,7 @@ def _dispatch(args, progress=None):
         "init": _cmd_init,
         "inspect": _cmd_inspect,
         "add-source": _cmd_add_source,
+        "relink": _cmd_relink,
         "add-x6": _cmd_add_x6,
         "export": _cmd_export,
         "check-model": _check_local_model,
