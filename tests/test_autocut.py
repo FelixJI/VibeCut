@@ -1283,6 +1283,40 @@ assert os.get_blocking(fd)
 
 
 @requires_ffmpeg
+def test_failed_selection_releases_lock_before_caller_drains_diagnostics(tools, tmp_path):
+    import subprocess
+    import sys
+
+    src = make_marker_equirect(tools, tmp_path / "panorama.mp4", yaw_deg=-90, pitch_deg=0,
+                               span_deg=9, frames=120)
+    root, target = tmp_path / "work", tmp_path / "preview.mp4"
+    lm = OfflineLM().start()
+    try:
+        fill_observe_script(lm, 1)
+        bad = dict(candidate_id="other", img_ids=["s00.eq-90"], relevance=0.8, confidence=0.8, reason="test")
+        for _ in range(2):
+            lm.chat_script.append({"content": select_payload([bad] * 14)})
+        # The progress and final diagnostics together exceed a Windows pipe.
+        args = [sys.executable, "-m", "vibecut.cli", "autocut", root, src, target,
+                "--projection", "equirect", "--cpu", "--focus", "风景优先，剪出4秒",
+                "--endpoint", lm.base_url, "--samples", "1"]
+        with subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                              env=dict(os.environ, PYTHONIOENCODING="utf-8")) as proc:
+            try:
+                assert proc.wait(timeout=35) == 4
+            finally:
+                proc.communicate(timeout=35)
+        data = json.loads(target.with_suffix(".analysis.json").read_bytes())
+        assert data["status"] == "failed" and len(data["diagnostics"]) >= 28
+        assert [r["images"] for r in lm.chat_calls] == [8, 6, 0, 0]
+        locked = Project.load(root / PROJECT_FILENAME)
+        with locked.exclusive_lock(timeout_s=0):
+            assert not target.exists() and not locked.jobs
+    finally:
+        lm.stop()
+
+
+@requires_ffmpeg
 def test_interrupted_selection_reports_all_attempts_and_resumes(tools, tmp_path, monkeypatch, capsys):
     from vibecut.analysis.transport import LoopbackTransport
 

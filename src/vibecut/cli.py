@@ -1137,9 +1137,9 @@ class _AnalysisProgress:
         "validating": "核对原片与分析结果",
     }
 
-    def __init__(self, enabled=True):
+    def __init__(self):
         import time
-        self.stream = sys.stderr if enabled else None
+        self.stream = sys.stderr
         self.pipe = None
         self.restore_blocking = False
         self.started = time.monotonic()
@@ -1164,11 +1164,13 @@ class _AnalysisProgress:
                     # Windows can refuse a second mode change while earlier
                     # writes await a reader. Switch only once per analysis.
                     self.pipe = fd
-                    self.restore_blocking = os.get_blocking(fd)
-                    if self.restore_blocking:
+                    if os.get_blocking(fd):
                         os.set_blocking(fd, False)
+                        self.restore_blocking = True
             except (OSError, ValueError):
-                return None
+                # If an already busy pipe refused the mode change, skip
+                # optional console output rather than trying a blocking write.
+                self.disabled = True
         return self
 
     def __exit__(self, *exc):
@@ -1179,6 +1181,27 @@ class _AnalysisProgress:
                 os.set_blocking(self.pipe, True)
             except OSError:
                 pass  # The caller may have closed the pipe.
+
+    def write(self, text):
+        """Also carry terminal diagnostics while this CLI's stderr is a pipe."""
+        import os
+
+        if not self.disabled:
+            try:
+                data = text.replace("\n", os.linesep).encode(self.stream.encoding or "utf-8", errors="backslashreplace")
+                self._write_pipe(data)
+            except (OSError, ValueError):
+                self.disabled = True
+        return len(text)
+
+    def flush(self):
+        pass  # Direct writes are unbuffered.
+
+    def _write_pipe(self, data):
+        import os
+
+        if os.write(self.pipe, data) != len(data):
+            self.disabled = True
 
     def __call__(self, stage, *, requests, **data):
         import time
@@ -1235,8 +1258,7 @@ class _AnalysisProgress:
                 # 4 KiB pipe. Nonblocking writes also cover smaller or busy pipes.
                 if self.pipe_bytes + len(data) > (2048 if intermediate else 3072):
                     return
-                if os.write(self.pipe, data) != len(data):
-                    self.disabled = True
+                self._write_pipe(data)
                 self.pipe_bytes += len(data)
             else:
                 print(line, file=self.stream, flush=True)
@@ -1244,7 +1266,7 @@ class _AnalysisProgress:
             self.disabled = True
 
 
-def _cmd_analyze(args: argparse.Namespace) -> int:
+def _cmd_analyze(args: argparse.Namespace, progress) -> int:
     import threading
 
     from vibecut.analysis import AnalysisConfig, parse_focus
@@ -1338,10 +1360,9 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
 
         try:
             clock = source.video.fps if autocut and args.source_fps else project.fps
-            with _AnalysisProgress(enabled=autocut or not args.json) as progress:
-                result = analyze(source, asset, tools, cache, config, focus, cancel_event=cancel_event,
-                                 project_fps=clock, coverage=args.coverage, prepared=prepared,
-                                 on_progress=progress)
+            result = analyze(source, asset, tools, cache, config, focus, cancel_event=cancel_event,
+                             project_fps=clock, coverage=args.coverage, prepared=prepared,
+                             on_progress=progress)
         except KeyboardInterrupt:
             cancel_event.set()
             print("cancelled", file=sys.stderr)
@@ -1513,13 +1534,27 @@ def _print_analysis_summary(result) -> None:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    from vibecut.core.project import ProjectError
-
     parser = _build_parser()
     args = parser.parse_args(argv)
     timeout = getattr(args, "timeout", None)
     if timeout is not None and not (math.isfinite(timeout) and timeout > 0):
         parser.error(f"{args.command} --timeout must be a positive finite number of seconds, got {timeout}")
+    if args.command == "autocut" or (args.command == "analyze" and not args.json):
+        with _AnalysisProgress() as progress:
+            if progress is not None and progress.pipe is not None:
+                from contextlib import redirect_stderr
+
+                # Keep writes nonblocking through cancellation, failure and
+                # publication. A caller may wait for exit before draining stderr.
+                with redirect_stderr(progress):
+                    return _dispatch(args, progress)
+            return _dispatch(args, progress)
+    return _dispatch(args)
+
+
+def _dispatch(args, progress=None):
+    from vibecut.core.project import ProjectError
+
     handlers = {
         "init": _cmd_init,
         "inspect": _cmd_inspect,
@@ -1527,8 +1562,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "add-x6": _cmd_add_x6,
         "export": _cmd_export,
         "check-model": _check_local_model,
-        "analyze": _cmd_analyze,
-        "autocut": _cmd_analyze,
         "cast-candidates": _cmd_cast_candidates,
         "track-subject": _cmd_track_subject,
         "render-sequence": _cmd_sequence,
@@ -1539,6 +1572,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if getattr(args, "portrait_framing", None) and (
                 args.aspect != "9:16" or (args.command != "autocut" and not args.from_analysis)):
             raise ValueError("--portrait-framing 仅适用于 autocut 或 render-sequence --from-analysis 的 --aspect 9:16")
+        if args.command in ("analyze", "autocut"):
+            return _cmd_analyze(args, progress)
         return handlers[args.command](args)
     except ProjectError as exc:
         print(f"error: {exc}", file=sys.stderr)
