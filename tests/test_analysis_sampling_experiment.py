@@ -241,9 +241,10 @@ def _stubbed_analyze(monkeypatch, tmp_path, *, plan, config=None, features=(), n
     monkeypatch.setattr(extract, "probe_asset_timing", lambda *a, **k: NS(fps=fps))
     monkeypatch.setattr(service, "_cheap_features", lambda *args: features)
     monkeypatch.setattr(service.ModelClient, "probe", lambda *a, **k: probes.append(1) or {"id": "fixture"})
-    monkeypatch.setattr(service, "_observe", lambda *args: ([], None))
+    monkeypatch.setattr(service, "_observe", lambda *args, layout, marked: ([], None))
 
-    def select(*args):
+    def select(*args, subject_images):
+        assert not subject_images
         captured["candidates"], captured["sampling"] = args[6], args[8]
         return None, []
     monkeypatch.setattr(service, "_select", select)

@@ -553,6 +553,24 @@ def test_hevc_large_margin_requires_complete_header_evidence(tools, tmp_path, mo
 
 
 @requires_ffmpeg
+def test_missing_codec_does_not_establish_a_display_crop(tools, tmp_path, monkeypatch):
+    raw = make_marker_equirect(tools, tmp_path / "input.mp4", width=712, height=356,
+                                yaw_deg=90, pitch_deg=0, span_deg=12, frames=4, fps=F(4))
+    src = tmp_path / "padded.mp4"
+    result = run_ffmpeg(tools, ["-i", str(raw), "-c:v", "libx264", "-x264-params",
+                                "fake-interlaced=1", str(src)])
+    assert result.returncode == 0, result.stderr
+    argv = type(tools).ffprobe_argv
+
+    def missing_codec(self, *args):
+        return argv(self, *(s.replace("codec_type,codec_name,width", "codec_type,width") for s in args))
+
+    monkeypatch.setattr(type(tools), "ffprobe_argv", missing_codec)
+    with pytest.raises(probe.ProbeIncompleteError, match="codec"):
+        probe_source(src, tools, declared_projection="equirect")
+
+
+@requires_ffmpeg
 @pytest.mark.parametrize("coding", ["fake-interlaced", "tff", "bff", "crop"])
 def test_avc_bottom_margin_uses_the_encoded_row_height(tools, tmp_path, coding):
     from vibecut.analysis.errors import ExtractionError
