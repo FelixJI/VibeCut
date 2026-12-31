@@ -179,6 +179,7 @@ def test_performers_still_use_person_framing(text):
     "别让人物出框", "尽量别让人物的头被裁掉", "不要让人物只露一半",
     "不要把人物的腿裁掉", "不要把人物的手臂剪掉",
     "不要人物被遮挡", "避免人物被挡住",
+    "不要把人物挡住", "不要把人物的脸挡住", "避免将人物遮挡",
     "别剪去演员", "请勿删掉舞者", "不要把人物剪掉", "请不要让人物被裁掉", "不要把人物的头裁掉",
 ])
 def test_negating_removal_keeps_person_framing(text):
@@ -191,6 +192,7 @@ def test_negating_removal_keeps_person_framing(text):
     "不要裁掉人物的头", "不要剪掉人物", "不要把人物剪掉",
     "不要让人物出画", "避免人物被裁切", "不要拍到人物的一半",
     "不要把人物的腿裁掉", "不要把人物的手臂剪掉", "不要人物被遮挡", "避免人物被挡住",
+    "不要把人物挡住", "不要把人物的脸挡住", "避免将人物遮挡",
 ])
 def test_framing_constraint_preserves_the_adjacent_subject(framing):
     rows = [picture("a", "黄色帆船"), replace(picture("b", "黄色帆船"), person_framing="primary"),
@@ -204,8 +206,9 @@ def test_framing_constraint_preserves_the_adjacent_subject(framing):
 def test_a_person_blocking_another_subject_does_not_nominate_that_subject(verb):
     rows = [picture("a", "黄色帆船"), replace(picture("b", "热气球"), person_framing="primary"),
             replace(picture("c", "黄色帆船", "热气球"), person_framing="primary")]
-    focus = parse_focus(f"只保留湖上黄色帆船，不要人物{verb}热气球的镜头")
-    assert set(subject_evidence(focus, rows)) == {"a"}
+    for prefix in ("不要", "不要让"):
+        focus = parse_focus(f"只保留湖上黄色帆船，{prefix}人物{verb}热气球的镜头")
+        assert set(subject_evidence(focus, rows)) == {"a"}
 
 
 def test_protecting_people_does_not_veto_a_subject_or_clear_another_exclusion():
