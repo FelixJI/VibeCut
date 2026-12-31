@@ -5,6 +5,36 @@ import os
 from pathlib import Path, PurePath, PureWindowsPath
 
 
+def _read_only_fd(path, _flags):
+    # A normal open on Windows permits an in-place writer. Even a copy
+    # and restore with ordinary file utilities can restore all timestamps.
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    # GENERIC_READ, FILE_SHARE_READ only, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL.
+    handle = create(os.fsdecode(path), 0x80000000, 1, None, 3, 0x80, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        # Ownership transfers to the descriptor, then to open().
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+        raise
+
+
+def guarded_read(path):
+    """Keep a validated file open without allowing Windows writers."""
+    opener = _read_only_fd if os.name == "nt" else None
+    return open(path, "rb", buffering=0, opener=opener)
+
+
 def temporary_label(path: PurePath) -> str:
     """Keep normal titles readable without limiting the final filename."""
     # Leave space in a 255-byte directory entry for the UUID and suffixes
@@ -82,6 +112,10 @@ class StagedFile:
             return False
         return (os.path.samestat(self._written, current)
                 and (not exclusive or current.st_nlink == 1)
+                # POSIX permits writes through other handles. A writer can
+                # restore mtime but cannot set ctime back with utime.
+                and (not exclusive or os.name != "posix"
+                     or self._written.st_ctime_ns == current.st_ctime_ns)
                 and self._written.st_size == current.st_size
                 and self._written.st_mtime_ns == current.st_mtime_ns)
 

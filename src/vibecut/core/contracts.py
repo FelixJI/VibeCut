@@ -520,8 +520,9 @@ def write_json_atomic(path: Path, payload: dict[str, Any], *,
     """Write JSON to a temp file in the same directory, then os.replace (atomic)."""
     import os
     import tempfile
+    from contextlib import ExitStack
 
-    from vibecut.core.output_paths import StagedFile
+    from vibecut.core.output_paths import StagedFile, guarded_read
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -529,14 +530,22 @@ def write_json_atomic(path: Path, payload: dict[str, Any], *,
     tmp = Path(tmp_name)
     staged = expected = original = None
 
-    def still_ours():
-        if staged is None:
+    def still_ours(guards: ExitStack) -> bool:
+        if staged is None or not staged.unchanged(tmp, exclusive=True):
             return False
-        # An in-place edit can preserve size and timestamp. Check the name
-        # on both sides of the read: either file can move during that I/O.
-        if expected is not None and (not staged.unchanged(tmp, exclusive=True)
-                                     or tmp.read_bytes() != expected):
+        if expected is None:
+            return True
+        # Keep the read handle through the remaining checks. The name and
+        # timestamps alone cannot tell us whether a read saw a torn file.
+        current = guards.enter_context(guarded_read(tmp))
+        if current.read() != expected:
             return False
+        if os.name == "posix":
+            # A write to an already-read prefix can share the first write's
+            # ctime on a coarse clock. POSIX has no Windows share denial.
+            current.seek(0)
+            if current.read() != expected:
+                return False
         return staged.unchanged(tmp, exclusive=True)
 
     try:
@@ -555,22 +564,28 @@ def write_json_atomic(path: Path, payload: dict[str, Any], *,
         finally:
             if staged is not None:
                 staged.record_write(tmp)
-        if before_replace is not None:
-            if os.path.lexists(path):
-                with path.open("rb") as current:
-                    original = StagedFile(current.fileno())
-            before_replace()
-        if not still_ours():
-            raise OSError(f"工程临时文件已变化，未覆盖工程，请检查  {tmp}")
-        if before_replace is not None:
-            unchanged = (original.unchanged(path, exclusive=True) if original is not None
-                         else not os.path.lexists(path))
-            if not unchanged:
-                raise OSError(f"保存期间工程已变化，请重新打开  {path}")
+        if before_replace is not None and os.path.lexists(path):
+            with path.open("rb") as current:
+                original = StagedFile(current.fileno())
+        with ExitStack() as guards:
+            if not still_ours(guards):
+                raise OSError(f"工程临时文件已变化，未覆盖工程，请检查  {tmp}")
+            if before_replace is not None:
+                # Check media, the saved project and cancellation only
+                # after the potentially slow staged read, with it protected.
+                before_replace()
+                unchanged = (original.unchanged(path, exclusive=True) if original is not None
+                             else not os.path.lexists(path))
+                if not unchanged:
+                    raise OSError(f"保存期间工程已变化，请重新打开  {path}")
+                if not staged.unchanged(tmp, exclusive=True):
+                    raise OSError(f"工程临时文件已变化，未覆盖工程，请检查  {tmp}")
         os.replace(tmp_name, path)
     except BaseException:
         try:
-            if still_ours():
+            with ExitStack() as guards:
+                remove = still_ours(guards)
+            if remove and staged.unchanged(tmp, exclusive=True):
                 os.unlink(tmp_name)
         except OSError:
             pass

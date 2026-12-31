@@ -58,6 +58,92 @@ def test_windows_spelling_cannot_acquire_a_second_lock(records, suffix):
     assert not alias.with_name(alias.name + ".lock").exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Win32 filename normalization")
+@pytest.mark.parametrize("suffix", [".", " "])
+def test_ordinary_writer_cannot_lock_a_windows_alias_first(records, suffix):
+    project, *_ = records
+    alias = project.path.with_name(project.path.name + suffix)
+    before = project.path.read_bytes()
+    writer = Project.load(alias)
+    with pytest.raises(ProjectError):
+        writer.save()
+    assert not writer.lock_path.exists()
+    assert project.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("fault", ["cancel", "project", "temporary", "cleanup"])
+def test_interrupt_while_reading_back_the_staged_project(records, monkeypatch, fault):
+    from vibecut.core import output_paths
+    from vibecut.media.relink import relink_source
+
+    project, source, _, target, _ = records
+    original = project.path.read_bytes()
+    incoming = original.replace(b"master.mp4", b"second.mp4")
+    assert original != incoming
+    event = threading.Event()
+    guarded_read = output_paths.guarded_read
+    attempts = []
+
+    def overwrite(path, prefix):
+        stamp = path.stat()
+        with path.open("r+b") as writer:
+            writer.write(prefix)
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+    def interrupt(path):
+        stream = guarded_read(path)
+        if attempts or not path.name.startswith(project.path.name + ".tmp-"):
+            return stream
+        if fault == "cleanup" and not event.is_set():
+            return stream
+        read = stream.read
+
+        def partial_read():
+            if attempts:
+                return read()
+            attempts.append(path)
+            start = read(8)
+            if fault == "cancel":
+                event.set()
+            elif fault == "project":
+                overwrite(project.path, incoming)
+            elif os.name == "nt":
+                with pytest.raises(PermissionError):
+                    overwrite(path, b"XXXXXXXX")
+            else:
+                overwrite(path, b"XXXXXXXX")
+            return start + read()
+
+        stream.read = partial_read
+        return stream
+
+    if fault == "cleanup":
+        from vibecut.analysis.edge_inputs import EdgeInputs
+
+        verify = EdgeInputs.verify
+
+        def cancel_after_validation(inputs):
+            verify(inputs)
+            event.set()
+
+        monkeypatch.setattr(EdgeInputs, "verify", cancel_after_validation)
+    monkeypatch.setattr(output_paths, "guarded_read", interrupt)
+    if fault == "temporary" and os.name == "nt":
+        assert relink_source(project, source.source_id, target, cancel_event=event)
+        assert Path(Project.load(project.path).sources[source.source_id].path) == target
+    else:
+        kind = {"project": StaleRevisionError, "temporary": OSError}.get(fault, ProbeCancelledError)
+        with pytest.raises(kind):
+            relink_source(project, source.source_id, target, cancel_event=event)
+        assert project.path.read_bytes() == (incoming if fault == "project" else original)
+        assert project.sources[source.source_id] == source
+    temp, = attempts
+    if fault in {"temporary", "cleanup"} and os.name == "posix":
+        assert temp.read_bytes().startswith(b"XXXXXXXX")
+    else:
+        assert not temp.exists()
+
+
 @pytest.mark.parametrize("when", ["before", "during"])
 def test_diverged_project_copy_with_same_revision_is_not_overwritten(records, tmp_path, monkeypatch, when):
     from vibecut.analysis.edge_inputs import EdgeInputs
@@ -95,17 +181,18 @@ def test_diverged_project_copy_with_same_revision_is_not_overwritten(records, tm
 @pytest.mark.parametrize("change", ["replace", "edit"])
 def test_relink_never_adopts_or_removes_another_writers_temporary_file(
         records, tmp_path, monkeypatch, change, cancel):
-    from vibecut.analysis.edge_inputs import EdgeInputs
+    from vibecut.core.output_paths import StagedFile
     from vibecut.media.relink import relink_source
 
     project, source, _, target, _ = records
-    event = threading.Event()
     before = project.path.read_bytes()
-    verify = EdgeInputs.verify
+    finish = StagedFile.record_write
     foreign = {}
 
-    def substitute(inputs):
-        temp, = project.path.parent.glob("*.tmp-*")
+    def substitute(staged, temp):
+        # The writer has closed its descriptor and the protected read has
+        # not started yet. This is the last open interval on Windows.
+        finish(staged, temp)
         stamp = temp.stat()
         if change == "replace":
             temp.replace(tmp_path / "relocated")
@@ -113,12 +200,11 @@ def test_relink_never_adopts_or_removes_another_writers_temporary_file(
         temp.write_bytes(foreign[temp])
         os.utime(temp, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
         if cancel:
-            event.set()
-        verify(inputs)
+            raise KeyboardInterrupt
 
-    monkeypatch.setattr(EdgeInputs, "verify", substitute)
-    with pytest.raises(ProbeCancelledError if cancel else OSError):
-        relink_source(project, source.source_id, target, cancel_event=event)
+    monkeypatch.setattr(StagedFile, "record_write", substitute)
+    with pytest.raises(KeyboardInterrupt if cancel else OSError):
+        relink_source(project, source.source_id, target)
     assert project.path.read_bytes() == before and project.sources[source.source_id] == source
     temp, = foreign
     assert temp.read_bytes() == foreign[temp]

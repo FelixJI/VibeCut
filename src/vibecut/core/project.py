@@ -39,7 +39,7 @@ from vibecut.core.contracts import (
     parse_frac,
     write_json_atomic,
 )
-from vibecut.core.output_paths import location_key
+from vibecut.core.output_paths import guarded_read, location_key, output_name_error
 from vibecut.core.sequence import SequencePlan
 
 PROJECT_SCHEMA_VERSION = 2  # v2 adds sequences; old readers must not silently discard them
@@ -197,6 +197,9 @@ class Project:
         if self._lock_owner == threading.get_ident():
             yield self._lock_fd
             return
+        # All writers must agree on one sidecar, including a command that
+        # acquired its lock before a recovery operation even started.
+        self._check_lock_name()
         lock_path = self.lock_path
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o666)
@@ -282,8 +285,9 @@ class Project:
 
             def verify() -> None:
                 self._check_recovery_path()
-                if Project.load(self.path).to_payload() != expected:
-                    raise StaleRevisionError("工程内容在恢复期间发生变化，请重新打开工程")
+                with guarded_read(self.path):
+                    if Project.load(self.path).to_payload() != expected:
+                        raise StaleRevisionError("工程内容在恢复期间发生变化，请重新打开工程")
 
             verify()
             yield verify
@@ -298,13 +302,14 @@ class Project:
             raise StaleRevisionError(f"project file disappeared: {self.path}") from None
         if not stat.S_ISREG(record.st_mode) or record.st_nlink > 1:
             raise ProjectError("请直接使用独立的普通工程文件，避免通过文件链接保存到另一份工程")
-        if os.name == "nt":
-            from vibecut.core.output_paths import output_name_error
+        self._check_lock_name()
 
+    def _check_lock_name(self) -> None:
+        if os.name == "nt":
             # Win32 can open the same file by its short name or discard a
             # trailing dot/space, but adding ".lock" creates a different name.
             if (output_name_error(self.path)
-                    or self.path.name.casefold() != self.path.resolve(strict=True).name.casefold()):
+                    or self.path.name.casefold() != self.path.resolve().name.casefold()):
                 raise ProjectError("请使用工程文件的完整名称或指定工程目录")
 
     def check_revision(self) -> None:
