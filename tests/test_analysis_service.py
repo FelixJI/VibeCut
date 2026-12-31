@@ -962,3 +962,47 @@ def test_full_candidate_list_refines_only_the_new_view_before_reusing_its_select
     assert hot.plan == new.plan and hot.metering.request_count == 0
     assert hot.metering.cache["edge_frames_decoded"] == 0 and hot.metering.cache["selection"] == "hit"
     assert [c["images"] for c in lm.chat_calls] == [8, 6] * 3 + [0, 0]
+
+
+@requires_ffmpeg
+def test_marked_tail_observed_first_and_resume_keeps_the_other_slots(luma_source, lm, tools, tmp_path, monkeypatch):
+    from vibecut.media.proxy import ensure_proxy
+
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(luma_source, tools, cache)
+    transport = LoopbackTransport(lm.base_url)
+    focus = parse_focus("沿途风景")
+    fill_observe_script(lm, 3)
+    lm.chat_script.append({"content": select_payload([])})
+    cold = analyze(luma_source, asset, tools, cache, _config(), focus, transport=transport)
+    assert cold.status == "succeeded" and len(cold.observations) == 42
+
+    # The last frame displaces only the 2.5 s slot. Stopping immediately
+    # after the first cache commit exposes the order of the actual requests.
+    config = AnalysisConfig(samples=3, marked_times=(Fraction("2.99"),))
+    for offset in (0, 8):
+        ids = ["f89." + v.view_id for v in _views()[offset:offset+8]]
+        lm.chat_script.append({"content": observe_payload(ids)})
+    lm.chat_script.append({"content": select_payload([])})
+    cancel = threading.Event()
+    persist = cache.put_atomic
+
+    def stop_after_save(*args, **kwargs):
+        saved = persist(*args, **kwargs)
+        if kwargs.get("meta", {}).get("kind") == "analysis-observation-batch":
+            cancel.set()
+        return saved
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cache, "put_atomic", stop_after_save)
+        partial = analyze(luma_source, asset, tools, cache, config, focus, transport=transport, cancel_event=cancel)
+    assert partial.status == "cancelled" and len(partial.observations) == 8
+    assert {o.time_rel for o in partial.observations} == {Fraction(89, 30)}
+
+    fresh = analyze(luma_source, asset, tools, cache, config, focus, transport=transport)
+    assert fresh.status == "succeeded" and len(fresh.observations) == 42
+    assert fresh.observations[:28] == cold.observations[:28]
+    assert fresh.observations[28:36] == partial.observations
+    assert fresh.metering.cache["observation_batches_hit"] == 5
+    assert fresh.metering.budget["marked_times"] == ["89/30"]
+    assert [c["images"] for c in lm.chat_calls] == [8, 6] * 3 + [0, 8, 6, 0]

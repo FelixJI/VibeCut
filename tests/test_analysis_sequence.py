@@ -52,6 +52,93 @@ def test_partial_can_keep_last_evidence_without_padding_or_stepping_outside(draf
     assert clip.path.evaluate(F(11, 15)) == CameraView(-90, 0, 0, default_view_set()[1].vfov_deg())
 
 
+def test_replay_uses_the_marked_display_frame_instead_of_the_displaced_sample(draft):
+    data, sources = draft
+    budget = data["metering"]["budget"]
+    budget["marked_times"] = ["1/2"]
+    shot = data["plan"]["segments"][0]
+    # Non-zero source PTS. Frame 15 replaces uniform sample s00 (frame 22).
+    with pytest.raises(ValueError, match="观察图像"):
+        sequence_from_analysis(data, sources, F(30))
+    image, = data["observations"]
+    image.update(img_id="f15.eq-90", time_rel="1/2", person_framing="absent",
+                 subjects=["帆船"], scene="湖面", quality="good", motion_hint="slight")
+    shot["evidence"][0].update(img_id=image["img_id"], time_rel=image["time_rel"])
+    plan = sequence_from_analysis(data, sources, F(24), "9:16", use_source_fps=True)
+    clip, = plan.clips
+    assert plan.project_fps == 30 and clip.cut_in_rel <= F(1, 2) < clip.cut_out_rel
+    assert clip.path.camera.provenance == "derived" and clip.path.evaluate(F(1, 2)).yaw_deg == -90
+
+    for key, value in (("sampling_plan", "explicit"), ("observation_views", [])):
+        budget[key] = value
+        with pytest.raises(ValueError):
+            sequence_from_analysis(data, sources, F(30))
+        del budget[key]
+    # Changing both references together must still fail against the verified source grid.
+    image["time_rel"] = shot["evidence"][0]["time_rel"] = "8/15"
+    with pytest.raises(ValueError, match="观察图像"):
+        sequence_from_analysis(data, sources, F(30))
+
+
+@pytest.mark.parametrize("marks", [
+    [], "11/15", [True], ["11/15", "11/15"], ["67/30", "11/15"], ["11/15", "3/1"], ["111/150"],
+])
+def test_rejects_invalid_saved_marks_even_when_an_original_sample_still_fits(draft, marks):
+    data, sources = draft
+    data["metering"]["budget"]["marked_times"] = marks
+    with pytest.raises(ValueError):
+        sequence_from_analysis(data, sources, F(30))
+
+
+@pytest.mark.parametrize(("priority", "roles", "eligible"), [
+    ("scenery", ["absent"] * 3, {2, 6}),
+    ("person", ["absent", "primary", "absent"], {4}),
+    ("person", ["primary"] * 3, {2, 6}),
+    ("person", ["absent", "unknown", "absent"], set()),
+])
+def test_marked_draft_only_accepts_images_offered_for_its_candidate(draft, priority, roles, eligible):
+    data, sources = draft
+    data["focus"]["priority"] = priority
+    ref = data["plan"]["segments"][0]["evidence"][0]
+    # Three marks in one view and one window. A middle image may be a
+    # valid observation but unavailable as evidence for that candidate.
+    times = [frac_str(F(frame, 30)) for frame in (2, 4, 6)]
+    data["metering"]["budget"].update(effective_samples=3, marked_times=times)
+    data["observations"] = [
+        dict(img_id=f"f{frame}.eq-90", view_id="eq-90", time_rel=t,
+             person_framing=role, subjects=[], scene="湖面", quality="good", motion_hint="static")
+        for frame, t, role in zip((2, 4, 6), times, roles, strict=True)
+    ]
+    for frame, image in zip((2, 4, 6), data["observations"], strict=True):
+        ref.update(img_id=image["img_id"], time_rel=image["time_rel"])
+        if frame in eligible:
+            assert sequence_from_analysis(data, sources, F(30)).duration_rel == 1
+        else:
+            with pytest.raises(ValueError, match="选片"):
+                sequence_from_analysis(data, sources, F(30))
+
+
+def test_marked_replay_cannot_replace_a_missing_anchor_with_a_secondary_frame(draft):
+    data, sources = draft
+    shot = data["plan"]["segments"][0]
+    ref, = shot["evidence"]
+    times = ["7/15", "29/30"]
+    data["metering"]["budget"]["marked_times"] = times
+    images = [dict(img_id=f"f{frame}.eq-90", view_id="eq-90", time_rel=t)
+              for frame, t in zip((14, 29), times, strict=True)]
+    data["observations"] = images
+    shot["evidence"] = [dict(ref, **image) for image in reversed(images)]
+    shot["anchor_img_id"] = images[-1]["img_id"]
+
+    # The last source frame is lost at half rate. Only the other image fits.
+    assert sequence_from_analysis(data, sources, F(15), use_source_fps=True).project_fps == 30
+    with pytest.raises(ValueError, match="--source-fps"):
+        sequence_from_analysis(data, sources, F(15))
+    del shot["anchor_img_id"]
+    with pytest.raises(ValueError, match="主图"):
+        sequence_from_analysis(data, sources, F(15))
+
+
 def test_adjacent_same_view_windows_are_allowed_but_a_gap_is_not(draft):
     data, sources = draft
     shot = data["plan"]["segments"][0]

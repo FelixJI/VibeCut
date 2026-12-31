@@ -1072,3 +1072,49 @@ def test_coverage_replans_the_same_recommendations_and_distinguishes_missing_evi
     finally:
         lm.stop()
     assert len(center_pixels(tools, first)) == 120
+
+
+@requires_ffmpeg
+def test_marked_image_drives_preview_and_replay_without_a_second_model_call(tools, tmp_path, monkeypatch, capsys):
+    from analysis_offline_server import observe_payload
+    from vibecut.analysis.views import default_view_set
+
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tools.ffmpeg))
+    monkeypatch.setenv("VIBECUT_FFPROBE", str(tools.ffprobe))
+    source = make_marker_equirect(tools, tmp_path / "pano.mp4", yaw_deg=-90, pitch_deg=0, span_deg=9, frames=120)
+    root = tmp_path / "trip"
+    preview = tmp_path / "marked.mp4"
+    report = preview.with_suffix(".analysis.json")
+    lm = OfflineLM().start()
+    try:
+        args = ("autocut", root, source, preview, *focus_args(lm), "--target-duration", 2)
+        for marks in [("4",), ("01:61",), ("0", "1", "2")]:
+            assert run(*args, *[value for t in marks for value in ("--at", t)]) == 2
+            assert "--at" in capsys.readouterr().err
+        assert not (root / PROJECT_FILENAME).exists() and not preview.exists() and not report.exists()
+        assert not lm.chat_calls
+
+        for slot in ("f45", "s01"):
+            for start in (0, 8):
+                ids = [slot + "." + v.view_id for v in default_view_set()[start:start+8]]
+                lm.chat_script.append({"content": observe_payload(ids)})
+        lm.chat_script.append({"content": select_payload([
+            dict(candidate_id="c0003", img_ids=["f45.eq-90"], relevance=0.98, confidence=0.95, reason="clear"),
+        ])})
+        assert run(*args, "--at", "00:01.51", "--at", "3/2") == 0
+        line, = [s for s in capsys.readouterr().out.splitlines() if s.startswith("标记原片帧")]
+        assert "3/2 秒" in line and "14/14" in line and "已作选片依据" in line
+        saved = report.read_bytes()
+        data = json.loads(saved)
+        assert data["metering"]["budget"]["marked_times"] == ["3/2"]
+        assert data["plan"]["segments"][0]["evidence"][0]["img_id"] == "f45.eq-90"
+        assert [c["images"] for c in lm.chat_calls] == [8, 6, 8, 6, 0]
+    finally:
+        lm.stop()
+    portrait = tmp_path / "portrait.mp4"
+    assert run("render-sequence", root, report, portrait, "--from-analysis", "--aspect", "9:16",
+               "--preview", "--cpu") == 0
+    assert saved == report.read_bytes()
+    for path in (preview, portrait):
+        pixels = list(center_pixels(tools, path))
+        assert len(pixels) == 60 and min(pixels) > 180

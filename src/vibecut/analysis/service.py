@@ -39,7 +39,7 @@ from vibecut.analysis.coverage import describe_coverage, resolve_coverage
 from vibecut.analysis.focus import FocusSpec
 from vibecut.analysis.model import ModelClient
 from vibecut.analysis.plan import ANALYSIS_SCHEMA_VERSION, AnalysisResult, CandidateWindow, MeteringReport, Observation, SelectionPlan
-from vibecut.analysis.sampling import SamplingPlan, plan_sampling
+from vibecut.analysis.sampling import SamplingPlan, include_marked_times, observation_slots, plan_sampling
 from vibecut.analysis.select import SelectionParams, build_selection_plan
 from vibecut.analysis.subjects import subject_evidence
 from vibecut.analysis.subject_views import subject_candidates
@@ -71,7 +71,12 @@ class AnalysisConfig:
     temperature: float = 0.2
     allow_jit_load: bool = False  # explicit opt-in: first chat request may load the model
 
+    marked_times: tuple[Fraction, ...] = ()
+
     def __post_init__(self):
+        if not isinstance(self.marked_times, tuple) or any(
+                type(t) not in (int, Fraction) or t < 0 for t in self.marked_times):
+            raise ValueError("--at 需要非负的精确原片时间")
         for name, low, high in (("samples", 1, 64), ("max_model_requests", 0, 1024),
                                 ("max_images_per_request", 1, 8), ("max_request_input_bytes", 1, 64_000_000),
                                 ("max_repair_retries", 0, 1), ("max_candidates", 14, 256),
@@ -85,6 +90,19 @@ class AnalysisConfig:
                 raise ValueError(f"{name} must be finite and positive")
         if not math.isfinite(self.temperature) or not 0 <= self.temperature <= 2:
             raise ValueError("temperature must be finite and in 0..2")
+
+    def sampling_for(self, source: MediaSource) -> tuple[SamplingPlan, SamplingPlan, tuple[Fraction, ...]]:
+        """Choose display frames within the existing request/repair budget."""
+        from vibecut.analysis.views import default_view_set
+
+        views = tuple(replace(v, width=self.image_width, height=self.image_height) for v in default_view_set())
+        batches = (len(views) + self.max_images_per_request - 1) // self.max_images_per_request
+        # Reserve selection and one repair. A fully cached sample may also be used at zero budget.
+        count = min(self.samples, max(1, (self.max_model_requests - 2) // batches))
+        fps = source.video.fps
+        layout = plan_sampling(_source_duration_s(source), samples=count, views=views, verified_fps=fps)
+        selected, marked = include_marked_times(layout, self.marked_times, verified_fps=fps)
+        return layout, selected, marked
 
     def budget_json(self) -> dict:
         return {
@@ -170,6 +188,8 @@ def analyze(
 
     try:
         validate_endpoint(config.endpoint)
+        if sampling_plan is not None and config.marked_times:
+            raise AnalysisError("--at 不能与实验采样混用", stage="validation", code="invalid-marks")
         # Use the unchanged model decisions for local allocation. Leave
         # explicit sampling experiments unchanged unless requested.
         try:
@@ -222,18 +242,19 @@ def analyze(
                                               expected_frames=source.video.nb_frames, cancel_event=cancel_event,
                                               timeout_s=min(30.0, config.ffmpeg_timeout_s))
 
-        from vibecut.analysis.views import default_view_set
+        marked = ()
         if sampling_plan is None:
-            batches_per_sample = (len(default_view_set()) + config.max_images_per_request - 1) // config.max_images_per_request
-            # Redistribute affordable samples across the whole source, reserving selection + one repair.
-            effective_samples = min(config.samples, max(1, (config.max_model_requests - 2) // batches_per_sample))
-            sampling = plan_sampling(duration, samples=effective_samples, views=tuple(
-                replace(v, width=config.image_width, height=config.image_height) for v in default_view_set()
-            ), verified_fps=asset_timing.fps)
+            try:
+                layout, sampling, marked = config.sampling_for(source)
+            except ValueError as exc:
+                raise AnalysisError(str(exc), stage="validation", code="invalid-sampling") from exc
+            if marked:
+                metering.budget["marked_times"] = [f"{t.numerator}/{t.denominator}" for t in marked]
         else:
             # Experiment A: the explicit plan only chooses observation points; it never
             # bypasses the asset / probe / source-content checks performed above.
             sampling = _validate_explicit_plan(sampling_plan, duration=duration, fps=asset_timing.fps, config=config)
+            layout = sampling
             metering.budget["sampling_plan"] = "explicit"
             metering.budget["feature_binning"] = sampling.feature_binning
             metering.budget["observation_views"] = [view.to_json() for view in sampling.views]
@@ -250,8 +271,8 @@ def analyze(
         candidates = discover_candidates(
             features, sampling, source_id=source.source_id, max_candidates=config.max_candidates,
         )
-        if sampling_plan is not None:
-            # Experiment A only: candidate windows are closed onto the verified displayed-frame
+        if sampling_plan is not None or marked:
+            # Close non-default windows onto the verified displayed-frame
             # grid (ceil of both edges), which keeps exactly the same on-grid samples inside
             # [start, end) while making the window edges real frame boundaries.
             candidates = _align_candidates_to_frames(candidates, asset_timing.fps, sampling.duration_s)
@@ -279,6 +300,7 @@ def analyze(
         with _StageTimer(metering, "observe"):
             observations, partial_reason = _observe(
                 source, asset, tools, cache, client, config, sampling, metering, cancel_event, observations, asset_timing,
+                layout=layout, marked=marked,
             )
 
         subjects = {}
@@ -418,7 +440,7 @@ def _validate_explicit_plan(plan, *, duration: Fraction, fps: Fraction, config: 
 
 
 def _align_candidates_to_frames(candidates, fps: Fraction, duration: Fraction):
-    """Snap [start, end) windows up to displayed-frame edges (explicit plan path only)."""
+    """Snap [start, end) windows up to displayed-frame edges (explicit or marked sampling)."""
     fps = Fraction(fps)
     out = []
     for c in candidates:
@@ -471,26 +493,31 @@ def _cheap_features(source, asset, tools, cache, sampling, config, cancel_event,
     return features
 
 
-def _observe(source, asset, tools, cache, client, config, sampling, metering, cancel_event, observations, asset_timing):
+def _observe(source, asset, tools, cache, client, config, sampling, metering, cancel_event, observations, asset_timing,
+             *, layout=None, marked=()):
     """Per-sample batches of perspective JPEGs; cached per batch (prompt-free)."""
     from vibecut.analysis.extract import extract_perspective_batch
     from vibecut.analysis.errors import ValidationFailureError
     from vibecut.analysis.validate import observations_for_batch
 
-    image_sampling = sampling.identity()
+    # Unchanged images keep their uniform IDs. Exact times, camera IDs
+    # and slots are bound in the batch below, including inserted frames.
+    image_sampling = (layout or sampling).identity()
     image_sampling.pop("feature_binning", None)  # the JPEGs depend only on the sampling geometry and time
     hits = misses = 0
     partial_reason: Optional[str] = None
     try:
         # All batches in this stage use the same tools. Re-probe on the next job.
         build = _tool_identity(tools, config, cancel_event)
-        for sample_idx, t in enumerate(sampling.times):
+        slots = (observation_slots(sampling, layout, marked, verified_fps=asset_timing.fps)
+                 if marked else ((t, f"s{i:02d}") for i, t in enumerate(sampling.times)))
+        for t, slot in slots:
             views = sampling.views
             for chunk_start in range(0, len(views), config.max_images_per_request):
                 if cancel_event.is_set():
                     raise ModelCancelledError("cancelled between observation batches")
                 chunk = views[chunk_start:chunk_start + config.max_images_per_request]
-                img_metas = [(f"s{sample_idx:02d}.{v.view_id}", t, v) for v in chunk]
+                img_metas = [(f"{slot}.{v.view_id}", t, v) for v in chunk]
                 batch = [{"img_id": iid, "time_rel": f"{t.numerator}/{t.denominator}", "view_id": v.view_id}
                          for iid, _tt, v in img_metas]
                 key = cachekeys.observation_key(
@@ -529,6 +556,10 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                     "observations": [o.to_json() for o in obs],
                 })
     finally:
+        if marked:
+            # Waiting for a marked batch first must not change the chronological
+            # order of saved observations or the selection request.
+            observations.sort(key=lambda o: o.time_rel)
         # counters survive cancellation/failure: confirmed batches stay
         # observable in the metering report (AC5/AC7)
         metering.cache["observation_batches_hit"] = hits

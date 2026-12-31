@@ -25,7 +25,7 @@ def test_final_source_read_error_discards_unverified_plan(tmp_path, monkeypatch)
     monkeypatch.setattr(probe, "content_fingerprint", fingerprint)
     monkeypatch.setattr(service, "_cheap_features", lambda *args: ())
     monkeypatch.setattr(service.ModelClient, "probe", lambda *args, **kwargs: {"id": "fixture"})
-    monkeypatch.setattr(service, "_observe", lambda *args: ([], None))
+    monkeypatch.setattr(service, "_observe", lambda *args, layout, marked: ([], None))
 
     def select(*args, subject_images):
         assert not subject_images
