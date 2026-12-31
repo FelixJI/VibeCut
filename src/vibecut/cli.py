@@ -58,6 +58,8 @@ def _analysis_arguments(parser: argparse.ArgumentParser) -> None:
     focus.add_argument("--focus", required=True, help="用中文描述要保留和排除的内容，可包含目标时长")
     focus.add_argument("--projection", choices=["equirect"], default=None,
                        help="确认是等距柱状全景时使用。缺少投影元数据时必填")
+    focus.add_argument("--coverage", choices=("auto", "focus", "thirds", *map(str, range(2, 9))), default="auto",
+                       help="按已选证据覆盖时段。auto 识别明确要求，focus 常规选片，thirds 首中尾，2 到 8 指定不同时刻数")
     focus.add_argument("--person-priority", action="store_true", help="人物优先")
     focus.add_argument("--scenery-priority", action="store_true", help="风景优先")
     focus.add_argument("--target-duration", type=_parse_time, default=None, metavar="SEC",
@@ -1145,7 +1147,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         try:
             clock = source.video.fps if autocut and args.source_fps else project.fps
             result = analyze(source, asset, tools, cache, config, focus, cancel_event=cancel_event,
-                             project_fps=clock)
+                             project_fps=clock, coverage=args.coverage)
         except KeyboardInterrupt:
             cancel_event.set()
             print("cancelled", file=sys.stderr)
@@ -1288,6 +1290,9 @@ def _print_analysis_summary(result) -> None:
     if plan is not None:
         print(f"选片状态: {plan.status}  片段 {len(plan.segments)} 段  "
               f"总时长 {float(plan.total_duration_s):.1f}s / 目标 {float(plan.target_duration_s):.1f}s")
+        for note in result.diagnostics:
+            if note.get("stage") == "coverage":
+                print(f"  {note['message']}")
         if plan.shortfall_reason:
             print(f"  说明: {plan.shortfall_reason}")
         for s in plan.segments:
