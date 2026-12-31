@@ -272,11 +272,15 @@ def analyze(
         if focus.priority == "person":
             candidates = person_candidates(candidates, observations, max_candidates=config.max_candidates)
         elif sampling_plan is None:
-            base_count = len(candidates)
+            original_ids = {c.candidate_id for c in candidates}
             candidates = observed_candidates(candidates, observations, sampling,
                                              verified_fps=asset_timing.fps, max_candidates=config.max_candidates,
-                                             min_take_s=selection_params.min_take_s)
-            if len(candidates) > base_count:
+                                             min_take_s=selection_params.min_take_s, focus=focus,
+                                             project_fps=project_fps, max_segment_s=selection_params.max_segment_s)
+            # Replacing a duplicate changes the pictures, even at a full
+            # budget. Only the new windows need local edge verification.
+            added = tuple(c for c in candidates if c.candidate_id not in original_ids)
+            if added:
                 from vibecut.analysis.edges import refine_edges, signal_reader
 
                 with _StageTimer(metering, "shot-edges"):
@@ -285,8 +289,9 @@ def analyze(
                         metering, cancel_event, time.monotonic() + config.ffmpeg_timeout_s,
                         pending=pending_source_checks, inputs=edge_inputs,
                     )
-                    candidates = candidates[:base_count] + refine_edges(
-                        candidates[base_count:], observations, sampling, asset_timing.fps, selection_params.min_take_s,
+                    retained = tuple(c for c in candidates if c.candidate_id in original_ids)
+                    candidates = retained + refine_edges(
+                        added, observations, sampling, asset_timing.fps, selection_params.min_take_s,
                         read, project_fps=project_fps,
                     )
 
