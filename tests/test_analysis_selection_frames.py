@@ -373,3 +373,31 @@ def test_capped_evidence_keeps_its_original_order_with_a_later_primary_picture()
     assert timed.evidence == original.evidence
     assert [e.img_id for e in timed.evidence] == ["image0", "image1", "image2", "image4"]
     assert timed.anchor_img_id == "image4"
+
+
+@pytest.mark.parametrize("fps,visible", [(F(30), 3), (F(30000, 1001), 2)])
+@pytest.mark.parametrize("partial", [(0,), (0, 1)])
+def test_retiming_can_start_on_the_first_clean_picture_after_a_partial(fps, visible, partial):
+    rate = F(10, 3)
+    samples = plan_sampling(5 / rate, samples=12, verified_fps=rate)
+    windows = discover_candidates((), samples, source_id="s")
+    window = next(c for c in windows if c.view_id == "eq-30")
+    observations = tuple(
+        Observation(f"s{i:02d}.eq-30", t, "eq-30", ("person",), "group", "good", "static",
+                    "partial" if i in partial else "primary")
+        for i, t in enumerate(samples.times)
+    )
+    t = samples.times[-1]
+    plan = build_selection_plan(
+        windows, (decision(window, t, image="s04.eq-30"),), parse_focus("人物优先，剪出1秒"),
+        samples.duration_s, observations=observations, verified_fps=rate, project_fps=fps,
+    )
+    # A clean cut may start before the original 7/20, but must not
+    # include a partial picture at the exact start of the cut.
+    if 1 in partial:
+        assert not plan.segments
+        return
+    shot, = plan.segments
+    assert (shot.cut_in_rel, shot.cut_out_rel) == (F(3, 10), F(13, 10))
+    left, right = _whole_frames(shot.cut_in_rel, shot.cut_out_rel, fps, [t], make_source(fps=rate))
+    assert sum(left + i / fps >= t for i in range(int((right - left) * fps))) == visible

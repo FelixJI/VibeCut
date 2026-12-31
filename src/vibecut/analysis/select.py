@@ -46,11 +46,11 @@ def _clip_window(center: Fraction, length: Fraction, duration: Fraction) -> tupl
 
 def _keep_picture(
     start: Fraction, end: Fraction, left: Fraction, right: Fraction, t: Fraction,
-    rate: Fraction, fps: Fraction, minimum: Fraction,
+    rate: Fraction, fps: Fraction, minimum: Fraction, *, after: Fraction | None = None,
 ) -> tuple[Fraction, Fraction, tuple[Fraction, Fraction]] | None:
     """Return the take and its playable window on one output clock."""
     window = fit_frame_window(start, end, fps, [t], rate)
-    if window is not None:
+    if window is not None and (after is None or start > after):
         return start, end, window
 
     length = end - start
@@ -71,7 +71,7 @@ def _keep_picture(
     def find_take(starts):
         best = None
         for begin in dict.fromkeys(starts):
-            if not left <= begin <= t:
+            if not left <= begin <= t or (after is not None and begin <= after):
                 continue
             stop = min(begin + length, right)
             if stop <= t or stop - begin < minimum:
@@ -217,23 +217,23 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
                 left, right = lo, hi
                 a, b = _clip_window(t - lo, take, hi - lo)
                 start, end = lo + a, lo + b
+                after = None
                 if focus.priority == "person":
-                    # Moving a cut can bring a partial picture back inside.
-                    # Bound all later adjustments, preserving an already
-                    # clean start even if it is before the midpoint.
-                    for o in observations:
-                        if (o.view_id == anchor.view_id and o.person_framing == "partial"
-                                and left <= o.time_rel < right):
-                            if o.time_rel < t:
-                                midpoint = (o.time_rel + t) / 2
-                                if o.time_rel < start:
-                                    midpoint = min(start, midpoint)
-                                left = max(left, midpoint)
-                            else:
-                                right = min(right, o.time_rel)
+                    # A partial picture at the end is excluded by a half-open
+                    # take. At the start it must be strictly before the take.
+                    partials = [o.time_rel for o in observations if o.view_id == anchor.view_id
+                                and o.person_framing == "partial" and left <= o.time_rel < right]
+                    after = max((p for p in partials if p < t), default=None)
+                    right = min((p for p in partials if p >= t), default=right)
                     if t >= right:
                         continue
-                    if start < left or end > right:
+                    # Keep the original midpoint policy for trimming a partial
+                    # picture. For a clean proposal, any earlier adjustment
+                    # strictly after the preceding partial is still eligible.
+                    if (after is not None and start <= after) or end > right:
+                        if after is not None:
+                            midpoint = (after + t) / 2
+                            left = min(start, midpoint) if after < start else midpoint
                         a, b = _clip_window(t - left, take, right - left)
                         start, end = left + a, left + b
                 minimum = min(params.min_take_s, duration_s)
@@ -241,7 +241,8 @@ def _build_plan(candidates, selections, focus, duration_s, params, direction_of,
                     continue
                 window = None
                 if verified_fps is not None:
-                    adjusted = _keep_picture(start, end, left, right, t, verified_fps, output_fps, minimum)
+                    adjusted = _keep_picture(start, end, left, right, t, verified_fps, output_fps,
+                                             minimum, after=after)
                     if adjusted is None:
                         frame_limited = True
                         continue
