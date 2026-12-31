@@ -17,6 +17,27 @@ from vibecut.core.contracts import CONTRACT_VERSION, NormalizedAsset, TimeMap
 from vibecut.core.project import PROJECT_FILENAME, Project, ProjectError, StaleRevisionError
 
 
+def _analysis_check(lm, tmp_path, root, src):
+    analyze = ("analyze", root, src, "--projection", "equirect", "--endpoint", lm.base_url,
+               "--samples", "2", "--focus", "风景优先，剪出4秒")
+
+    def check(name, calls):
+        output = tmp_path / name
+        before = len(lm.chat_calls)
+        if calls:
+            fill_observe_script(lm, 2)
+            recommend(lm)
+        assert run(*analyze, "--out", output) == 0
+        report = json.loads(output.read_bytes())
+        assert len(lm.chat_calls) - before == calls
+        cache = report["metering"]["cache"]
+        assert cache["observation_batches_hit"] == (0 if calls else 4)
+        assert cache["cheap_features"] == cache["selection"] == ("miss" if calls else "hit")
+        return report
+
+    return analyze, check
+
+
 @requires_ffmpeg
 def test_rebuild_replaces_only_the_registered_proxy_and_its_cached_observations(
         lm, tools, tmp_path, monkeypatch, capsys):
@@ -30,21 +51,7 @@ def test_rebuild_replaces_only_the_registered_proxy_and_its_cached_observations(
     before = Project.load(project)
     old, = before.assets
     key = old.source_id
-    analyze = ("analyze", root, src, "--projection", "equirect", "--endpoint", lm.base_url,
-               "--samples", "2", "--focus", "风景优先，剪出4秒")
-
-    def check(name, calls):
-        output = tmp_path / name
-        requests = len(lm.chat_calls)
-        if calls:
-            fill_observe_script(lm, 2)
-            recommend(lm)
-        assert run(*analyze, "--out", output) == 0
-        report = json.loads(output.read_bytes())
-        assert len(lm.chat_calls) == requests + calls
-        assert report["metering"]["cache"]["observation_batches_hit"] == (0 if calls else 4)
-        return report
-
+    analyze, check = _analysis_check(lm, tmp_path, root, src)
     cold = check("old.json", 5)
     original = (tmp_path / "old.json").read_bytes()
     proxy = Path(old.path)
@@ -66,6 +73,42 @@ def test_rebuild_replaces_only_the_registered_proxy_and_its_cached_observations(
     assert check("hot.json", 0)["observations"] == fresh["observations"]
     assert proxy.read_bytes() == b"damaged test payload"
     assert (tmp_path / "old.json").read_bytes() == original
+
+
+@requires_ffmpeg
+def test_recreating_implicit_proxy_without_manifest_does_not_reuse_old_images(
+        lm, tools, tmp_path, monkeypatch):
+    from vibecut.core.cache import Cache
+    from vibecut.media.proxy import ensure_proxy
+
+    monkeypatch.setattr(cli, "_resolve_tools", lambda: tools)
+    src = make_marker_equirect(tools, tmp_path / "left.mp4", yaw_deg=-90, pitch_deg=0, span_deg=9, frames=120)
+    root = tmp_path / "project"
+    assert run("init", root, "--fps", "30") == 0
+    register = ("add-source", root, src, "--projection", "equirect")
+    assert run(*register) == 0
+    project = root / PROJECT_FILENAME
+    source, = Project.load(project).sources.values()
+    implicit = ensure_proxy(source, tools, Cache(root / ".vibecut-cache"))
+    prior = Path(implicit.path)
+    wrong = make_marker_equirect(tools, tmp_path / "right.mp4", yaw_deg=90, pitch_deg=0, span_deg=9,
+                                 width=960, height=480, frames=120)
+    prior.write_bytes(wrong.read_bytes())
+
+    # Return the same labels twice. Even identical descriptions must not
+    # make the new publication inherit the old selection.
+    _, check = _analysis_check(lm, tmp_path, root, src)
+    check("before.json", 5)
+    assert not Project.load(project).assets
+    original = (tmp_path / "before.json").read_bytes()
+    prior.with_name(prior.name.split(".", 1)[0] + ".json").rename(tmp_path / "lost.json")
+    assert run(*register, "--make-proxy") == 0
+    current, = Project.load(project).assets
+    assert replace(current, path=implicit.path) == implicit and current.path != implicit.path
+    fresh = check("fresh.json", 5)
+    assert check("hot.json", 0)["observations"] == fresh["observations"]
+    assert (tmp_path / "before.json").read_bytes() == original
+    assert prior.read_bytes() == wrong.read_bytes()
 
 
 @requires_ffmpeg

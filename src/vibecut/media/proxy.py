@@ -223,7 +223,7 @@ def ensure_proxy(
             meta={"kind": "proxy", "source_id": source.source_id,
                   "width": width, "height": height, "color": ColorContract("bt709", "bt709", "bt709", "tv", 8).to_json()},
             payload_writer=lambda target: copy_file_checked(tmp, target, remaining),
-            validator=validate,
+            validator=validate, versioned_payload=True,
         )
         return asset(payload)
     finally:

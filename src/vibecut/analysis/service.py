@@ -528,7 +528,7 @@ def _tool_identity(tools, config, cancel_event) -> str:
 
 def _cheap_features(source, asset, tools, cache, sampling, config, cancel_event, metering):
     key = cachekeys.cheap_features_key(
-        source_fingerprint=source.content_fingerprint, asset_id=asset.asset_id,
+        source_fingerprint=source.content_fingerprint, asset_id=cachekeys.visual_asset_id(asset),
         tool_identity=_tool_identity(tools, config, cancel_event),
         sampling_identity=sampling.identity(),
     )
@@ -580,7 +580,7 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                 batch = [{"img_id": iid, "time_rel": f"{t.numerator}/{t.denominator}", "view_id": v.view_id}
                          for iid, _tt, v in img_metas]
                 key = cachekeys.observation_key(
-                    source_fingerprint=source.content_fingerprint, asset_id=asset.asset_id,
+                    source_fingerprint=source.content_fingerprint, asset_id=cachekeys.visual_asset_id(asset),
                     tool_identity=build, sampling_identity=image_sampling,
                     model_id=client.model_id or "", batch=batch,
                     inference_parameters={"temperature": config.temperature, "max_tokens": client.max_tokens,
@@ -699,7 +699,7 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
     if len(times) >= 2:
         request_focus["compare_subject_times"] = "v1"
     key = cachekeys.selection_key(
-        source_fingerprint=source.content_fingerprint, asset_id=asset.asset_id,
+        source_fingerprint=source.content_fingerprint, asset_id=cachekeys.visual_asset_id(asset),
         model_id=client.model_id or "", focus_json=request_focus,
         candidates=[c.to_json() for c in candidates],
         observations=[o.to_json() for o in observations],
