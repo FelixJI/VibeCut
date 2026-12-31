@@ -10,11 +10,12 @@ from contextlib import closing
 from pathlib import Path
 
 from vibecut.core.cache import Cache
+from vibecut.core.contracts import NormalizedAsset
 from vibecut.core.project import Project, ProjectError
 
 
-def _proxy(project, source_id):
-    entries = [item for item in project.assets if item.source_id == source_id and item.kind == "proxy"]
+def _proxy(assets, source_id):
+    entries = [item for item in assets if item.source_id == source_id and item.kind == "proxy"]
     if len(entries) > 1:
         raise ProjectError("此原片登记了多份代理，请核对工程备份")
     return entries[0] if entries else None
@@ -24,10 +25,10 @@ def _plain_folder(path):
     return path.is_dir() and not path.is_symlink() and not path.is_junction()
 
 
-def source_cache(project: Project, source_id: str) -> Cache:
+def proxy_inputs(project: Project, source_id: str) -> tuple[Cache, NormalizedAsset | None]:
     """Follow the committed proxy, never a directory found by scanning."""
     base = project.path.absolute().parent / ".vibecut-cache"
-    proxy = _proxy(project, source_id)
+    proxy = _proxy(project.media_assets(), source_id)
     if proxy is not None:
         folder = Path(proxy.path).parent
         if folder.name.startswith("rebuilt-"):
@@ -35,8 +36,8 @@ def source_cache(project: Project, source_id: str) -> Cache:
                     or not _plain_folder(base) or not _plain_folder(folder)
                     or not folder.parent.samefile(base)):
                 raise ProjectError(f"代理恢复目录不可用，请核对工程位置后使用 rebuild-proxy PROJECT {source_id}")
-            return Cache(folder)
-    return Cache(base)
+            return Cache(folder), proxy
+    return Cache(base), proxy
 
 
 def _discard(root, identity, owned):
@@ -70,7 +71,7 @@ def rebuild_proxy(project: Project, source_id: str, tools, *, timeout_s, cancel_
         source = project.sources.get(source_id)
         if source is None:
             raise ValueError("请指定已登记原片的完整编号")
-        old = _proxy(project, source_id)
+        old = _proxy(project.assets, source_id)
         remaining()
         try:
             inputs.rewind(source.path)

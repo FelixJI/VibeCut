@@ -104,6 +104,7 @@ def ensure_proxy(
     height: int = PROXY_HEIGHT,
     timeout_s: float = 300.0,
     cancel_event: Optional[threading.Event] = None,
+    registered: NormalizedAsset | None = None,
 ) -> NormalizedAsset:
     """Create (or reuse) the cached normalised proxy for a source."""
     from vibecut.render.static import ArtifactProcessError, ExportError, SourceChangedError
@@ -177,10 +178,23 @@ def ensure_proxy(
     except FFmpegMissingError as exc:
         raise ExportError(f"proxy tools unavailable: {exc}") from exc
     key = _proxy_key(source, identity, width, height)
-    hit = cache.get(key)
-    if hit is not None and hit[1] is not None:
-        validate(hit[1])
-        return asset(hit[1])
+    # A published proxy and its observations share a cache generation.
+    # Never silently regenerate a missing payload over those observations.
+    if registered is not None:
+        target = Path(registered.path)
+    else:
+        try:
+            target = cache.published_payload(key)
+        except CacheError as exc:
+            raise ArtifactValidationError("已有代理制作记录或对应文件不可用") from exc
+    if target is not None:
+        expected = asset(target)
+        if ((registered is not None and registered != expected)
+                or target.parent != cache.root or not target.name.startswith(key + ".")
+                or registered_proxy_size(target, expected) != (width, height)):
+            raise ArtifactValidationError("已登记代理与原片、制作记录或当前工具不符")
+        validate(target)
+        return expected
 
     cache.root.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f"{key}.tmp-", suffix=".mp4", dir=cache.root)

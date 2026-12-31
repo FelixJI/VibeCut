@@ -68,6 +68,89 @@ def test_rebuild_replaces_only_the_registered_proxy_and_its_cached_observations(
     assert (tmp_path / "old.json").read_bytes() == original
 
 
+@requires_ffmpeg
+def test_missing_registered_proxy_cannot_be_replaced_by_registration_or_tracking(
+        tools, tmp_path, monkeypatch, capsys):
+    from vibecut.analysis.views import ViewSpec
+
+    monkeypatch.setattr(cli, "_resolve_tools", lambda: tools)
+    src = make_marker_equirect(tools, tmp_path / "原片.mp4", yaw_deg=-90, pitch_deg=0, span_deg=9, frames=60)
+    root = tmp_path / "工程"
+    assert run("init", root, "--fps", "30") == 0
+    register = ("add-source", root, src, "--projection", "equirect", "--make-proxy")
+    assert run(*register) == 0
+    project = root / PROJECT_FILENAME
+    asset, = Project.load(project).assets
+    proxy = Path(asset.path)
+    receipt = proxy.with_name(proxy.name.split(".", 1)[0] + ".json")
+    seed = tmp_path / "seed.json"
+    seed.write_text(json.dumps({
+        "start": "0", "end": "2", "bbox": [.40, .30, .20, .4],
+        "view": ViewSpec("left", -90, 0, h_fov_deg=80).to_json(),
+    }), encoding="utf-8")
+    out = tmp_path / "track.json"
+    track = ("track-subject", root, asset.source_id, seed, out, "--aspect", "16:9", "--no-audio")
+    for missing, implicit in ((proxy, False), (receipt, False), (proxy, True)):
+        if implicit:
+            # Analysis can publish a proxy without adding it to the project.
+            prior = Project.load(project)
+            prior.assets.clear()
+            prior.save()
+        before = project.read_bytes()
+        saved = missing.rename(tmp_path / missing.name)
+        cache = {p: p.read_bytes() for p in proxy.parent.iterdir()}
+        for args in (register, track):
+            capsys.readouterr()
+            assert run(*args) == 4
+            assert f"rebuild-proxy PROJECT {asset.source_id}" in capsys.readouterr().err
+            assert project.read_bytes() == before and not out.exists()
+            assert {p: p.read_bytes() for p in proxy.parent.iterdir()} == cache
+        saved.rename(missing)
+    assert run(*track) == 0 and out.exists()
+    assert run(*register) == 0
+    assert Project.load(project).assets == [asset]
+
+
+@requires_ffmpeg
+def test_decoding_a_damaged_later_packet_gives_the_rebuild_command(
+        lm, tools, tmp_path, monkeypatch, capsys):
+    import subprocess
+
+    monkeypatch.setattr(cli, "_resolve_tools", lambda: tools)
+    src = tmp_path / "panorama.mp4"
+    subprocess.run(tools.ffmpeg_argv(
+        "-f", "lavfi", "-i", "testsrc2=size=320x160:rate=30", "-frames:v", "120",
+        "-c:v", "libx264", "-g", "120", "-pix_fmt", "yuv420p",
+        "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709",
+        "-colorspace", "bt709", "-color_range", "tv", str(src),
+    ), check=True, timeout=20)
+    root = tmp_path / "project"
+    assert run("init", root) == 0
+    assert run("add-source", root, src, "--projection", "equirect", "--make-proxy") == 0
+    project = root / PROJECT_FILENAME
+    asset, = Project.load(project).assets
+    proxy = Path(asset.path)
+    packets = subprocess.run(tools.ffprobe_argv(
+        "-show_packets", "-show_entries", "packet=pos,size", "-of", "json", str(proxy),
+    ), capture_output=True, check=True, timeout=15)
+    packet = json.loads(packets.stdout)["packets"][70]
+    start, size = int(packet["pos"]), int(packet["size"])
+    assert size > 16
+    # Keep the packet and slice headers readable. Only decoding reveals the damage.
+    data = bytearray(proxy.read_bytes())
+    data[start + 16:start + size] = bytes(size - 16)
+    proxy.write_bytes(data)
+    before = project.read_bytes()
+    report = tmp_path / "failed.json"
+    capsys.readouterr()
+    assert run("analyze", root, src, "--projection", "equirect", "--samples", "2",
+               "--focus", "风景优先，剪出4秒", "--endpoint", lm.base_url, "--out", report) == 4
+    result = json.loads(report.read_bytes())
+    assert "gray stream extraction" in result["diagnostics"][0]["message"]
+    assert f"rebuild-proxy PROJECT {asset.source_id}" in capsys.readouterr().err
+    assert not lm.chat_calls and project.read_bytes() == before and proxy.read_bytes() == data
+
+
 @pytest.mark.parametrize("failure,expected", [
     ("write", 4), ("cancel", 4), ("invalid", 4), ("disk", 4), ("stale", 5),
     ("foreign", 4), ("after-save", 0), ("uncertain", 5),

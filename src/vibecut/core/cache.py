@@ -139,6 +139,17 @@ class Cache:
             return None  # payload vanished -> treat as absent
         return meta, payload
 
+    def published_payload(self, key: str) -> Optional[Path]:
+        """Distinguish a fresh key from a damaged committed file entry."""
+        try:
+            self._meta_path(key).lstat()
+        except FileNotFoundError:
+            return None
+        hit = self.get(key)
+        if hit is None or hit[1] is None:
+            raise CacheError("published cache record or its payload is missing or invalid")
+        return hit[1]
+
     def put_atomic(
         self,
         key: str,

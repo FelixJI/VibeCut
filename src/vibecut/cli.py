@@ -372,7 +372,7 @@ def _cmd_add_source(args: argparse.Namespace) -> int:
     from vibecut.core.cache import CacheError
     from vibecut.media.probe import ArtifactValidationError, ProbeError
     from vibecut.media.proxy import ensure_proxy
-    from vibecut.media.recovery import source_cache
+    from vibecut.media.recovery import proxy_inputs
     from vibecut.render.static import ExportError, SourceChangedError
 
     tools = _resolve_tools()
@@ -388,9 +388,9 @@ def _cmd_add_source(args: argparse.Namespace) -> int:
         project.add_source(source)
         source = project.sources[source.source_id]
         if args.make_proxy:
-            cache = source_cache(project, source.source_id)
+            cache, proxy = proxy_inputs(project, source.source_id)
             try:
-                asset = ensure_proxy(source, tools, cache)
+                asset = ensure_proxy(source, tools, cache, registered=proxy)
             except SourceChangedError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return EXIT_CONFLICT
@@ -1421,7 +1421,7 @@ def _cmd_analyze(args: argparse.Namespace, progress) -> int:
     from vibecut.analysis.sampling import parse_sample_time
     from vibecut.analysis.service import DEFAULT_MODEL, analyze, prepare_model
     from vibecut.analysis.transport import validate_endpoint
-    from vibecut.media.recovery import source_cache
+    from vibecut.media.recovery import proxy_inputs
 
     if args.model is not None and not args.model.strip():
         raise ValueError("--model 不能为空，请填写模型 ID 或省略此参数")
@@ -1499,10 +1499,7 @@ def _cmd_analyze(args: argparse.Namespace, progress) -> int:
             print(f"工程  {project.path}  分析重点与候选镜头", flush=True)
         else:
             project.check_source_content(source)
-        asset = next((a for a in project.media_assets()
-                      if a.source_id == source.source_id and a.kind == "proxy"), None)
-
-        cache = source_cache(project, source.source_id)
+        cache, asset = proxy_inputs(project, source.source_id)
 
         try:
             clock = source.video.fps if autocut and args.source_fps else project.fps
@@ -1533,9 +1530,11 @@ def _cmd_analyze(args: argparse.Namespace, progress) -> int:
             _print_analysis_summary(result)
         code = _analysis_exit_code(result)
         if (result.status == "failed" and source.source_id in project.sources
-                and "effective_samples" not in result.metering.budget
-                and any(d.get("stage") in ("asset-geometry", "extraction", "io")
-                        and d.get("code") != "timeout" for d in result.diagnostics)):
+                and any(d.get("code") == "asset-decode" or (
+                    "effective_samples" not in result.metering.budget
+                    and d.get("stage") in ("asset-geometry", "extraction", "io")
+                    and d.get("code") not in ("timeout", "cancelled", "incomplete")
+                ) for d in result.diagnostics)):
             _proxy_help(source.source_id)
         if not autocut:
             return code
@@ -1572,7 +1571,7 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
     from vibecut.media.ffmpeg import FFmpegMissingError
     from vibecut.media.probe import ArtifactValidationError, ProbeError
     from vibecut.media.proxy import ensure_proxy
-    from vibecut.media.recovery import source_cache
+    from vibecut.media.recovery import proxy_inputs
     from vibecut.render.static import ExportError
 
     tools = _resolve_tools()
@@ -1603,12 +1602,13 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
             raise ValueError("source ID is absent from the project")
         if ((end - start) * project.fps).denominator != 1:
             raise ValueError("shot duration must contain whole project output frames")
-        cache = source_cache(project, source.source_id)
+        cache, proxy = proxy_inputs(project, source.source_id)
         cancel_event = threading.Event()
         asset = None
         deadline = monotonic() + args.timeout
         try:
-            asset = ensure_proxy(source, tools, cache, timeout_s=args.timeout, cancel_event=cancel_event)
+            asset = ensure_proxy(source, tools, cache, registered=proxy, timeout_s=args.timeout,
+                                 cancel_event=cancel_event)
             declared_asset = seed.get("asset_id")
             if declared_asset is not None and declared_asset != asset.asset_id:
                 raise ValueError("seed belongs to a different normalized asset")
