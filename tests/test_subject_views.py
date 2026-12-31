@@ -158,15 +158,62 @@ def test_excluded_people_and_word_fragments_do_not_force_person_only_selection(t
 
 @pytest.mark.parametrize("text", [
     "不要错过演员", "街头表演", "跳舞的朋友", "不要孩子，只拍舞者", "独舞",
+    "请剪出独舞的片段", "剪出独舞片段", "剪出街舞比赛", "双人舞的片段", "只保留街舞的精彩片段", "保留民族舞的镜头",
 ])
 def test_performers_still_use_person_framing(text):
     assert parse_focus(text).priority == "person"
 
-def test_people_not_named_in_subjects_can_still_contradict_an_exclusion():
+
+@pytest.mark.parametrize("exclude", ["不要有人", "不要有人物", "避开人物", "不要出现人物", "排除行人", "剪去人物"])
+def test_people_not_named_in_subjects_can_still_contradict_an_exclusion(exclude):
     rows = [replace(picture(str(i), "旋转木马"), person_framing=role)
             for i, role in enumerate(("primary", "secondary", "partial", "absent"))]
-    assert set(subject_evidence(parse_focus("只要旋转木马，不要有人"), rows)) == {"3"}
+    assert set(subject_evidence(parse_focus("只要旋转木马，" + exclude), rows)) == {"3"}
     assert set(subject_evidence(parse_focus("只要旋转木马"), rows)) == set("0123")
+
+
+def test_literal_negative_character_in_an_observed_name():
+    rows = [picture("device", "无人机"), picture("operator", "飞手")]
+    assert set(subject_evidence(parse_focus("只要无人机，避开飞手"), rows)) == {"device"}
+
+
+@pytest.mark.parametrize("remove", ["剪去", "剪掉", "裁掉", "裁去", "剪除", "删去"])
+def test_removing_a_named_subject_does_not_nominate_it(remove):
+    rows = [picture("x", "帆船"), picture("y", "灯塔"), picture("z", "帆船", "灯塔")]
+    focus = parse_focus("只要灯塔，" + remove + "帆船")
+    assert not subject_evidence(focus, rows[:1])
+    assert set(subject_evidence(focus, rows)) == {"y"}
+
+
+@pytest.mark.parametrize("prompt, label", [
+    ("只要红色热气球", "气球"),
+    ("只要红色热气球", "热气球"),
+    ("剪出山地自行车片段", "自行车"),
+    ("想看水上飞机", "飞机"),
+    ("保留热气球的画面", "气球"),
+    ("找红色的风筝", "蓝色风筝"),
+])
+def test_missing_compound_or_colour_cannot_be_evidenced_by_a_substring(prompt, label):
+    assert not subject_evidence(parse_focus(prompt), [picture("only", label, scene="蓝色玩具气球")])
+
+
+def test_keep_an_existing_lower_quality_subject_when_another_direction_can_move():
+    plan, rows, base = crowded()
+    rows[0] = replace(rows[0], subjects=("橘色纸鸢",), quality="acceptable")
+    # Both cameras can show the second moment. Only one can move without
+    # giving up the first. The third direction keeps the other sample times.
+    direction = plan.views[2].view_id
+    rows[2:4] = [replace(o, view_id=direction) for o in rows[2:4]]
+    base = (*base[:2], *(replace(c, view_id=direction) for c in base[2:]))
+    rows[5] = replace(rows[4], img_id="z-alt", view_id=rows[1].view_id)
+    result = choose(plan, rows, base)
+    index = {(o.view_id, o.time_rel): o for o in rows}
+    sent = [o for c in result for o in candidate_observations(c, index)]
+    assert {o.img_id for o in sent} >= {"old", "z-alt"}
+    assert {o.time_rel for o in sent} == set(plan.times)
+    assert {c.view_id for c in base} == {c.view_id for c in result}
+    assert len(base) == len(result)
+
 
 def test_compare_only_visible_times_and_separate_cached_requests(tmp_path):
     import threading

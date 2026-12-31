@@ -16,7 +16,7 @@ from vibecut.analysis.plan import Observation
 _FRAGMENT = re.compile(r"局部|远处|疑似|模糊|似乎|裁切|一角|部分|边缘|看不清|顶部|底部|边角|一小块")
 _ABSENT = re.compile(r"未见|没有(?:看到|出现|看见)?|没(?:有)?(?:看到|看见)|看不(?:见|到)|未出现|不在画面|无法看到")
 _NEGATIVE = re.compile(
-    r"不|(?<![特分])别|排除|避开|避免|禁止|忽略|拒绝|除外|以外|之外|除了|剪掉|跳过|移除|剔除|删|略过|没(?:有)?|无|"
+    r"不|(?<![特分])别|排除|避开|避免|禁止|忽略|拒绝|除外|以外|之外|除了|[剪裁删][掉去除]|跳过|移除|剔除|删|略过|没(?:有)?|无|"
     r"去除|舍弃|抛弃|舍去|舍掉|排掉|除去|去掉|过滤|\b(?:no|not|avoid|exclude|without|skip)\b", re.I,
 )
 _POSITIVE = re.compile(
@@ -32,7 +32,7 @@ _SUFFIX = re.compile(r"的?(?:画面|时刻|部分|片段|镜头|为主(?:体)?|
 _REJECT_ACTION = re.compile(
     r"^(?:想看|想要|同时|任何|不要再|不要|不想|避免|拒绝|排除|千万|把|别|不|出现|拍到|拍|看到|看见|有|保留|选|留|要|带有|带)+"
 )
-_BOUNDARY = re.compile(r"不要|不带|不含|没(?:有)?|排除|避开|别拍|不想看|只想看|只保留|只留|只要|改拍|改为|只拍")
+_BOUNDARY = re.compile(r"不要|不带|不含|没(?:有)?|排除|避开|别拍|[剪裁删][去掉除]|不想看|只想看|只保留|只留|只要|改拍|改为|只拍")
 _JOIN = re.compile(r"、|以及|或者|和|与|或")
 _SAME_IMAGE = re.compile(
     r"(?:必须|需要|要|一起)?(?:同框|(?:同时|一起|一同)(?:出现|入镜|在画面[中里])|在?同一(?:个)?画面(?:中|里)?(?:出现)?)"
@@ -166,26 +166,20 @@ def _phrases(text, names):
             items = part if joint is None else joint
             items = re.sub(r"分别(?:给|留|保留)[0-9一二三四五六七八九十两.]+秒$|都可以$", "", items)
             for word in _JOIN.split(items):
-                word = re.sub(r"的?(?:也|都)?(?:不想要|不要(?:出现|一起入镜)?|别留|不看|去掉|剪掉|删掉|排除)$", "", word)
-                after_verb = _NEGATIVE.sub("", _POSITIVE.sub("", word))
+                word = re.sub(r"的?(?:也|都)?(?:不想要|不要(?:出现|一起入镜)?|别留|不看|去掉|[剪裁删][去掉除]|排除)$", "", word)
+                # Strip a removal verb before its shorter positive prefix.
+                # A literal name in an affirmative clause may itself contain 无.
+                after_verb = _POSITIVE.sub("", word if include else _NEGATIVE.sub("", word))
                 noun = _SUFFIX.sub("", _PREFIX.sub("", after_verb)).strip()
                 if word or joint is not None:
                     yield word, noun, include, joint is not None
 
 
-def _matching(word, noun, labels, known):
-    """Respect full compound names and an explicit colour on the requested noun."""
-    if len(noun) >= 2 and noun in known:
-        return {label for label in labels if label == noun or label.endswith("色" + noun)}
-    exact = {name for name in labels if name in word and re.search(
-        r"(?<![a-z0-9色])" + re.escape(name) + r"(?![a-z0-9])", word,
-    )}
-    found = {name for name in exact if not any(name != other and name in other for other in exact)}
-    if _CHINESE.fullmatch(noun):
-        found.update(label for label in labels if label.endswith("色" + noun))
-    if "色" in noun and noun.partition("色")[2] in known:
-        return {name for name in found if "色" in name and noun.endswith(name)}
-    return found
+def _matching(noun, labels):
+    """A shorter request may omit the colour, not the other way around."""
+    if len(noun) < 2:
+        return set()
+    return {label for label in labels if label == noun or label.endswith("色" + noun)}
 
 
 def _excluded(word, noun, names):
@@ -210,14 +204,18 @@ def _excluded(word, noun, names):
 def _requested(text: str, names: set[str], labels: set[str]):
     known = names | {noun for name in names if len(noun := name.partition("色")[2]) >= 2}
     wanted, avoid, required = set(), set(), []
+    avoid_people = False
     for word, noun, include, joint in _phrases(text, names):
         # A location qualifies a subject, unless the entire expression is
         # already a known name. Never nominate the background in its place.
         place = _PLACE.match(noun)
-        if place and noun not in known and "色" not in noun[:place.start(1)]:
+        if (place and noun not in known and "色" not in noun[:place.start(1)]
+                and (place.start(1) >= 3 or "色" in place.group(1))):
             word = noun = place.group(1)
-        found = _matching(word, noun, labels, known)
+        found = _matching(noun, labels)
         if not include:
+            if _REJECT_ACTION.sub("", noun) in {"人", "人物", "人群", "行人", "人们", "路人"}:
+                avoid_people = True
             avoid.update(found)
             avoid.update(_excluded(word, noun, names))
         else:
@@ -227,26 +225,26 @@ def _requested(text: str, names: set[str], labels: set[str]):
     if required:
         # Overlapping or unknown names do not establish two distinct subjects.
         if len(required) < 2 or not all(required) or any(a & b for i, a in enumerate(required) for b in required[:i]):
-            return set(), avoid, []
+            return set(), avoid, [], avoid_people
         wanted = set.union(*required)
-    return wanted - avoid, avoid, required
+    return wanted - avoid, avoid, required, avoid_people
 
 
-def subject_evidence(focus: FocusSpec, observations: list[Observation] | tuple[Observation, ...]) -> dict[str, set[str]]:
-    """Index the best tied, positively supported pictures by their exact image ID."""
+def subject_evidence(
+    focus: FocusSpec, observations: list[Observation] | tuple[Observation, ...], *, best_only: bool = True,
+) -> dict[str, set[str]]:
+    """Index supported pictures by image ID. Only the best ties get new slots."""
     if not observations or focus.priority == "person":
         return {}
     pictures = {o.img_id: _labels(o) for o in observations}
     all_names = set().union(*(p.all_names for p in pictures.values()))
     clear = set().union(*(p.clear for p in pictures.values()))
-    wanted, avoid, required = _requested(focus.text, all_names, clear)
+    wanted, avoid, required, avoid_people = _requested(focus.text, all_names, clear)
     if not wanted:
         return {}
 
     # A framing classification can contradict an exclusion even when the
     # observer did not name the passer-by in the list of subjects.
-    avoid_people = any(term in ("人", "人物", "有人", "人群", "行人", "出现人物", "出现人")
-                       for term in focus.exclude_terms)
     best, evidence = {}, {}
     for grade in ("good", "acceptable", "poor"):
         for o in observations:
@@ -258,6 +256,6 @@ def subject_evidence(focus: FocusSpec, observations: list[Observation] | tuple[O
             if not all(group & labels.clear for group in required):
                 continue
             for term in wanted & labels.clear:
-                if best.setdefault(term, grade) == grade:
+                if not best_only or best.setdefault(term, grade) == grade:
                     evidence.setdefault(o.img_id, set()).add(term)
     return evidence

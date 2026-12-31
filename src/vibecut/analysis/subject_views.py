@@ -10,6 +10,7 @@ from vibecut.analysis.candidates import candidate_observations
 from vibecut.analysis.focus import FocusSpec
 from vibecut.analysis.plan import CandidateWindow, Observation
 from vibecut.analysis.sampling import SamplingPlan
+from vibecut.analysis.subjects import subject_evidence
 
 
 def _window(plan: SamplingPlan, time: Fraction, fps: Fraction) -> tuple[Fraction, Fraction]:
@@ -103,6 +104,9 @@ def subject_candidates(
             return candidates
         protected.add(keeper)
 
+    # Protect an already offered match even when a higher quality picture
+    # exists at another time. Only the best images compete for new slots.
+    supported = subject_evidence(focus, observations, best_only=False)
     options = (o for o in observations if o.img_id in evidence and o.time_rel in plan.times)
     pending = {o.img_id: o for o in sorted(options, key=lambda o: (o.time_rel, o.img_id))}
     result = list(candidates)
@@ -135,7 +139,7 @@ def subject_candidates(
             if candidate_observations(window, index) != [chosen]:
                 continue
             if len(result) == max_candidates:
-                spare = _replacement(chosen, candidates, result, protected, shown, counts, evidence)
+                spare = _replacement(chosen, candidates, result, protected, shown, counts, supported)
                 if spare is None:
                     continue
                 result.remove(spare)
