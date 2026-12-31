@@ -1120,6 +1120,43 @@ def _check_local_model(args):
     return EXIT_OK if report["ok"] else EXIT_RENDER
 
 
+def _pipe_write_size(fd):
+    """Keep each nonblocking request within a single pipe buffer."""
+    import os
+
+    if os.name != "nt":
+        import select
+        return select.PIPE_BUF
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    info = ctypes.WinDLL("kernel32", use_last_error=True).GetNamedPipeInfo
+    info.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.DWORD),) * 4
+    info.restype = wintypes.BOOL
+    flags, outgoing, incoming = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+    if not info(msvcrt.get_osfhandle(fd), ctypes.byref(flags), ctypes.byref(outgoing),
+                ctypes.byref(incoming), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    # PIPE_SERVER_END writes outbound, the client end writes inbound.
+    return outgoing.value if flags.value & 1 else incoming.value
+
+
+def _pipe_parts(text, encoding, limit):
+    # A pending short read can consume just the prefix of an oversized
+    # Windows write. Split at character boundaries before submitting it.
+    data = text.encode(encoding, errors="backslashreplace")
+    if len(data) <= limit:
+        yield data
+    elif len(text) < 2:
+        raise ValueError("pipe too small for one character")
+    else:
+        middle = len(text) // 2
+        yield from _pipe_parts(text[:middle], encoding, limit)
+        yield from _pipe_parts(text[middle:], encoding, limit)
+
+
 class _AnalysisProgress:
     _stages = {
         "asset": "准备全景代理",
@@ -1163,6 +1200,7 @@ class _AnalysisProgress:
                 fd = self.stream.fileno()
                 if stat.S_ISFIFO(os.fstat(fd).st_mode):
                     self.pipe = fd
+                    self.write_size = _pipe_write_size(fd)
                     if os.get_blocking(fd):
                         # A 2>&1 redirection shares the blocking flag. Check
                         # the actual transition: distinct Windows pipes can
@@ -1198,8 +1236,7 @@ class _AnalysisProgress:
 
         if not self.disabled:
             try:
-                data = text.replace("\n", os.linesep).encode(self.stream.encoding or "utf-8", errors="backslashreplace")
-                self._write_pipe(data)
+                self._write_pipe(text.replace("\n", os.linesep))
             except (OSError, ValueError):
                 self.disabled = True
         return len(text)
@@ -1207,7 +1244,7 @@ class _AnalysisProgress:
     def flush(self):
         pass  # Direct writes are unbuffered.
 
-    def _write_pipe(self, data):
+    def _write_pipe(self, text):
         import os
 
         if self.merged:
@@ -1218,17 +1255,25 @@ class _AnalysisProgress:
             except OSError:
                 return  # Windows can refuse a switch with unread writes.
         try:
-            if os.name == "nt":
-                # On a full Windows pipe os.write retries with successively
-                # smaller byte prefixes, which can split a multibyte character.
-                # Submit the line once, dropping it if the pipe has no room.
-                import _winapi
-                import msvcrt
-                written, _ = _winapi.WriteFile(msvcrt.get_osfhandle(self.pipe), data)
-            else:
-                written = os.write(self.pipe, data)
-            if written != len(data):
-                self.disabled = True
+            retries = 8
+            for data in _pipe_parts(text, self.stream.encoding or "utf-8", self.write_size):
+                if os.name == "nt":
+                    # os.write can retry a shortened byte prefix. Submit a
+                    # complete piece and give an active reader a bounded turn.
+                    import _winapi
+                    import msvcrt
+                    import time
+                    while True:
+                        written, _ = _winapi.WriteFile(msvcrt.get_osfhandle(self.pipe), data)
+                        if written or not retries:
+                            break
+                        retries -= 1
+                        time.sleep(0.001)
+                else:
+                    written = os.write(self.pipe, data)
+                if written != len(data):
+                    self.disabled = True
+                    return
         finally:
             if self.merged:
                 os.set_blocking(self.pipe, True)
@@ -1288,7 +1333,7 @@ class _AnalysisProgress:
                 # 4 KiB pipe. Nonblocking writes also cover smaller or busy pipes.
                 if self.pipe_bytes + len(data) > (2048 if intermediate else 3072):
                     return
-                self._write_pipe(data)
+                self._write_pipe(line + os.linesep)
                 self.pipe_bytes += len(data)
             else:
                 print(line, file=self.stream, flush=True)

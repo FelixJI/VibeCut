@@ -1307,6 +1307,41 @@ with _AnalysisProgress() as notify:
     assert "准备全景代理" in text and text.endswith("\n")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows pipe with a short read pending")
+def test_progress_handles_continuous_short_reads():
+    import _winapi
+    import msvcrt
+    import subprocess
+    import sys
+    import threading
+
+    script = """
+from vibecut.cli import _AnalysisProgress
+
+with _AnalysisProgress() as notify:
+    notify("features", planned=2, samples=2, batches=4, requests=0, limit=32, budget=900, timeout=300)
+    notify("stored", completed=1, hits=0, requests=1)
+    notify.write("error: " + "分析记录已存在" * 16)
+"""
+    read, write = _winapi.CreatePipe(None, 128)
+    with os.fdopen(msvcrt.open_osfhandle(read, os.O_RDONLY | os.O_BINARY), "rb", buffering=0) as reader:
+        with os.fdopen(msvcrt.open_osfhandle(write, os.O_WRONLY | os.O_BINARY), "wb") as writer:
+            parts = []
+
+            def drain():
+                parts.extend(iter(lambda: reader.read(8), b""))
+
+            consumer = threading.Thread(target=drain, daemon=True)
+            consumer.start()
+            subprocess.run([sys.executable, "-c", script], stderr=writer, timeout=10,
+                           env=dict(os.environ, PYTHONIOENCODING="utf-8"), check=True)
+        consumer.join(timeout=5)
+        assert not consumer.is_alive()
+    text = b"".join(parts).decode("utf-8")
+    assert "观察 1/4 批" in text
+    assert text.endswith("error: " + "分析记录已存在" * 16)
+
+
 def test_progress_does_not_make_merged_stdout_nonblocking():
     import subprocess
     import sys
