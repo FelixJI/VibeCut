@@ -174,7 +174,7 @@ def _project_end(shot, times, view_samples, duration, rate, fps):
     return shot
 
 
-def _can_share(shot, t, rate, fps, minimum, limit):
+def _can_share(shot, t, rate, fps, minimum, duration_limit):
     """Can another sample's take stand in for a shot centred on this picture?"""
     if not fps or fps == rate:
         return True
@@ -182,7 +182,7 @@ def _can_share(shot, t, rate, fps, minimum, limit):
     duration = shot.end_rel - left
     # The output phase also depends on a fractional duration between the
     # full and shortest cuts. Use the same centre and bounds as selection.
-    for take in {duration, minimum, min(limit, duration)}:
+    for take in {duration, minimum, min(duration_limit, duration)}:
         a, b = _clip_window(t - left, take, duration)
         if fit_frame_window(left + a, left + b, fps, [t], rate) is None:
             return False
@@ -190,7 +190,7 @@ def _can_share(shot, t, rate, fps, minimum, limit):
 
 
 def _fit_coverage(candidates, options, shown, lookup, weak, free, slots, *,
-                  plan_duration, rate, fps, minimum, limit):
+                  plan_duration, rate, fps, minimum, duration_limit):
     """Fit actual endpoint pictures to vacant or replaceable camera slots."""
     movable = {c.view_id: c for c in weak}
     if not movable and not free:
@@ -223,17 +223,17 @@ def _fit_coverage(candidates, options, shown, lookup, weak, free, slots, *,
             # When a right-aligned trim would shift the first visible
             # frame, keep the start on its sample if both clocks allow it.
             if (len(times) == 2 and start == min(times) and fps and fps != rate
-                    and minimum < limit < shot.end_rel - start
-                    and all(fit_frame_window(start, start + limit, clock, [max(times)], rate)
+                    and minimum < duration_limit < shot.end_rel - start
+                    and all(fit_frame_window(start, start + duration_limit, clock, [max(times)], rate)
                             for clock in (rate, fps))):
-                shot = replace(shot, end_rel=start + limit)
+                shot = replace(shot, end_rel=start + duration_limit)
             if shot in clear:
                 continue
             shown[shot] = times
             # A second endpoint cannot replace its own nomination when
             # only the source clock can display it at this boundary.
             clear[shot] = {at for at in times if camera in wanted.get(at, ()) and (
-                at == t or _can_share(shot, at, rate, fps, minimum, limit)
+                at == t or _can_share(shot, at, rate, fps, minimum, duration_limit)
             )}
             for at in clear[shot]:
                 choices[at].append(shot)
@@ -256,19 +256,19 @@ def _fit_coverage(candidates, options, shown, lookup, weak, free, slots, *,
         # A selection request includes at most two endpoints per shot.
         return len(need) - len(need & paired) // 2
 
-    def fit(need, times, available, vacancies, limit):
+    def fit(need, times, available, vacancies, slot_limit):
         nonlocal remaining
         # Even if every unspent camera keeps its original window, the
         # old and new instants must fit in the total remaining slots.
         if remaining <= 0 or minimum_slots(need | times) > len(available) + vacancies:
             return None
-        state = (need, times, available, vacancies, limit)
+        state = (need, times, available, vacancies, slot_limit)
         if state in tried:
             return None
         lost = times - {t for v in available for t in shown[movable[v]]}
         if not need and not lost:
             return (), set(movable) - available
-        if minimum_slots(need | lost) > limit:
+        if minimum_slots(need | lost) > slot_limit:
             return None
         remaining -= 1
         # Spending the only witness of an old time immediately creates
@@ -284,11 +284,11 @@ def _fit_coverage(candidates, options, shown, lookup, weak, free, slots, *,
             still = need - clear[shot]
             old = times - shown[shot]
             if vacancies:
-                rest = fit(still, old, available, vacancies - 1, limit - 1)
+                rest = fit(still, old, available, vacancies - 1, slot_limit - 1)
                 if rest is not None:
                     return (shot,) + rest[0], rest[1]
             if shot.view_id in available:
-                rest = fit(still, old, available - {shot.view_id}, vacancies, limit - 1)
+                rest = fit(still, old, available - {shot.view_id}, vacancies, slot_limit - 1)
                 if rest is not None:
                     return (shot,) + rest[0], rest[1]
         tried.add(state)
@@ -315,8 +315,8 @@ def _fit_coverage(candidates, options, shown, lookup, weak, free, slots, *,
             continue
         need = frozenset(required | {t})
         # Prefer vacancies and duplicates over changing an old time.
-        for limit in range(minimum_slots(need), free + len(weak) + 1):
-            trial = fit(need, frozenset(original), frozenset(movable), free, limit)
+        for slot_limit in range(minimum_slots(need), free + len(weak) + 1):
+            trial = fit(need, frozenset(original), frozenset(movable), free, slot_limit)
             if trial is not None:
                 assigned, removed = trial
                 required = {at for shot in assigned for at in clear[shot]}
@@ -441,7 +441,7 @@ def observed_candidates(
     additions, retired = _fit_coverage(
         candidates, options, shown, lookup, weak, free, slots,
         plan_duration=plan.duration_s, rate=rate, fps=project_fps, minimum=minimum,
-        limit=min(max_segment_s, target) if max_segment_s is not None else target,
+        duration_limit=min(max_segment_s, target) if max_segment_s is not None else target,
     )
     retired.update(duplicates[:max(0, len(additions) - slots)])
     ids = {c.candidate_id for c in candidates}
