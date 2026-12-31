@@ -63,8 +63,93 @@ _PERSON_TERMS = ("人物", "人们", "有人", "人像", "人物优先", "舞者
 _SCENERY_TERMS = ("风景", "景色", "景", "山水", "山", "天空", "云", "云海", "海", "湖", "日落", "夕阳", "日出", "朝霞",
                   "晚霞", "建筑", "城市", "夜景", "星空", "银河", "雪", "花", "树", "森林", "草原", "海边")
 _ACTION_TERMS = ("运动", "动作", "跳", "跑", "奔跑", "滑", "滑雪", "滑板", "冲浪", "骑行", "驾驶", "飞", "飞行")
-_EXCLUDE_PREFIX = ("不要", "排除", "不含", "别拍", "避免")
+# A following verb cannot disambiguate 尽量别有人 from 辨别有人的画面.
+# Require a clause boundary or an explicit modifier for imperative 别.
+_DONT = r"(?:(?<!\w)|请|千万|一定|务必|尽量|尽可能|最好|还是|可|切记|记得|注意|但|也|都|就|(?:镜头|画面)[中里]?)别"
+# A new camera instruction can follow its subject without punctuation,
+# regardless of the verb that introduced that subject. Keep lexical 别
+# (分别让, 识别拍摄, ...) inside its word.
+_SWITCH = re.compile(r"(?<=\w)(?<![特分识辨甄鉴判])(?=别[让拍])")
+_EXCLUDE_PREFIX = ("不要", "排除", "不含", _DONT + "拍", "避免")
 _INCLUDE_PREFIX = ("包含", "要包括", "需要", "优先拍", "重点拍")
+# A directly excluded person is not a reason to enter person-only selection.
+# Keep the original request in the prompt, including every exclusion.
+_PEOPLE_WORDS = ("人物", "人像", "人们", "有人", "人群", "行人", "路人")
+_PERSON_NAMES = "|".join(sorted(set(_PERSON_TERMS + _PEOPLE_WORDS), key=lambda s: (-len(s), s)))
+_HINT_VERBS = "|".join((*_INCLUDE_PREFIX, "包括"))
+_PERSON_MODIFIERS = r"再|让|把|将|有|出现|拍[到摄]?|看到?|其他|任何|带有|(?:镜头|画面)[中里]|" + _HINT_VERBS
+_REMOVE = r"(?:[剪裁删][去掉除]|去掉|排除|避开)"
+_BODY_PART = r"(?:的?(?:头部?|脑袋|脸部?|面部|手脚?|双?脚|身体|上半身|下半身))?"
+_CROP = r"(?:裁切|裁剪|[切截裁剪]断|切掉)"
+_CUT = rf"(?:被|给)?(?:{_REMOVE}|{_CROP})"
+_BLOCK = r"(?:遮挡|挡住)"
+# Shared with subject matching for unpunctuated instructions.
+REQUEST_PREFIX = (
+    r"(?:但是|但|不过)?(?:再|我|请|想|希望|专门|尽量|帮我|只|仅|就|还)*"
+    r"(?:优先|重点|给我|需要|包含|保留|留下|留着|留|找|拍|看见|看到|看|剪出|剪|选|要|突出|跟随|展现|抓拍)"
+)
+_FRAME_LOSS = (
+    rf"{_CUT}|被{_BLOCK}"
+    r"|(?:出|移出|离开|走出|跑出)(?:画面?|框|镜头)"
+    r"|的?(?:只(?:有|露出?|剩下?|拍到))?(?:一半|一部分|半截|局部)"
+)
+# A restriction on cropping or losing the subject is a framing constraint,
+# whether it precedes the person (不要裁掉人物) or follows (避免人物被裁切).
+_KEEP_PERSON = re.compile(
+    r"(?:不(?:要|许|能|可|想要?|需要|希望|应该?)?|避免|勿|" + _DONT + r")\s*(?:再\s*)?"
+    rf"(?:(?:{_REMOVE}|{_CROP})\s*(?P<after>{_PERSON_NAMES}){_BODY_PART}"
+    # 把/将 mark the person as the object even without 被. With 让 the
+    # person may be blocking another subject, so keep that exclusion.
+    rf"|(?:把|将)\s*(?P<blocked>{_PERSON_NAMES}){_BODY_PART}\s*给?{_BLOCK}"
+    r"(?:住|起来)?了?(?:就(?:好|行|可以|够)了?|即可)?"
+    rf"|(?:(?:把|将|让|拍[到摄]?|看到?)\s*)?(?P<before>{_PERSON_NAMES})"
+    # An explicit cut verb can also qualify a short possessive such as 人物的手臂.
+    rf"(?:{_BODY_PART}\s*(?:{_FRAME_LOSS})|的\w{{1,3}}?\s*{_CUT}))"
+)
+_EXCLUDE_REQUEST = (
+    r"(?:" + "|".join(_EXCLUDE_PREFIX)
+    + r"|不想要?|不需要|不希望|不带|不拍|不让|勿|" + _REMOVE + "|" + _DONT + ")"
+)
+_EXCLUSION = rf"(?:{_EXCLUDE_REQUEST}|不|没有|无)"
+_NEGATED_HINT = re.compile(_EXCLUSION + r"(?:\s*(?:再|" + _HINT_VERBS + r")){1,4}")
+_EXCLUDED_PERSON = re.compile(
+    _EXCLUSION + r"(?:\s*(?:" + _PERSON_MODIFIERS + r")){0,4}\s*"
+    + r"(?P<who>" + _PERSON_NAMES + r"|人(?=$|[\s，,。！？!?、；;]|入镜|出镜|出现))"
+)
+_PEOPLE_AFTER = re.compile(
+    r"(?<!\w)(?:" + "|".join(_PEOPLE_WORDS)
+    + r"|人)(?:也|都)?(?:(?:不要|别|不)(?:出现|入镜|出镜)?|去掉|剪去|剪掉|删掉)(?!\w)"
+)
+
+# A new negative instruction ends 把人物挡住. A bare 无 can start a noun.
+_BLOCK_END = re.compile(
+    rf"\s*(?:$|[，,。.、；;！!？?]|(?:(?:并且?|同时|然后|再|请|也)\s*)?"
+    rf"(?:{_EXCLUDE_REQUEST}|{REQUEST_PREFIX}))"
+)
+
+
+def focus_clauses(text: str, *, count_protected: bool = False) -> str:
+    """Keep both clause boundaries when a framing instruction has no commas."""
+    # Count the protected person for priority. Do not nominate an unrelated
+    # person as the requested subject, or send a contradictory exclusion.
+    def separate(match: re.Match[str]) -> str:
+        # Decide after matching the whole framing verb. Backtracking into
+        # the possessive would read "脸挡住" as a body part and consume 排除.
+        if match["blocked"] and not _BLOCK_END.match(match.string, match.end()):
+            # The verb still has an object, as in 不要把人物挡住热气球的镜头留下.
+            return match[0]
+        person = match["before"] or match["after"] or match["blocked"]
+        return f"，{person}，" if count_protected else "，"
+
+    return _KEEP_PERSON.sub(separate, _SWITCH.sub("，", text))
+
+
+def excludes_people(text: str) -> bool:
+    """Use the same direct exclusions for priority and for visual evidence."""
+    text = focus_clauses(text)
+    return bool(_PEOPLE_AFTER.search(text)) or any(
+        m["who"] in _PEOPLE_WORDS or m["who"] == "人" for m in _EXCLUDED_PERSON.finditer(text)
+    )
 
 
 class FocusError(ValueError):
@@ -114,15 +199,13 @@ class FocusSpec:
 def _extract_terms_after(text: str, prefixes: tuple[str, ...]) -> tuple[str, ...]:
     terms: list[str] = []
     for prefix in prefixes:
-        idx = text.find(prefix)
-        while idx >= 0:
-            rest = text[idx + len(prefix):].lstrip(" \t\u3000：:")
+        for match in re.finditer(prefix, text):
+            rest = text[match.end():].lstrip(" \t\u3000：:")
             term = _SPLIT_RE.split(rest, maxsplit=1)[0].strip("：:!?！？")
             if term and len(term) <= MAX_TERM_LEN and term not in terms:
                 terms.append(term)
             if len(terms) >= MAX_TERMS:
                 return tuple(terms)
-            idx = text.find(prefix, idx + len(prefix))
     return tuple(terms)
 
 
@@ -264,10 +347,16 @@ def parse_focus(
     if not text or len(text) > MAX_FOCUS_TEXT:
         raise FocusError(f"focus text must be 1..{MAX_FOCUS_TEXT} chars (got {len(text)})")
 
-    include = _extract_terms_after(text, _INCLUDE_PREFIX)
-    exclude = _extract_terms_after(text, _EXCLUDE_PREFIX)
+    # Keep the user's wording intact, but never repeat a negated request
+    # as an affirmative instruction in the structured selection prompt.
+    clauses = focus_clauses(text, count_protected=True)
+    include = _extract_terms_after(_NEGATED_HINT.sub(" ", clauses), _INCLUDE_PREFIX)
+    exclude = _extract_terms_after(clauses, _EXCLUDE_PREFIX)
 
-    person = _count_terms(text, _PERSON_TERMS)
+    # A stage alone is not a performer. Preserve the original dance signal
+    # even when the name of a dance is followed by a modifier.
+    positive = _EXCLUDED_PERSON.sub(" ", _PEOPLE_AFTER.sub(" ", clauses)).replace("舞台", "")
+    person = _count_terms(positive, _PERSON_TERMS)
     scenery = _count_terms(text, _SCENERY_TERMS)
     action = _count_terms(text, _ACTION_TERMS)
     total = person + scenery + action

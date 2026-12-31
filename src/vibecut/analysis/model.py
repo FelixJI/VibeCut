@@ -451,6 +451,13 @@ class ModelClient:
             )
         instruction = ("只返回符合重点的候选。" if compare_times
                        else "只返回符合重点且足够覆盖目标时长的少量候选，不逐一评分所有候选。")
+        if focus_payload.get("compare_subject_times"):
+            instruction = (
+                "先遍历全部候选，逐一核实用户要拍的具体主体和排除项。"
+                "请返回每个不同时刻直接拍到所需主体的最佳候选，即使相似也不要遗漏后面的时刻。"
+                "同一时刻只选一张构图合适的证据，不要用局部、远处或其他方向的画面冒充。"
+                "候选长度不是可用时长，由应用决定最终片长。"
+            )
         text = (
             f"{instruction}{ranking}"
             "selections 中每项表示选中；img_ids 必须来自该候选的 observed。"

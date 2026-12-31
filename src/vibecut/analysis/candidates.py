@@ -361,7 +361,7 @@ def _replaceable(base, shown, lookup, allow_coverage_shift):
     return duplicates, weak
 
 
-def _general_scenery(focus: FocusSpec | None) -> bool:
+def general_scenery(focus: FocusSpec | None) -> bool:
     """Only move an existing viewpoint in time for an unqualified scenic edit."""
     if focus is None or focus.priority == "person" or focus.include_terms or focus.exclude_terms:
         return False
@@ -387,7 +387,7 @@ def observed_candidates(
     slots = max_candidates - len(candidates)
     if slots < 0 or not candidates:
         return candidates
-    allow_coverage_shift = _general_scenery(focus)
+    allow_coverage_shift = general_scenery(focus)
     quality = {"good": 2, "acceptable": 1, "poor": 0}
     lookup = {(o.view_id, o.time_rel): o for o in observations}
     by_time = {}

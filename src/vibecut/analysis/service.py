@@ -31,7 +31,7 @@ from typing import Optional
 
 from vibecut.analysis import cachekeys
 from vibecut.analysis.candidates import candidate_observations as _candidate_observations
-from vibecut.analysis.candidates import discover_candidates, observed_candidates
+from vibecut.analysis.candidates import discover_candidates, general_scenery, observed_candidates
 from vibecut.analysis.framing import compare_person_moments, person_candidates, person_samples, recurring_views, stable_person_spans
 from vibecut.analysis.errors import AIUnavailableError, AnalysisError, BudgetExhaustedError, ExtractionError, ModelCancelledError, SourceUnavailableError
 from vibecut.analysis.features import compute_features, features_from_json, features_to_json
@@ -41,6 +41,8 @@ from vibecut.analysis.model import ModelClient
 from vibecut.analysis.plan import ANALYSIS_SCHEMA_VERSION, AnalysisResult, CandidateWindow, MeteringReport, Observation, SelectionPlan
 from vibecut.analysis.sampling import SamplingPlan, plan_sampling
 from vibecut.analysis.select import SelectionParams, build_selection_plan
+from vibecut.analysis.subjects import subject_evidence
+from vibecut.analysis.subject_views import subject_candidates
 from vibecut.analysis.transport import LoopbackTransport, validate_endpoint
 from vibecut.core.cache import Cache
 from vibecut.core.contracts import MediaSource, NormalizedAsset
@@ -279,14 +281,23 @@ def analyze(
                 source, asset, tools, cache, client, config, sampling, metering, cancel_event, observations, asset_timing,
             )
 
+        subjects = {}
         if focus.priority == "person":
             candidates = person_candidates(candidates, observations, max_candidates=config.max_candidates)
         elif sampling_plan is None:
-            original_ids = {c.candidate_id for c in candidates}
+            original = candidates
+            original_ids = {c.candidate_id for c in original}
             candidates = observed_candidates(candidates, observations, sampling,
                                              verified_fps=asset_timing.fps, max_candidates=config.max_candidates,
                                              min_take_s=selection_params.min_take_s, focus=focus,
                                              project_fps=project_fps, max_segment_s=selection_params.max_segment_s)
+            if not general_scenery(focus):
+                subjects = subject_evidence(focus, observations)
+                candidates = subject_candidates(
+                    candidates, observations, sampling, focus, subjects, original_candidates=original,
+                    verified_fps=asset_timing.fps, max_candidates=config.max_candidates,
+                    min_take_s=selection_params.min_take_s,
+                )
             # Replacing a duplicate changes the pictures, even at a full
             # budget. Only the new windows need local edge verification.
             added = tuple(c for c in candidates if c.candidate_id not in original_ids)
@@ -308,7 +319,7 @@ def analyze(
         with _StageTimer(metering, "select"):
             plan, select_diagnostics = _select(
                 source, asset, cache, client, config, focus, candidates, observations,
-                sampling, metering, cancel_event, selection_params, project_fps, mode,
+                sampling, metering, cancel_event, selection_params, project_fps, mode, subject_images=subjects.keys(),
             )
         if cancel_event.is_set():
             raise ModelCancelledError("cancelled before result validation")
@@ -526,7 +537,7 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
 
 
 def _select(source, asset, cache, client, config, focus, candidates, observations, sampling,
-            metering, cancel_event, selection_params, project_fps=None, coverage_mode=None):
+            metering, cancel_event, selection_params, project_fps=None, coverage_mode=None, *, subject_images=()):
     diagnostics: list[dict] = []
     def finish(plan, selections):
         if coverage_mode:
@@ -585,9 +596,14 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
         candidates_payload = sorted(distinct, key=priority) + alternatives
     grounded_ids = {c["candidate_id"] for c in candidates_payload}
     evidence = {c["candidate_id"]: {o["img_id"]: Fraction(o["time_rel"]) for o in c["observed"]} for c in candidates_payload}
+    request_focus = focus.prompt_identity()
+    # Count only evidence that survived the final window and edge checks.
+    times = {t for images in evidence.values() for key, t in images.items() if key in subject_images}
+    if len(times) >= 2:
+        request_focus["compare_subject_times"] = "v1"
     key = cachekeys.selection_key(
         source_fingerprint=source.content_fingerprint, asset_id=asset.asset_id,
-        model_id=client.model_id or "", focus_json=focus.to_json(),
+        model_id=client.model_id or "", focus_json=request_focus,
         candidates=[c.to_json() for c in candidates],
         observations=[o.to_json() for o in observations],
         inference_parameters={"temperature": config.temperature, "max_tokens": config.selection_max_tokens},
@@ -608,7 +624,7 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
                                 "message": f"selection skipped: request budget {config.max_model_requests} reached"})
             return None, diagnostics
         selections, repair, dropped = client.select(
-            focus.prompt_identity(), candidates_payload,
+            request_focus, candidates_payload,
             {c.candidate_id: (c.start_rel, c.end_rel) for c in candidates if c.candidate_id in grounded_ids},
             cancel_event=cancel_event,
         )
