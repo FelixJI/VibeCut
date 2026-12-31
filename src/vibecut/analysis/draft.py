@@ -85,7 +85,12 @@ def _evidence(segment, view: ViewSpec, candidates, images, start, end, *, marked
     anchor = _id(segment, "anchor_img_id") if "anchor_img_id" in segment else None
     times = []
     seen = set()
-    for ref in _rows(segment, "evidence"):
+    evidence = _rows(segment, "evidence")
+    # Marked drafts postdate explicit anchors. Only older unmarked
+    # drafts may rely on any of several pictures surviving a rate change.
+    if marked and len(evidence) > 1 and anchor is None:
+        raise ValueError("标记镜头有多张证据图但缺少选片主图，请使用原分析文件")
+    for ref in evidence:
         cid, iid = _id(ref, "candidate_id"), _id(ref, "img_id")
         if (cid, iid) in seen or len(seen) == 4:
             raise ValueError("镜头证据重复或超出上限")

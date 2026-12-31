@@ -118,6 +118,27 @@ def test_marked_draft_only_accepts_images_offered_for_its_candidate(draft, prior
                 sequence_from_analysis(data, sources, F(30))
 
 
+def test_marked_replay_cannot_replace_a_missing_anchor_with_a_secondary_frame(draft):
+    data, sources = draft
+    shot = data["plan"]["segments"][0]
+    ref, = shot["evidence"]
+    times = ["7/15", "29/30"]
+    data["metering"]["budget"]["marked_times"] = times
+    images = [dict(img_id=f"f{frame}.eq-90", view_id="eq-90", time_rel=t)
+              for frame, t in zip((14, 29), times, strict=True)]
+    data["observations"] = images
+    shot["evidence"] = [dict(ref, **image) for image in reversed(images)]
+    shot["anchor_img_id"] = images[-1]["img_id"]
+
+    # The last source frame is lost at half rate. Only the other image fits.
+    assert sequence_from_analysis(data, sources, F(15), use_source_fps=True).project_fps == 30
+    with pytest.raises(ValueError, match="--source-fps"):
+        sequence_from_analysis(data, sources, F(15))
+    del shot["anchor_img_id"]
+    with pytest.raises(ValueError, match="主图"):
+        sequence_from_analysis(data, sources, F(15))
+
+
 def test_adjacent_same_view_windows_are_allowed_but_a_gap_is_not(draft):
     data, sources = draft
     shot = data["plan"]["segments"][0]
