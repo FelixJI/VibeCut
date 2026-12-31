@@ -67,10 +67,25 @@ _EXCLUDE_PREFIX = ("不要", "排除", "不含", "别拍", "避免")
 _INCLUDE_PREFIX = ("包含", "要包括", "需要", "优先拍", "重点拍")
 # A directly excluded person is not a reason to enter person-only selection.
 # Keep the original request in the prompt, including every exclusion.
+_PEOPLE_WORDS = ("人物", "人像", "人们", "有人", "人群", "行人", "路人")
+_PERSON_NAMES = "|".join(sorted(set(_PERSON_TERMS + _PEOPLE_WORDS), key=lambda s: (-len(s), s)))
 _EXCLUDED_PERSON = re.compile(
-    r"(?:" + "|".join(_EXCLUDE_PREFIX) + r"|不想看到?|避开|不带|不拍|不让|别让|[剪裁删][去掉除])(?:出现|拍到|看到|有)?"
-    r"(?:" + "|".join(sorted(_PERSON_TERMS, key=len, reverse=True)) + r")"
+    r"(?:" + "|".join(_EXCLUDE_PREFIX)
+    + r"|不想要?|不需要|不希望|避开|不带|不拍|不让|别让|[剪裁删][去掉除]|去掉|不|没有|无|(?<![特分])别)"
+    r"(?:\s*(?:再|让|把|有|出现|拍到|看到?|其他|任何|带有|包含|(?:镜头|画面)[中里])){0,4}\s*"
+    r"(?P<who>" + _PERSON_NAMES + r"|人(?=$|[\s，,。！？!?、；;]|入镜|出镜|出现))"
 )
+_PEOPLE_AFTER = re.compile(
+    r"(?<!\w)(?:" + "|".join(_PEOPLE_WORDS)
+    + r"|人)(?:也|都)?(?:(?:不要|别|不)(?:出现|入镜|出镜)?|去掉|剪去|剪掉|删掉)(?!\w)"
+)
+
+
+def excludes_people(text: str) -> bool:
+    """Use the same direct exclusions for priority and for visual evidence."""
+    return bool(_PEOPLE_AFTER.search(text)) or any(
+        m["who"] in _PEOPLE_WORDS or m["who"] == "人" for m in _EXCLUDED_PERSON.finditer(text)
+    )
 
 
 class FocusError(ValueError):
@@ -275,7 +290,7 @@ def parse_focus(
 
     # A stage alone is not a performer. Preserve the original dance signal
     # even when the name of a dance is followed by a modifier.
-    positive = _EXCLUDED_PERSON.sub(" ", text).replace("舞台", "")
+    positive = _EXCLUDED_PERSON.sub(" ", _PEOPLE_AFTER.sub(" ", text)).replace("舞台", "")
     person = _count_terms(positive, _PERSON_TERMS)
     scenery = _count_terms(text, _SCENERY_TERMS)
     action = _count_terms(text, _ACTION_TERMS)

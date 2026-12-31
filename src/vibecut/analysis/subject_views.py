@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from collections import Counter
 from fractions import Fraction
 
 from vibecut.analysis.candidates import candidate_observations
@@ -36,33 +35,32 @@ def _cover(action, cameras, shown):
                  and all(o in shown[c] for o in shown[action])), None)
 
 
-def _spare_view(camera, result, shown, counts, evidence):
+def _spare_view(camera, result, shown, evidence, *, prefer_subject=False):
     """A one-image camera may move only if every irreplaceable witness survives."""
     if camera.origin != "coverage" or len(shown[camera]) != 1:
         return False
     old = shown[camera][0]
-    if counts[old.time_rel] <= 1:
-        return False
+    peers = [o for c in result if c != camera for o in shown[c] if o.time_rel == old.time_rel]
     if old.motion_hint == "strong" or old.person_framing == "primary":
-        if not any(old in shown[other] for other in result if other != camera):
-            return False
-    if old.img_id not in evidence:
-        return True
-    others = {topic for c in result if c != camera for o in shown[c]
-              if o.time_rel == old.time_rel and o.img_id != old.img_id
-              and _QUALITY[o.quality] >= _QUALITY[old.quality]
-              for topic in evidence.get(o.img_id, ())}
-    return evidence[old.img_id] <= others
+        return old in peers
+    as_clear = [o for o in peers if _QUALITY[o.quality] >= _QUALITY[old.quality]]
+    if old.img_id in evidence:
+        return evidence[old.img_id] <= {term for o in as_clear for term in evidence.get(o.img_id, ())}
+    # Don't turn a usable moment into a poor one. Only as a last resort
+    # favour a usable, requested subject over a clearer unrelated view.
+    return bool(as_clear) or (prefer_subject and any(
+        o.img_id in evidence and o.quality == "acceptable" for o in peers
+    ))
 
 
-def _replacement(chosen, base, result, protected, shown, counts, evidence):
+def _replacement(chosen, base, result, protected, shown, evidence):
     if chosen.quality != "good":
         return None
     # Moving the same camera retains the range of directions. Never move
     # a camera that is keeping an already retired action available.
-    for camera in result:
-        if (camera.view_id == chosen.view_id and camera in base and camera not in protected
-                and _spare_view(camera, result, shown, counts, evidence)):
+    movable = [c for c in result if c.view_id == chosen.view_id and c in base and c not in protected]
+    for camera in movable:
+        if _spare_view(camera, result, shown, evidence):
             return camera
     for action in result:
         if action.origin != "motion" or any(o.img_id in evidence for o in shown[action]):
@@ -71,7 +69,7 @@ def _replacement(chosen, base, result, protected, shown, counts, evidence):
         if keeper is not None:
             protected.add(keeper)
             return action
-    return None
+    return next((c for c in movable if _spare_view(c, result, shown, evidence, prefer_subject=True)), None)
 
 
 def subject_candidates(
@@ -89,7 +87,6 @@ def subject_candidates(
 
     index = {(o.view_id, o.time_rel): o for o in observations}
     shown = {c: candidate_observations(c, index) for c in candidates}
-    counts = Counter(o.time_rel for group in shown.values() for o in group)
     covered: dict[Fraction, set[str]] = {}
     for group in shown.values():
         for o in group:
@@ -142,12 +139,10 @@ def subject_candidates(
             if candidate_observations(window, index) != [chosen]:
                 continue
             if len(result) == max_candidates:
-                spare = _replacement(chosen, candidates, result, protected, shown, counts, supported)
+                spare = _replacement(chosen, candidates, result, protected, shown, supported)
                 if spare is None:
                     continue
                 result.remove(spare)
-                counts.subtract(o.time_rel for o in shown[spare])
-            counts[time] += 1
             result.append(window)
             shown[window] = [chosen]
             covered.setdefault(time, set()).update(evidence[chosen.img_id])

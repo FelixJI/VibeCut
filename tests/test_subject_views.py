@@ -116,7 +116,7 @@ def test_move_a_redundant_view_without_losing_a_direction_or_sample_time():
     assert [candidate_observations(c, index) for c in more[4:]] == [[rows[-2]], [rows[-1]]]
 
 
-@pytest.mark.parametrize("bound", ["action", "person", "only-time", "other-source", "covered-action", "quality"])
+@pytest.mark.parametrize("bound", ["action", "person", "only-time", "other-source", "covered-action", "quality", "downgrade"])
 def test_no_trade_when_evidence_or_source_would_be_lost(bound):
     plan, rows, base = crowded()
     original = base
@@ -130,6 +130,8 @@ def test_no_trade_when_evidence_or_source_would_be_lost(bound):
         base = (replace(base[0], source_id="other"), *base[1:])
     if bound == "covered-action":
         original += (replace(base[0], candidate_id="c0007", origin="motion"),)
+    if bound == "downgrade":
+        rows[1] = replace(rows[1], quality="poor")
     if bound == "quality":
         rows[-2:] = [replace(o, quality="poor") for o in rows[-2:]]
     assert choose(plan, rows, base, original=original) == base
@@ -167,11 +169,15 @@ def test_performers_still_use_person_framing(text):
 @pytest.mark.parametrize("exclude", [
     "不要有人", "不要有人物", "避开人物", "不要出现人物", "排除行人", "剪去人物",
     "不含人物", "请避开人物", "请剪去人物", "不要人物入镜", "别让行人出镜", "别让人物入镜",
+    "不要让人物入镜", "请不要让人物入镜", "别让任何人物出镜", "不要再出现人物", "不要拍到其他人",
+    "不要让画面里出现人物", "不出现人物", "不要把人物拍进去", "人物不要入镜", "人物也去掉",
 ])
 def test_people_not_named_in_subjects_can_still_contradict_an_exclusion(exclude):
     rows = [replace(picture(str(i), "旋转木马"), person_framing=role)
             for i, role in enumerate(("primary", "secondary", "partial", "absent"))]
-    assert set(subject_evidence(parse_focus("只要旋转木马，" + exclude), rows)) == {"3"}
+    focus = parse_focus("只要旋转木马，" + exclude)
+    assert focus.priority != "person"
+    assert set(subject_evidence(focus, rows)) == {"3"}
     assert set(subject_evidence(parse_focus("只要旋转木马"), rows)) == set("0123")
 
 
