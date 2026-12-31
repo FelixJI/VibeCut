@@ -8,7 +8,7 @@ from contextlib import ExitStack, closing
 from dataclasses import replace
 from pathlib import Path
 
-from vibecut.core.output_paths import hold_path_links, location_key
+from vibecut.core.output_paths import hold_path_links, location_key, watch_directory_names
 from vibecut.core.project import Project, ProjectError
 from vibecut.media.probe import ProbeCancelledError, stream_fingerprint
 
@@ -59,6 +59,34 @@ def _check_location(project, source_id, target, *, hold=None) -> list[Path]:
     return offline
 
 
+def _watch_offline(offline, guards):
+    """Keep an offline name from reappearing after its last stat."""
+    changes = {}
+    unavailable = []
+    for path in offline:
+        for parent in path.absolute().parents:
+            info = _media_stat(parent)
+            if info is not None and stat.S_ISDIR(info.st_mode):
+                if parent not in changes:
+                    changes[parent] = watch_directory_names(parent, guards)
+                break
+        else:
+            # A disconnected volume has no accessible parent to watch.
+            unavailable.append(path)
+        if _media_stat(path) is not None:
+            raise ProjectError(f"重连期间离线位置已恢复，请核对素材后重试  {path}")
+
+    def verify():
+        for path in unavailable:
+            if _media_stat(path) is not None:
+                raise ProjectError(f"重连期间设备已恢复，请核对素材后重试  {path}")
+        for parent, changed in changes.items():
+            if changed():
+                raise ProjectError(f"离线素材目录已有变动，请核对后重试  {parent}")
+
+    return verify
+
+
 def relink_source(project: Project, source_id: str, replacement: Path, *, cancel_event=None) -> bool:
     """Check the existing ingest fingerprint once on a handle held through save."""
     from vibecut.analysis.edge_inputs import EdgeInputs
@@ -76,8 +104,11 @@ def relink_source(project: Project, source_id: str, replacement: Path, *, cancel
         _check_location(project, source_id, target)
         with closing(EdgeInputs()) as inputs, ExitStack() as paths:
             def pin(path):
+                # Open first. A previously ordinary directory may have
+                # been redirected to the same file just before open.
+                opened = inputs.rewind(path)
                 hold_path_links(path, paths)
-                return inputs.rewind(path)
+                return opened
 
             stream = inputs.rewind(target)
             links = os.fstat(stream.fileno()).st_nlink
@@ -98,9 +129,7 @@ def relink_source(project: Project, source_id: str, replacement: Path, *, cancel
             def final_check():
                 hold_path_links(replacement, paths)
                 offline = _check_location(project, source_id, target, hold=pin)
-                for path in offline:
-                    if _media_stat(path) is not None:
-                        raise ProjectError(f"重连期间离线位置已恢复，请核对素材后重试  {path}")
+                verify_offline = _watch_offline(offline, paths)
                 if not target.is_file() or replacement.resolve(strict=True) != target:
                     raise ProjectError("重连期间原片位置已变化，请重新选择")
                 check_open_file()
@@ -108,6 +137,7 @@ def relink_source(project: Project, source_id: str, replacement: Path, *, cancel
                 # at a source location we just checked while it was offline.
                 if os.fstat(stream.fileno()).st_nlink != links:
                     raise ProjectError("重连期间原片的文件链接已变化，请检查其他素材后重试")
+                verify_offline()
                 if cancel_event is not None and cancel_event.is_set():
                     raise ProbeCancelledError("已取消原片重连")
 

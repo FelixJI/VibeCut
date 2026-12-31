@@ -403,6 +403,39 @@ def test_online_source_cannot_be_redirected_during_final_scan(records, tmp_path,
     assert second.read_bytes() == b"second" and target.read_bytes() == b"master"
 
 
+def test_missing_card_returns_after_its_last_check(records, tmp_path, monkeypatch):
+    from vibecut.media import relink
+
+    project, source, other, target, proxy = records
+    card = tmp_path / "card"
+    card.mkdir()
+    second = Path(other.path).rename(card / "other.mp4")
+    project.sources[other.source_id] = replace(other, path=str(second))
+    project.save()
+    before = project.path.read_bytes()
+    away = card.rename(tmp_path / "removed")
+    proxy.rename(tmp_path / "offline-proxy.bin")
+    os.utime(tmp_path, (946684800, 946684800))  # distinguish even coarse directory clocks
+    stat = relink._media_stat
+    checks = []
+
+    def inspect(path):
+        if path == proxy and list(project.path.parent.glob("*.tmp-*")):
+            checks.append(path)
+            if len(checks) == 2:
+                away.rename(card)
+        return stat(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(relink, "_media_stat", inspect)
+        with pytest.raises(ProjectError):
+            relink.relink_source(project, source.source_id, target)
+    assert second.read_bytes() == b"second" and project.path.read_bytes() == before
+    assert not list(project.path.parent.glob("*.tmp-*"))
+    assert relink.relink_source(project, source.source_id, target)
+    assert Project.load(project.path).sources[other.source_id].path == str(second)
+
+
 def test_reconnect_only_the_requested_original_and_its_canonical_record(records, monkeypatch, capsys):
     project, source, other, target, _ = records
     monkeypatch.setattr(cli, "_resolve_tools", lambda: pytest.fail("no media tools required"))

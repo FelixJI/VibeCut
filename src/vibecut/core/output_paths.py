@@ -6,7 +6,7 @@ from contextlib import ExitStack
 from pathlib import Path, PurePath, PureWindowsPath
 
 
-def _read_only_fd(path, _flags, *, entry=False):
+def _read_only_fd(path, _flags, *, entry=False, share_writes=False):
     # A normal open on Windows permits an in-place writer. Even a copy
     # and restore with ordinary file utilities can restore all timestamps.
     import ctypes
@@ -21,8 +21,10 @@ def _read_only_fd(path, _flags, *, entry=False):
     # Pin a directory junction or symlink itself with BACKUP_SEMANTICS
     # and OPEN_REPARSE_POINT. Ordinary media reads follow the link.
     attributes = 0x02000000 | 0x00200000 if entry else 0x80
-    # GENERIC_READ, FILE_SHARE_READ only, OPEN_EXISTING.
-    handle = create(os.fsdecode(path), 0x80000000, 1, None, 3, attributes, None)
+    # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING. A parent directory
+    # must still allow unrelated entries to be created or moved.
+    share = 3 if share_writes else 1
+    handle = create(os.fsdecode(path), 0x80000000, share, None, 3, attributes, None)
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -52,6 +54,40 @@ def hold_path_links(path: Path, guards: ExitStack) -> None:
                 break
         else:
             return
+
+
+def watch_directory_names(directory: Path, guards: ExitStack):
+    """Return a non-blocking check for entries changed during a save."""
+    if os.name != "nt":
+        def snapshot():
+            info = directory.stat()
+            return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+        before = snapshot()
+        return lambda: snapshot() != before
+
+    import ctypes
+    from ctypes import wintypes
+
+    # Missing files cannot be opened. Pin the nearest existing directory
+    # and listen for new names there, without watching unrelated subtrees.
+    real = directory.resolve(strict=True)
+    fd = _read_only_fd(real, 0, entry=True, share_writes=True)
+    guards.callback(os.close, fd)
+    hold_path_links(directory, guards)
+    if not os.path.samestat(os.fstat(fd), directory.stat()):
+        raise OSError(f"离线素材目录已变化，请核对后重试  {directory}")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    start = kernel.FindFirstChangeNotificationW
+    start.argtypes = (wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD)
+    start.restype = wintypes.HANDLE
+    handle = start(str(real), False, 0x01 | 0x02)  # file and directory names
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    event = wintypes.HANDLE(handle)
+    guards.callback(kernel.FindCloseChangeNotification, event)
+    # Zero timeout. Only WAIT_TIMEOUT means no change was reported.
+    return lambda: kernel.WaitForSingleObject(event, 0) != 0x102
 
 
 def guarded_read(path):
