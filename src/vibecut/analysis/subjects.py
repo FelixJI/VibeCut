@@ -243,11 +243,17 @@ def subject_evidence(focus: FocusSpec, observations: list[Observation] | tuple[O
     if not wanted:
         return {}
 
+    # A framing classification can contradict an exclusion even when the
+    # observer did not name the passer-by in the list of subjects.
+    avoid_people = any(term in ("人", "人物", "有人", "人群", "行人", "出现人物", "出现人")
+                       for term in focus.exclude_terms)
     best, evidence = {}, {}
     for grade in ("good", "acceptable", "poor"):
         for o in observations:
             labels = pictures[o.img_id]
             if o.quality != grade or avoid & labels.all_names:
+                continue
+            if avoid_people and o.person_framing in ("primary", "secondary", "partial"):
                 continue
             if not all(group & labels.clear for group in required):
                 continue

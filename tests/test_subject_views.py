@@ -143,3 +143,60 @@ def test_replacing_a_redundant_action_keeps_its_original_witness_and_protects_it
     result = choose(plan, rows[:-2] + targets, base)
     assert result[:4] == base[:4] and result[4].candidate_id == "c0006"
     assert result[4].view_id == targets[0].view_id
+
+
+@pytest.mark.parametrize("text", [
+    "想同时看到帆船和热气球，不要有人",
+    "排除人物，给我红色热气球",
+    "找旋转木马，不想看到演员",
+    "只要空舞台",
+])
+def test_excluded_people_and_word_fragments_do_not_force_person_only_selection(text):
+    assert parse_focus(text).priority != "person"
+    assert parse_focus(text, priority="person").priority == "person"
+
+
+@pytest.mark.parametrize("text", [
+    "不要错过演员", "街头表演", "跳舞的朋友", "不要孩子，只拍舞者", "独舞",
+])
+def test_performers_still_use_person_framing(text):
+    assert parse_focus(text).priority == "person"
+
+def test_people_not_named_in_subjects_can_still_contradict_an_exclusion():
+    rows = [replace(picture(str(i), "旋转木马"), person_framing=role)
+            for i, role in enumerate(("primary", "secondary", "partial", "absent"))]
+    assert set(subject_evidence(parse_focus("只要旋转木马，不要有人"), rows)) == {"3"}
+    assert set(subject_evidence(parse_focus("只要旋转木马"), rows)) == set("0123")
+
+def test_compare_only_visible_times_and_separate_cached_requests(tmp_path):
+    import threading
+    from types import SimpleNamespace
+
+    from vibecut.analysis.plan import MeteringReport
+    from vibecut.analysis.service import AnalysisConfig, _select
+    from vibecut.core.cache import Cache
+
+    sampling = plan_sampling(F(24), samples=4)
+    view = sampling.views[0].view_id
+    t, u, v = sampling.times[:3]
+    rows = [picture(name, "云杉", at=at, view=view) for name, at in zip("abc", (t, u, v))]
+    windows = tuple(CandidateWindow(str(i), "source", at - 1, at + 1, view, "coverage", 0.3)
+                    for i, at in enumerate((t, t, v)))
+    recorded = []
+
+    class Client:
+        model_id = "fixture"
+
+        def select(self, focus, payload, ranges, **kwargs):
+            recorded.append((bool(focus.get("compare_subject_times")),
+                             [o["img_id"] for c in payload for o in c["observed"]]))
+            return [], [], []
+
+    source = SimpleNamespace(content_fingerprint="fixture", video=SimpleNamespace(fps=F(30)))
+    asset = SimpleNamespace(asset_id="fixture")
+    cache = Cache(tmp_path)
+    for ids in [(), ("a", "b"), ("a", "b", "c"), ("a", "c"), ()]:
+        _select(source, asset, cache, Client(), AnalysisConfig(), parse_focus("只要云杉"),
+                windows, rows, sampling, MeteringReport(), threading.Event(), None,
+                subject_images=ids)
+    assert recorded == [(False, ["a", "a", "c"]), (True, ["a", "a", "c"])]

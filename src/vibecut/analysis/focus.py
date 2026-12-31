@@ -58,13 +58,19 @@ _TOTAL_BEFORE = re.compile(
 _TOTAL_AFTER = re.compile(r"^的?(?:成片|短片|短视频)")
 _SPLIT_RE = re.compile(r"[，,。.、;；\s]+")
 
-_PERSON_TERMS = ("人物", "人们", "有人", "人像", "人物优先", "舞者", "演员", "表演", "跳舞", "舞", "脸", "面孔", "身影",
+_PERSON_TERMS = ("人物", "人们", "有人", "人像", "人物优先", "舞者", "演员", "表演", "跳舞", "舞蹈", "舞姿", "舞步", "舞动", "起舞", "脸", "面孔", "身影",
                  "小孩", "孩子", "朋友", "同伴", "说话", "唱歌", "讲话", "走动的人", "玩家")
 _SCENERY_TERMS = ("风景", "景色", "景", "山水", "山", "天空", "云", "云海", "海", "湖", "日落", "夕阳", "日出", "朝霞",
                   "晚霞", "建筑", "城市", "夜景", "星空", "银河", "雪", "花", "树", "森林", "草原", "海边")
 _ACTION_TERMS = ("运动", "动作", "跳", "跑", "奔跑", "滑", "滑雪", "滑板", "冲浪", "骑行", "驾驶", "飞", "飞行")
 _EXCLUDE_PREFIX = ("不要", "排除", "不含", "别拍", "避免")
 _INCLUDE_PREFIX = ("包含", "要包括", "需要", "优先拍", "重点拍")
+# A directly excluded person is not a reason to enter person-only selection.
+# Keep the original request in the prompt, including every exclusion.
+_EXCLUDED_PERSON = re.compile(
+    r"(?:" + "|".join(_EXCLUDE_PREFIX) + r"|不想看到?|避开|不带|不拍)(?:出现|拍到|看到|有)?"
+    r"(?:" + "|".join(sorted(_PERSON_TERMS, key=len, reverse=True)) + r")"
+)
 
 
 class FocusError(ValueError):
@@ -267,7 +273,10 @@ def parse_focus(
     include = _extract_terms_after(text, _INCLUDE_PREFIX)
     exclude = _extract_terms_after(text, _EXCLUDE_PREFIX)
 
-    person = _count_terms(text, _PERSON_TERMS)
+    positive = _EXCLUDED_PERSON.sub(" ", text)
+    person = _count_terms(positive, _PERSON_TERMS)
+    # A standalone dance still counts, without matching the start of unrelated nouns.
+    person += len(re.findall(r"舞(?=$|[，,。.!！;；\s])", positive))
     scenery = _count_terms(text, _SCENERY_TERMS)
     action = _count_terms(text, _ACTION_TERMS)
     total = person + scenery + action
