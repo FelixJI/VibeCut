@@ -69,17 +69,18 @@ _INCLUDE_PREFIX = ("包含", "要包括", "需要", "优先拍", "重点拍")
 # Keep the original request in the prompt, including every exclusion.
 _PEOPLE_WORDS = ("人物", "人像", "人们", "有人", "人群", "行人", "路人")
 _PERSON_NAMES = "|".join(sorted(set(_PERSON_TERMS + _PEOPLE_WORDS), key=lambda s: (-len(s), s)))
-# 别 alone is a prohibition at the start of a request, not inside
-# verbs such as 识别 or 告别. Explicit 别拍 and 别让 can follow a subject.
+_HINT_VERBS = "|".join((*_INCLUDE_PREFIX, "包括"))
+_PERSON_MODIFIERS = r"再|让|把|有|出现|拍[到摄]?|看到?|其他|任何|带有|(?:镜头|画面)[中里]|" + _HINT_VERBS
+# An adverb can precede 别 in a prohibition such as 尽量别出现人物.
+# Require the following action there, and keep 识别、告别 intact.
 _EXCLUSION = (
     r"(?:" + "|".join(_EXCLUDE_PREFIX)
-    + r"|不想要?|不需要|不希望|避开|不带|不拍|不让|别让|[剪裁删][去掉除]|去掉|不|没有|无|勿|(?<!\w)别|请别|千万别)"
+    + r"|不想要?|不需要|不希望|避开|不带|不拍|不让|[剪裁删][去掉除]|去掉|不|没有|无|勿|(?<!\w)别|请别|千万别"
+    + r"|(?<![特分识告])别(?=\s*(?:" + _PERSON_MODIFIERS + r")))"
 )
-_HINT_VERBS = "|".join((*_INCLUDE_PREFIX, "包括"))
 _NEGATED_HINT = re.compile(_EXCLUSION + r"(?:\s*(?:再|" + _HINT_VERBS + r")){1,4}")
 _EXCLUDED_PERSON = re.compile(
-    _EXCLUSION
-    + r"(?:\s*(?:再|让|把|有|出现|拍[到摄]?|看到?|其他|任何|带有|(?:镜头|画面)[中里]|" + _HINT_VERBS + r")){0,4}\s*"
+    _EXCLUSION + r"(?:\s*(?:" + _PERSON_MODIFIERS + r")){0,4}\s*"
     + r"(?P<who>" + _PERSON_NAMES + r"|人(?=$|[\s，,。！？!?、；;]|入镜|出镜|出现))"
 )
 _PEOPLE_AFTER = re.compile(
