@@ -1,8 +1,8 @@
 """Static export: monocular equirectangular SDR MP4 -> fixed-view flat MP4.
 
 Pipeline order (invariant - never reordered):
-  1. verify tools + source fingerprint BEFORE rendering (source is read-only);
-  2. reject output collisions (never overwrite source or existing outputs);
+  1. check the output location and reject collisions with reserved paths;
+  2. verify source fingerprints and recheck the destination before rendering;
   3. write artifact to a temp file in the OUTPUT directory;
   4. run ffmpeg via bounded process management and wait for the real exit;
   5. probe-validate the temp artifact (contract assertions);
@@ -36,11 +36,11 @@ from vibecut.core.output_paths import (
     OutputDirectory, StagedFile, blocked_parent, location_key, output_name_error, temporary_label,
 )
 from vibecut.core.proc import run_bounded
-from vibecut.media.ffmpeg import FFmpegTools
+from vibecut.media.ffmpeg import FFmpegTools, complete_diagnostics
 from vibecut.media.probe import (
     ArtifactTimingError, ArtifactValidationError, ProbeCancelledError, ProbeError,
     ProbeTimeoutError, UnsupportedSourceError,
-    content_fingerprint, probe_display_transform, validate_output,
+    content_fingerprint, probe_display_transform, reports_invalid_media, validate_output,
 )
 
 
@@ -261,7 +261,7 @@ def build_ffmpeg_argv(
 
 
 def _has_automatic_shots(plan: SequencePlan) -> bool:
-    return any(clip.path.camera.provenance == "derived" for clip in plan.clips)
+    return any(clip.selected_automatically for clip in plan.clips)
 
 
 def render_config_identity(config: StaticRenderConfig, plan: EditPlan | SequencePlan) -> dict[str, Any]:
@@ -340,8 +340,7 @@ def _check_cached_preview(payload: Path, validate, decode_to_eof, failure: Excep
         diagnostic = decoded.stderr_tail.decode("utf-8", "replace").strip()
         # FFmpeg also exits nonzero for filesystem and runtime failures. Evict
         # only for explicit MP4/H.264 or invalid-input diagnostics.
-        media_errors = ("invalid data found when processing input", "invalid nal unit size", "moov atom not found")
-        event = "cache-corrupt" if any(error in diagnostic.lower() for error in media_errors) else "cache-unverified"
+        event = "cache-corrupt" if reports_invalid_media(decoded.stderr_tail) else "cache-unverified"
         return event, probe_note + "cached payload did not completely decode: " + diagnostic[-400:]
     if count_note:
         return "cache-unverified", count_note + " but full decode had the expected count"
@@ -400,7 +399,7 @@ def render_static(
     if not dynamic and plan.camera.provenance != "user":
         return _fail(ExportError("static render requires explicit manual ('user') camera locks"))
 
-    # Reserve even inactive media before reading a potentially long source.
+    # 1. Reserve even inactive media before reading a potentially long source.
     # All numbered attempts stay in this same directory under the project lock.
     try:
         out_path = Path(out_path)
@@ -449,7 +448,7 @@ def render_static(
         return _fail(ExportError("portrait framing requires a new automatic vertical draft"))
     with ExitStack() as resources:
         inputs = None
-        # 1. source immutability (pre) - also the anchor for cache identity
+        # 2. Source immutability (pre) also anchors cache identity.
         try:
             if portrait is not None:
                 from vibecut.analysis.edge_inputs import EdgeInputs
@@ -464,7 +463,7 @@ def render_static(
         except SourceChangedError as exc:
             return _fail(exc)
         except OSError as exc:
-            return _fail(ExportError(f"source unreadable: {exc}"))
+            return _fail(ExportError(f"source unreadable: {exc}。请检查存储设备和读取权限，恢复原片路径后重试"))
         try:
             reserved.update(check_destination())
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -503,7 +502,7 @@ def render_static(
         elif on_ready is not None:
             on_ready()
 
-    # 2. build argv; temp file in the OUTPUT directory (same volume -> atomic).
+    # Build argv with a temp file in the OUTPUT directory (same volume -> atomic).
     # The temp name carries the FULL job_id (uuid) and is exclusively ours:
     # we never delete or overwrite a path we did not create ourselves.
     tmp_out = out_path.with_name(f".{temporary_label(out_path)}.tmp-{job_id}.partial")
@@ -561,8 +560,8 @@ def render_static(
             res = tools.run(argv, timeout_s=config.timeout_s, cancel_event=cancel_event)
             if res.cancelled or res.timed_out:
                 return res
-            if not res.pipes_drained:
-                raise ArtifactProcessError("incomplete output decode diagnostics")
+            if not complete_diagnostics(res):
+                raise ArtifactProcessError("incomplete output decode diagnostics。成片解码信息未读完，请重试")
             # ffmpeg_argv pins -loglevel error. Preserve actual decode errors.
             if dynamic and res.returncode == 0 and not res.stderr_tail.strip():
                 _check_frame_count(_decoded_frame_count(res.stdout_tail))
@@ -648,6 +647,10 @@ def render_static(
                 staged.record_write(tmp_out)
             _check_output_folder(folder)
             _check_staged(staged, tmp_out)
+            # Incomplete diagnostics prove neither hardware failure nor a bad
+            # cache entry. Stop before fallback and check the CPU retry as well.
+            if not (result.cancelled or result.timed_out) and not complete_diagnostics(result):
+                raise ArtifactProcessError("incomplete ffmpeg diagnostics。编码或封装信息未读完，未提交视频，请重试")
             return result
 
         res = run_encoder(argv)

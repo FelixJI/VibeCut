@@ -913,3 +913,52 @@ def test_failed_view_batch_never_reaches_model_and_retry_reuses_prior_batch(
     assert resumed.metering.cache["observation_batches_hit"] == 1
     assert produced == [8, 6, 6, 8, 6]
     assert [r["images"] for r in lm.chat_calls] == [8, 6, 8, 6, 0]
+
+
+@requires_ffmpeg
+def test_full_candidate_list_refines_only_the_new_view_before_reusing_its_selection(lm, tools, tmp_path):
+    from conftest import _encode_gray_video
+    from vibecut.analysis.sampling import plan_sampling
+    from vibecut.media.probe import probe_source
+    from vibecut.media.proxy import ensure_proxy
+
+    # At 12 s the last detailed picture is still visible. The following
+    # 59 frames of a centred four-second offer would be completely black.
+    fps = Fraction(30)
+    stripes = (bytes(16) + bytes([230]) * 16) * 10 * 160
+    frames = [stripes] * 361 + [bytes(len(stripes))] * 359
+    raw = _encode_gray_video(tools, tmp_path / "tail.mp4", frames, 320, 160, fps, crf=4)
+    source = probe_source(raw, tools, declared_projection="equirect")
+    cache = Cache(tmp_path / "cache")
+    asset = ensure_proxy(source, tools, cache)
+    image = "s01.p+180"
+    fill_observe_script(lm, 3)
+    for reply in lm.chat_script:
+        for item in reply["content"]["observations"]:
+            item.update(person_framing="absent", subjects=["stripes"],
+                        quality="good" if item["img_id"] == image else "poor")
+    args = (source, asset, tools, cache, _config(), parse_focus("风景优先，剪出4秒"))
+    transport = LoopbackTransport(lm.base_url)
+    # An explicit sampling plan retains the unmodified candidates.
+    control = plan_sampling(Fraction(24), samples=3, verified_fps=fps)
+    lm.chat_script.append({"content": {"selections": []}})
+    base = analyze(*args, project_fps=fps, transport=transport, sampling_plan=control)
+    assert base.plan_status == "empty" and len(base.candidates) == 24
+    assert not any(c.view_id == "p+180" and c.start_rel <= 12 < c.end_rel for c in base.candidates)
+
+    lm.chat_script.append({"content": select_payload([
+        dict(candidate_id="c0025", img_ids=[image], relevance=0.97, confidence=0.91, reason="clear"),
+    ])})
+    new = analyze(*args, project_fps=fps, transport=transport)
+    assert len(new.candidates) == 24 and len(set(base.candidates) & set(new.candidates)) == 23
+    assert {c.view_id for c in base.candidates} == {c.view_id for c in new.candidates}
+    assert new.observations == base.observations and new.metering.cache["observation_batches_hit"] == 6
+    assert new.metering.cache["edge_windows_miss"] == 1 and new.metering.cache["edge_black_miss"] == 1
+    assert new.metering.request_count == 1 and new.metering.cache["selection"] == "miss"
+    take, = new.plan.segments
+    assert (take.cut_in_rel, take.cut_out_rel) == (Fraction(241, 30), Fraction(361, 30))
+    assert (take.evidence[0].img_id, take.evidence[0].time_rel) == (image, 12)
+    hot = analyze(*args, project_fps=fps, transport=transport)
+    assert hot.plan == new.plan and hot.metering.request_count == 0
+    assert hot.metering.cache["edge_frames_decoded"] == 0 and hot.metering.cache["selection"] == "hit"
+    assert [c["images"] for c in lm.chat_calls] == [8, 6] * 3 + [0, 0]

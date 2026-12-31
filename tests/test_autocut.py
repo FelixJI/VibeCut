@@ -998,3 +998,77 @@ def test_autocut_never_publishes_a_false_preview(tmp_path, monkeypatch, capsys, 
         assert draft.read_bytes() == b"competing writer"
     else:
         assert json.loads(draft.read_text(encoding="utf-8"))["status"] == ("succeeded" if status == "empty" else status)
+
+
+@requires_ffmpeg
+def test_one_fps_autocut_keeps_the_selected_frame_and_sound_after_reopen(tools, tmp_path):
+    from conftest import _encode_gray_video
+
+    # The high-scoring picture only exists at 2s. A one-second window
+    # centred on it would start halfway through the preceding picture.
+    black = bytes([16]) * (640 * 320)
+    flash = bytes([235]) * len(black)
+    pano = _encode_gray_video(tools, tmp_path / "flash.mp4", [black, black, flash, black], 640, 320, F(1))
+    tone = make_tone_audio(tools, tmp_path / "cue.m4a", seconds=4, onset_s=2.15)
+    src = mux_av(tools, pano, tone, tmp_path / "slow.mp4", audio_offset_s=0)
+    root = tmp_path / "project"
+    preview = tmp_path / "preview.mp4"
+    lm = OfflineLM().start()
+    try:
+        fill_observe_script(lm, 1)
+        lm.chat_script.append({"content": select_payload([
+            dict(candidate_id="c0001", img_ids=["s00.eq+150"], relevance=.98, confidence=.95, reason="flash"),
+        ])})
+        assert run("autocut", root, src, preview, "--focus", "风景优先，剪出1秒", "--samples", 1,
+                   "--projection", "equirect", "--endpoint", lm.base_url, "--cpu") == 0
+        assert len(lm.chat_calls) == 3
+    finally:
+        lm.stop()
+    draft = preview.with_suffix(".analysis.json")
+    shot, = json.loads(draft.read_bytes())["plan"]["segments"]
+    assert F(shot["cut_in_rel"]) == 2 and F(shot["cut_out_rel"]) == 3
+    assert shot["evidence"][0]["time_rel"] == "2/1"
+    other = tmp_path / "tall.mp4"
+    assert run("render-sequence", root, draft, other, "--from-analysis", "--aspect", "9:16",
+               "--preview", "--cpu") == 0
+    for file in (preview, other):
+        pixels = center_pixels(tools, file)
+        assert len(pixels) == 1 and pixels[0] > 200
+        assert audio_onset_seconds(tools, file) == pytest.approx(.15, abs=.03)
+
+
+@requires_ffmpeg
+def test_coverage_replans_the_same_recommendations_and_distinguishes_missing_evidence(tools, tmp_path, capsys):
+    src = make_marker_equirect(tools, tmp_path / "whole.mp4", yaw_deg=-90, pitch_deg=0, span_deg=9, frames=120)
+    root = tmp_path / "旅行"
+    first = tmp_path / "initial.mp4"
+    lm = OfflineLM().start()
+    try:
+        fill_observe_script(lm, 2)
+        recommend(lm)
+        args = ["--focus", "风景优先，首中尾各选一段，剪出4秒", "--samples", 2,
+                "--projection", "equirect", "--endpoint", lm.base_url]
+        assert run("autocut", root, src, first, "--cpu", *args) == 0
+        assert "首中尾覆盖 2/3" in capsys.readouterr().out
+        draft = first.with_suffix(".analysis.json")
+        original = draft.read_bytes()
+        data = json.loads(original)
+        detail, = (d for d in data["diagnostics"] if d["stage"] == "coverage")
+        assert data["plan_status"] == "complete" and detail["status"] == "partial"
+        assert detail["missing"] == ["中段"] and "没有中段的图像证据" in detail["message"]
+        assert [row["time_rel"] for row in detail["matches"]] == ["1/1", "3/1"]
+        assert data["metering"]["request_count"] == 5
+        for mode in ("focus", "2"):
+            assert run("analyze", root, src, *args, "--coverage", mode, "--json") == 0
+            replay = json.loads(capsys.readouterr().out)
+            assert replay["metering"]["request_count"] == 0
+            assert replay["metering"]["cache"]["selection"] == "hit"
+            reports = [d for d in replay["diagnostics"] if d["stage"] == "coverage"]
+            if mode == "focus":
+                assert not reports
+            else:
+                assert len(reports) == 1 and reports[0]["covered"] == 2 and reports[0]["status"] == "complete"
+        assert len(lm.chat_calls) == 5 and draft.read_bytes() == original
+    finally:
+        lm.stop()
+    assert len(center_pixels(tools, first)) == 120

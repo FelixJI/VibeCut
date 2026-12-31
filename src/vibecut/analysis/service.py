@@ -35,6 +35,7 @@ from vibecut.analysis.candidates import discover_candidates, observed_candidates
 from vibecut.analysis.framing import compare_person_moments, person_candidates, person_samples, recurring_views, stable_person_spans
 from vibecut.analysis.errors import AIUnavailableError, AnalysisError, BudgetExhaustedError, ExtractionError, ModelCancelledError, SourceUnavailableError
 from vibecut.analysis.features import compute_features, features_from_json, features_to_json
+from vibecut.analysis.coverage import describe_coverage, resolve_coverage
 from vibecut.analysis.focus import FocusSpec
 from vibecut.analysis.model import ModelClient
 from vibecut.analysis.plan import ANALYSIS_SCHEMA_VERSION, AnalysisResult, CandidateWindow, MeteringReport, Observation, SelectionPlan
@@ -135,6 +136,7 @@ def analyze(
     selection_params: SelectionParams | None = None,
     sampling_plan: SamplingPlan | None = None,
     project_fps: Fraction | None = None,
+    coverage: str = "auto",
 ) -> AnalysisResult:
     """Run the full bounded analysis; returns a result object, never raises.
 
@@ -166,6 +168,14 @@ def analyze(
 
     try:
         validate_endpoint(config.endpoint)
+        # Use the unchanged model decisions for local allocation. Leave
+        # explicit sampling experiments unchanged unless requested.
+        try:
+            mode = resolve_coverage(focus.text, coverage) if sampling_plan is None or coverage != "auto" else None
+        except ValueError as exc:
+            raise AnalysisError(str(exc), stage="validation", code="invalid-coverage") from exc
+        if mode:
+            metering.budget["coverage"] = mode
         if project_fps is not None and (not isinstance(project_fps, Fraction) or project_fps <= 0):
             raise AnalysisError("project_fps must be a positive Fraction", stage="validation",
                                 code="invalid-project-fps")
@@ -272,11 +282,15 @@ def analyze(
         if focus.priority == "person":
             candidates = person_candidates(candidates, observations, max_candidates=config.max_candidates)
         elif sampling_plan is None:
-            base_count = len(candidates)
+            original_ids = {c.candidate_id for c in candidates}
             candidates = observed_candidates(candidates, observations, sampling,
                                              verified_fps=asset_timing.fps, max_candidates=config.max_candidates,
-                                             min_take_s=selection_params.min_take_s)
-            if len(candidates) > base_count:
+                                             min_take_s=selection_params.min_take_s, focus=focus,
+                                             project_fps=project_fps, max_segment_s=selection_params.max_segment_s)
+            # Replacing a duplicate changes the pictures, even at a full
+            # budget. Only the new windows need local edge verification.
+            added = tuple(c for c in candidates if c.candidate_id not in original_ids)
+            if added:
                 from vibecut.analysis.edges import refine_edges, signal_reader
 
                 with _StageTimer(metering, "shot-edges"):
@@ -285,15 +299,16 @@ def analyze(
                         metering, cancel_event, time.monotonic() + config.ffmpeg_timeout_s,
                         pending=pending_source_checks, inputs=edge_inputs,
                     )
-                    candidates = candidates[:base_count] + refine_edges(
-                        candidates[base_count:], observations, sampling, asset_timing.fps, selection_params.min_take_s,
+                    retained = tuple(c for c in candidates if c.candidate_id in original_ids)
+                    candidates = retained + refine_edges(
+                        added, observations, sampling, asset_timing.fps, selection_params.min_take_s,
                         read, project_fps=project_fps,
                     )
 
         with _StageTimer(metering, "select"):
             plan, select_diagnostics = _select(
                 source, asset, cache, client, config, focus, candidates, observations,
-                sampling, metering, cancel_event, selection_params,
+                sampling, metering, cancel_event, selection_params, project_fps, mode,
             )
         if cancel_event.is_set():
             raise ModelCancelledError("cancelled before result validation")
@@ -510,8 +525,17 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
     return observations, partial_reason
 
 
-def _select(source, asset, cache, client, config, focus, candidates, observations, sampling, metering, cancel_event, selection_params):
+def _select(source, asset, cache, client, config, focus, candidates, observations, sampling,
+            metering, cancel_event, selection_params, project_fps=None, coverage_mode=None):
     diagnostics: list[dict] = []
+    def finish(plan, selections):
+        if coverage_mode:
+            diagnostics.append(describe_coverage(
+                coverage_mode, sampling.duration_s, plan, selections,
+                selection_params.min_take_s, selection_params.max_segments, candidates,
+            ))
+        return plan, diagnostics
+
     obs_by_view_time: dict[tuple[str, Fraction], Observation] = {}
     for o in observations:
         obs_by_view_time[(o.view_id, o.time_rel)] = o
@@ -535,7 +559,7 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
         diagnostics.append({"stage": "select", "code": "no-person-framing",
                             "message": "没有同一机位的清晰人物构图证据，请人工复核候选。"})
         plan = build_selection_plan(candidates, (), focus, sampling.duration_s, selection_params)
-        return replace(plan, shortfall_reason=diagnostics[-1]["message"]), diagnostics
+        return finish(replace(plan, shortfall_reason=diagnostics[-1]["message"]), ())
     if compare_person_moments(focus, sampling.duration_s):
         repeated = recurring_views(candidates, observations, focus.target_duration_s)
         spans = stable_person_spans(observations, focus.target_duration_s)
@@ -607,11 +631,13 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
 
     duration = sampling.duration_s
     plan = build_selection_plan(candidates, tuple(selections), focus, duration, selection_params,
-                                direction_of=direction_of, observations=observations)
+                                direction_of=direction_of, observations=observations,
+                                verified_fps=source.video.fps, project_fps=project_fps,
+                                coverage_mode=coverage_mode)
     if focus.priority == "person" and selections and not plan.segments:
         diagnostics.append({"stage": "select", "code": "no-usable-person-cut",
                             "message": "裁切后没有满足时长和人物构图要求的片段，请复核候选。"})
-    return plan, diagnostics
+    return finish(plan, selections)
 
 
 def _selections_from_meta(items, candidates, evidence):
