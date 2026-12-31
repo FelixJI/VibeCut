@@ -143,6 +143,47 @@ class _StageTimer:
         self.metering.stage_timings[self.name] = self.metering.stage_timings.get(self.name, 0.0) + (time.monotonic() - self.start)
 
 
+@dataclass(frozen=True)
+class PreparedModel:
+    config: AnalysisConfig
+    client: ModelClient
+    info: dict
+
+
+def _client(config, metering, transport=None):
+    transport = transport or LoopbackTransport(config.endpoint, request_timeout_s=config.model_timeout_s)
+    return ModelClient(
+        transport, config.model_id, metering=metering,
+        request_timeout_s=config.model_timeout_s, temperature=config.temperature, selection_max_tokens=config.selection_max_tokens,
+        max_model_requests=config.max_model_requests, total_model_budget_s=config.total_model_budget_s,
+        max_request_input_bytes=config.max_request_input_bytes,
+        max_images_per_request=config.max_images_per_request, max_repair_retries=config.max_repair_retries,
+    )
+
+
+def model_report(config, *, cancel_event=None, transport=None):
+    """One inventory only. No file, tool discovery, loading, or inference."""
+    validate_endpoint(config.endpoint)
+    usage = MeteringReport(budget=config.budget_json())
+    client = _client(config, usage, transport)
+    try:
+        info = client.probe(cancel_event=cancel_event, allow_jit_load=config.allow_jit_load)
+        report = {"ok": True, "model": info}
+    except AnalysisError as exc:
+        report = {"ok": False, **exc.diagnostic}
+    rows = [{"id": row.id, "vision": row.vision, "state": row.state} for row in client.options]
+    return {**report, "models": rows, "probe_count": usage.to_json()["probe_count"]}
+
+
+def prepare_model(config, *, cancel_event=None, transport=None):
+    validate_endpoint(config.endpoint)
+    metering = MeteringReport(budget=config.budget_json())
+    client = _client(config, metering, transport)
+    with _StageTimer(metering, "model-probe"):
+        info = client.probe(cancel_event=cancel_event, allow_jit_load=config.allow_jit_load)
+    return PreparedModel(config, client, info)
+
+
 def analyze(
     source: MediaSource,
     asset: Optional[NormalizedAsset],
@@ -157,6 +198,7 @@ def analyze(
     sampling_plan: SamplingPlan | None = None,
     project_fps: Fraction | None = None,
     coverage: str = "auto",
+    prepared: PreparedModel | None = None,
 ) -> AnalysisResult:
     """Run the full bounded analysis; returns a result object, never raises.
 
@@ -173,7 +215,9 @@ def analyze(
     adjusted shot boundaries. It does not change how images are sampled.
     """
     cancel_event = cancel_event or threading.Event()
-    metering = MeteringReport(budget=config.budget_json())
+    if prepared is not None and (prepared.config != config or transport is not None):
+        raise ValueError("model preflight does not match analysis")
+    metering = prepared.client.metering if prepared else MeteringReport(budget=config.budget_json())
     diagnostics: list[dict] = []
     observations: list[Observation] = []
     plan: Optional[SelectionPlan] = None
@@ -277,25 +321,20 @@ def analyze(
             # [start, end) while making the window edges real frame boundaries.
             candidates = _align_candidates_to_frames(candidates, asset_timing.fps, sampling.duration_s)
 
-        transport = transport or LoopbackTransport(config.endpoint, request_timeout_s=config.model_timeout_s)
-        client = ModelClient(
-            transport, config.model_id, metering=metering,
-            request_timeout_s=config.model_timeout_s, temperature=config.temperature, selection_max_tokens=config.selection_max_tokens,
-            max_model_requests=config.max_model_requests, total_model_budget_s=config.total_model_budget_s,
-            max_request_input_bytes=config.max_request_input_bytes,
-            max_images_per_request=config.max_images_per_request, max_repair_retries=config.max_repair_retries,
-        )
-
-        try:
-            with _StageTimer(metering, "model-probe"):
-                model_info = client.probe(cancel_event=cancel_event, allow_jit_load=config.allow_jit_load)
-        except AIUnavailableError as exc:
-            diagnostics.append(exc.diagnostic)
-            return AnalysisResult(
-                status="ai-unavailable", plan_status=None, source_id=source.source_id, asset_id=asset_id,
-                focus=focus.to_json(), plan=None, candidates=candidates, observations=(),
-                model_info={"requested_id": config.model_id}, diagnostics=tuple(diagnostics), metering=metering,
-            )
+        if prepared is not None:
+            client, model_info = prepared.client, prepared.info
+        else:
+            client = _client(config, metering, transport)
+            try:
+                with _StageTimer(metering, "model-probe"):
+                    model_info = client.probe(cancel_event=cancel_event, allow_jit_load=config.allow_jit_load)
+            except AIUnavailableError as exc:
+                diagnostics.append(exc.diagnostic)
+                return AnalysisResult(
+                    status="ai-unavailable", plan_status=None, source_id=source.source_id, asset_id=asset_id,
+                    focus=focus.to_json(), plan=None, candidates=candidates, observations=(),
+                    model_info={"requested_id": config.model_id}, diagnostics=tuple(diagnostics), metering=metering,
+                )
 
         with _StageTimer(metering, "observe"):
             observations, partial_reason = _observe(
@@ -524,7 +563,8 @@ def _observe(source, asset, tools, cache, client, config, sampling, metering, ca
                     source_fingerprint=source.content_fingerprint, asset_id=asset.asset_id,
                     tool_identity=build, sampling_identity=image_sampling,
                     model_id=client.model_id or "", batch=batch,
-                    inference_parameters={"temperature": config.temperature, "max_tokens": client.max_tokens},
+                    inference_parameters={"temperature": config.temperature, "max_tokens": client.max_tokens,
+                                          "origin": client.origin(config.endpoint)},
                 )
                 meta = {iid: (tt, v.view_id) for iid, tt, v in img_metas}
                 hit = cache.get(key)
@@ -637,7 +677,8 @@ def _select(source, asset, cache, client, config, focus, candidates, observation
         model_id=client.model_id or "", focus_json=request_focus,
         candidates=[c.to_json() for c in candidates],
         observations=[o.to_json() for o in observations],
-        inference_parameters={"temperature": config.temperature, "max_tokens": config.selection_max_tokens},
+        inference_parameters={"temperature": config.temperature, "max_tokens": config.selection_max_tokens,
+                              "origin": client.origin(config.endpoint)},
     )
     hit = cache.get(key)
     if hit is not None:

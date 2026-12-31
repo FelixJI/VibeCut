@@ -603,6 +603,7 @@ def test_redirected_output_folder_cannot_block_restoring_a_source(tmp_path, monk
     monkeypatch.setattr(Project, "check_revision", before_commit)
     monkeypatch.setattr(cli, "_resolve_tools", object)
     monkeypatch.setattr(cli, "_probe_or_exit", probe)
+    monkeypatch.setattr(service.ModelClient, "probe", lambda self, **kwargs: {"id": "fixture"})
     monkeypatch.setattr(service, "analyze", analyze)
     monkeypatch.setattr(cli, "_write_result_noclobber", race)
     assert run("autocut", project.path, src, out, "--focus", "风景") == 5
@@ -978,6 +979,7 @@ def test_autocut_never_publishes_a_false_preview(tmp_path, monkeypatch, capsys, 
                               focus={}, plan=plan, candidates=(), observations=(), model_info=None,
                               diagnostics=({"stage": "select", "message": "no selection"},), metering=MeteringReport())
 
+    monkeypatch.setattr(service.ModelClient, "probe", lambda self, **kwargs: {"id": "fixture"})
     monkeypatch.setattr(service, "analyze", analyze)
     if status == "late":
         publish = cli._write_result_noclobber
@@ -1118,3 +1120,122 @@ def test_marked_image_drives_preview_and_replay_without_a_second_model_call(tool
     for path in (preview, portrait):
         pixels = list(center_pixels(tools, path))
         assert len(pixels) == 60 and min(pixels) > 180
+
+
+def test_check_model_never_starts_media_or_loads_and_only_falls_back_on_404(monkeypatch, capsys):
+    from vibecut.analysis.transport import LoopbackTransport
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("model inventory must not touch a project, media tools or chat")
+
+    calls = []
+    status = 404
+
+    def listing(self, path, **kwargs):
+        calls.append(path)
+        if path != "/v1/models":
+            return status, {}
+        return 200, {"data": [{"id": "camera"}]}
+
+    monkeypatch.setattr(cli, "_resolve_tools", unexpected)
+    monkeypatch.setattr(Project, "load", unexpected)
+    monkeypatch.setattr(Project, "create", unexpected)
+    monkeypatch.setattr(LoopbackTransport, "post_json", unexpected)
+    monkeypatch.setattr(LoopbackTransport, "get_json", listing)
+    assert run("check-model", "--json") == 4
+    report = json.loads(capsys.readouterr().out)
+    assert report["code"] == "model-choice-required" and report["probe_count"] == 3
+    assert report["models"] == [{"id": "camera", "state": None, "vision": None}]
+    assert calls == ["/api/v1/models", "/api/v0/models", "/v1/models"]
+    assert run("check-model", "--model", "camera", "--json") == 0
+    info = json.loads(capsys.readouterr().out)["model"]
+    assert info["id"] == "camera" and info["state"] is None and info["vision"] is None
+    calls.clear()
+    status = 401
+    assert run("check-model", "--json") == 4
+    assert json.loads(capsys.readouterr().out)["code"] == "probe-error"
+    assert calls == ["/api/v1/models"]
+    assert run("check-model", "--endpoint", "https://example.invalid") == 2
+    assert calls == ["/api/v1/models"]
+
+
+def test_output_appearing_during_model_listing_does_not_register_the_source(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from test_contracts import make_source
+    from vibecut.analysis import service
+    from vibecut.analysis.transport import LoopbackTransport
+
+    src = tmp_path / "clip.mp4"
+    src.write_bytes(b"fixture")
+    out = tmp_path / "draft.mp4"
+    existing = out.with_suffix(".analysis.json")
+    project = Project.create(tmp_path / "editor")
+    project.save()
+    before = project.path.read_bytes()
+    monkeypatch.setattr(cli, "_resolve_tools", object)
+    monkeypatch.setattr(cli, "_probe_or_exit", lambda *args: (replace(make_source(), path=str(src)), 0))
+
+    def listing(self, path, **kwargs):
+        existing.write_bytes(b"other work")
+        return 200, {"models": [{"key": "disk", "type": "llm", "capabilities": {"vision": True},
+                                "loaded_instances": [{"id": "instance"}]}]}
+
+    monkeypatch.setattr(LoopbackTransport, "get_json", listing)
+    monkeypatch.setattr(service, "analyze", lambda *a, **kw: pytest.fail("conflicting output"))
+    assert run("autocut", project.path, src, out, "--focus", "风景") == 5
+    assert existing.read_bytes() == b"other work" and not out.exists()
+    assert project.path.read_bytes() == before
+
+
+@requires_ffmpeg
+def test_autocut_checks_instance_before_proxy_reuses_name_and_keeps_cache_origins_separate(
+    tmp_path, tools, monkeypatch, capsys,
+):
+    from vibecut.analysis import service
+    from vibecut.media import proxy
+
+    src = make_marker_equirect(tools, tmp_path / "marker.mp4", yaw_deg=-90, pitch_deg=0, span_deg=9, frames=120)
+    root = tmp_path / "editor"
+    dest = tmp_path / "output" / "test.mp4"
+    a = OfflineLM(model_id="camera").start()
+    b = OfflineLM(model_id="camera").start()
+    try:
+        with monkeypatch.context() as mp:
+            def stop(*args, **kwargs):
+                pytest.fail("should not start media preparation")
+
+            mp.setattr(proxy, "ensure_proxy", stop)
+            mp.setattr(service, "_cheap_features", stop)
+            args = ["autocut", root, src, dest, *focus_args(a)]
+            assert run(*args, "--model", "missing") == 4
+            assert "model-not-found" in capsys.readouterr().err
+            a.model_state = "not-loaded"
+            assert run(*args, "--model", "camera") == 4
+            assert "model-not-loaded" in capsys.readouterr().err
+            assert not a.chat_calls and not (root / PROJECT_FILENAME).exists()
+            assert not dest.parent.exists() and not (root / ".vibecut-cache").exists()
+
+        def preview(lm, target, expected, *options):
+            start = len(lm.chat_calls)
+            if expected:
+                fill_observe_script(lm, 2)
+                recommend(lm)
+            assert run("autocut", root, src, target, *focus_args(lm), *options) == 0
+            data = json.loads(target.with_suffix(".analysis.json").read_bytes())
+            meter = data["metering"]
+            assert meter["probe_count"] == 2  # newer API absent, legacy inventory succeeds
+            assert len(lm.chat_calls) - start == meter["request_count"] == expected
+            assert data["model"]["id"] == "camera"
+            assert all(chat["model"] == "camera" for chat in lm.chat_calls)
+            assert int(run_ffprobe_json(tools, target)["streams"][0]["nb_frames"]) == 120
+            return meter["cache"]
+
+        a.model_state = "loaded"
+        preview(a, dest, 5)
+        other = preview(b, tmp_path / "other.mp4", 5, "--model", "camera")
+        assert other["cheap_features"] == "hit" and other["selection"] == "miss"
+        repeat = preview(a, tmp_path / "same.mp4", 0, "--model", "camera")
+        assert repeat["observation_batches_hit"] == 4 and repeat["selection"] == "hit"
+    finally:
+        a.stop()
+        b.stop()

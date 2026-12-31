@@ -51,7 +51,7 @@ def _parse_fps(text: str) -> Fraction:
     return fps
 
 
-def _analysis_arguments(parser: argparse.ArgumentParser) -> None:
+def _analysis_arguments(parser: argparse.ArgumentParser, *, autocut: bool = False) -> None:
     parser.add_argument("project", type=Path, help="工程目录或已有的 vibecut.project.json")
     parser.add_argument("input", type=Path, help="标准单目全景原片（SDR）")
     focus = parser.add_argument_group("剪辑重点与原片")
@@ -68,7 +68,8 @@ def _analysis_arguments(parser: argparse.ArgumentParser) -> None:
     model = parser.add_argument_group("本地视觉模型")
     model.add_argument("--endpoint", default="http://127.0.0.1:1234",
                        help="回环服务地址，默认 http://127.0.0.1:1234")
-    model.add_argument("--model", default=None, help="模型 ID（默认 qwen3.8-27b@q4_k_xl，探测核实）")
+    model.add_argument("--model", help="模型实例 ID，默认仅选择唯一确认已加载的视觉实例" if autocut
+                       else "模型 ID（默认 qwen3.8-27b@q4_k_xl，探测核实）")
     model.add_argument("--allow-jit-load", action="store_true",
                        help="允许首次推理加载未就绪的模型，默认关闭")
 
@@ -198,7 +199,7 @@ def _build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     preview = p_auto.add_argument_group("平面预览")
-    _analysis_arguments(p_auto)
+    _analysis_arguments(p_auto, autocut=True)
     p_auto.add_argument("output", type=Path, help="新预览 .mp4，旁边同时保存同名 .analysis.json")
     preview.add_argument("--aspect", choices=("16:9", "9:16"), default="16:9", help="预览画幅，默认 16:9")
     preview.add_argument("--source-fps", action="store_true", help="按原片帧率预览，保留既有工程帧率设置")
@@ -209,6 +210,13 @@ def _build_parser() -> argparse.ArgumentParser:
     preview.add_argument("--cpu", action="store_true", help="只用 CPU 预览")
     preview.add_argument("--render-timeout", type=float, default=600.0, help="预览渲染限时，默认 600 秒")
     p_auto.set_defaults(preview=True, accept_derived=False, unique_suffix=False, json=False)
+    check = sub.add_parser("check-model", help="只查询本机模型清单，无需视频或工程")
+    check.add_argument("--endpoint", default="http://127.0.0.1:1234", help="本机回环地址")
+    check.add_argument("--model", help="明确选择的模型 ID，默认仅接受唯一确认已加载的视觉模型")
+    check.add_argument("--allow-jit-load", action="store_true", help="模拟试剪时允许按需加载，本命令不加载")
+    check.add_argument("--timeout", type=float, default=10, help="全部查询限时，默认 10 秒")
+    check.add_argument("--json", action="store_true", help="输出清单检查结果")
+
     p_cast = sub.add_parser("cast-candidates", help="experiment: infer recurring subjects from local perspective images")
     p_cast.add_argument("manifest", type=Path, help="verified image and window manifest")
     p_cast.add_argument("output", type=Path, help="new candidate evidence JSON")
@@ -1026,16 +1034,13 @@ def _autocut_project(args):
     return project, draft, new_project, folder, check_output
 
 
-def _register_autocut_source(project, source, new_project, output_dir):
+def _stage_autocut_source(project, source, new_project):
     if new_project:
         project.fps = source.video.fps
     previous = project.sources.get(source.source_id)
     project.add_source(source)
-    output_dir.mkdir(parents=True, exist_ok=True)
     registered = project.sources[source.source_id]
-    if registered != previous:
-        project.save()
-    return registered
+    return registered, registered != previous
 
 
 def _can_print(text):
@@ -1079,6 +1084,42 @@ def _preview_analysis_locked(args, project, tools, payload, draft, folder):
     return _render_plan_locked(args, project, tools, plan, output_folder=folder)
 
 
+def _check_local_model(args):
+    from vibecut.analysis.errors import AnalysisError
+    from vibecut.analysis.service import AnalysisConfig, model_report
+
+    if args.model is not None and not args.model.strip():
+        raise ValueError("--model 不能为空，请填写模型 ID 或省略此参数")
+    config = AnalysisConfig(endpoint=args.endpoint, model_id=args.model, model_timeout_s=args.timeout,
+                            total_model_budget_s=args.timeout, allow_jit_load=args.allow_jit_load)
+    try:
+        report = model_report(config)
+    except AnalysisError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_USAGE
+
+    if args.json:
+        print(_stdout_json(report))
+    elif report["ok"]:
+        info = report["model"]
+        state = "已加载" if info["state"] == "loaded" else ("未加载，试剪时才按需加载" if info.get("jit_load") else "加载状态未知")
+        vision = "清单声明支持图像" if info["vision"] else "图像能力未知"
+        print(f"选中 {info['id']!r}  {state}  {vision}")
+        print("仅核对模型清单，本次未加载或推理。试剪时会重新查询。")
+    else:
+        print(f"清单检查未通过 [{report['code']}] {report['message']}", file=sys.stderr)
+        for row in report["models"]:
+            state = {"loaded": "已加载", "not-loaded": "未加载", None: "加载状态未知"}.get(row["state"], "未就绪")
+            vision = {True: "支持图像", False: "不支持图像", None: "图像能力未知"}[row["vision"]]
+            name = row["id"]
+            option = repr(name)
+            if (row["vision"] is not False and row["state"] in ("loaded", None)
+                    and _can_print(name) and not any(s in name for s in "'‘’‚‛")):
+                option = f"--model='{name}'"
+            print(f"  {option}  {state}  {vision}", file=sys.stderr)
+    return EXIT_OK if report["ok"] else EXIT_RENDER
+
+
 def _cmd_analyze(args: argparse.Namespace) -> int:
     import threading
 
@@ -1086,7 +1127,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     from vibecut.analysis.errors import AnalysisError
     from vibecut.analysis.focus import FocusError
     from vibecut.analysis.sampling import parse_sample_time
-    from vibecut.analysis.service import DEFAULT_MODEL, analyze
+    from vibecut.analysis.service import DEFAULT_MODEL, analyze, prepare_model
     from vibecut.analysis.transport import validate_endpoint
     from vibecut.core.cache import Cache
 
@@ -1104,7 +1145,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         print(f"error: --focus: {exc}", file=sys.stderr)
         return EXIT_USAGE
     config = AnalysisConfig(
-        endpoint=args.endpoint, model_id=args.model if args.model is not None else DEFAULT_MODEL,
+        endpoint=args.endpoint, model_id=args.model if args.model is not None or args.command == "autocut" else DEFAULT_MODEL,
         samples=args.samples, max_model_requests=args.max_requests, model_timeout_s=args.timeout,
         max_images_per_request=args.images_per_request, total_model_budget_s=args.model_budget,
         allow_jit_load=args.allow_jit_load,
@@ -1136,10 +1177,32 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
             return code
         if config.marked_times:
             config.sampling_for(source)  # Check frame boundaries and capacity before registering the source.
+        prepared = None
+        cancel_event = threading.Event()
         if autocut:
             project.check_revision()
             check_output(before_analysis=True)
-            source = _register_autocut_source(project, source, new_project, args.output.parent)
+            source, changed = _stage_autocut_source(project, source, new_project)
+            print("确认本机视觉模型", flush=True)
+            from contextlib import closing
+            from vibecut.analysis.edge_inputs import EdgeInputs
+            try:
+                with closing(EdgeInputs()) as inputs:
+                    inputs.rewind(args.input)
+                    prepared = prepare_model(config, cancel_event=cancel_event)
+                    inputs.verify()
+            except AnalysisError as exc:
+                if exc.stage == "source":
+                    print("检查模型期间原片有变化，请核对原片再试", file=sys.stderr)
+                    return EXIT_CONFLICT
+                print(f"试剪前检查失败 [{exc.code}] {exc}。请核对 --endpoint 和 --model，原名可重试。", file=sys.stderr)
+                return EXIT_RENDER
+            project.check_revision()
+            check_output(before_analysis=True)
+            print(f"将请求模型 {prepared.info['id']!r}", flush=True)
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            if changed:
+                project.save()
             check_output(before_analysis=True)
             print(f"工程  {project.path}  分析重点与候选镜头", flush=True)
         else:
@@ -1149,11 +1212,10 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
 
         cache = Cache(Path(project.path).parent / ".vibecut-cache")
 
-        cancel_event = threading.Event()
         try:
             clock = source.video.fps if autocut and args.source_fps else project.fps
             result = analyze(source, asset, tools, cache, config, focus, cancel_event=cancel_event,
-                             project_fps=clock, coverage=args.coverage)
+                             project_fps=clock, coverage=args.coverage, prepared=prepared)
         except KeyboardInterrupt:
             cancel_event.set()
             print("cancelled", file=sys.stderr)
@@ -1335,6 +1397,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "add-source": _cmd_add_source,
         "add-x6": _cmd_add_x6,
         "export": _cmd_export,
+        "check-model": _check_local_model,
         "analyze": _cmd_analyze,
         "autocut": _cmd_analyze,
         "cast-candidates": _cmd_cast_candidates,

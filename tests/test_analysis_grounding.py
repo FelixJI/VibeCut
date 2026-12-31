@@ -65,6 +65,10 @@ def test_selection_cannot_borrow_same_view_evidence_from_another_window(tmp_path
     class Client:
         model_id = "fixture"
         max_tokens = 2048
+
+        def origin(self, endpoint):
+            return {"endpoint": endpoint, "key": self.model_id, "variant": None}
+
         def select(self, focus, payload, windows, **kwargs):
             assert set(windows) == {candidate.candidate_id}
             assert len(payload) == 1
