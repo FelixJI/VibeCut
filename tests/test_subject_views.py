@@ -175,12 +175,26 @@ def test_performers_still_use_person_framing(text):
 
 @pytest.mark.parametrize("text", [
     "不要裁掉人物的头，保留完整构图", "不要剪掉人物，保留他们完整入镜的片段",
+    "不要让人物出画，保留完整构图", "避免人物被裁切", "不要拍到人物的一半",
+    "别让人物出框", "尽量别让人物的头被裁掉", "不要让人物只露一半",
     "别剪去演员", "请勿删掉舞者", "不要把人物剪掉", "请不要让人物被裁掉", "不要把人物的头裁掉",
 ])
 def test_negating_removal_keeps_person_framing(text):
     focus = parse_focus(text)
     assert focus.text == text and focus.priority == "person"
     assert not focus.exclude_terms and not excludes_people(text)
+
+
+@pytest.mark.parametrize("framing", [
+    "不要裁掉人物的头", "不要剪掉人物", "不要把人物剪掉",
+    "不要让人物出画", "避免人物被裁切", "不要拍到人物的一半",
+])
+def test_framing_constraint_preserves_the_adjacent_subject(framing):
+    rows = [picture("a", "黄色帆船"), replace(picture("b", "黄色帆船"), person_framing="primary"),
+            replace(picture("c", "人物"), person_framing="primary")]
+    for sep in ("", "，"):
+        for text in ("找湖上黄色帆船" + sep + framing, framing + sep + "找湖上黄色帆船"):
+            assert set(subject_evidence(parse_focus(text), rows)) == {"a", "b"}
 
 
 def test_protecting_people_does_not_veto_a_subject_or_clear_another_exclusion():
@@ -208,6 +222,7 @@ def test_unpunctuated_switch_keeps_the_subject_and_the_exclusion(verb, subject, 
     "请不要拍人物", "不需要人物", "不要包含人物", "不要包括人物", "请勿拍摄人物",
     "尽量别出现人物", "最好别有人", "尽可能别再让人物入镜", "最好别包含人物",
     "裁掉人物", "剪掉人物", "删掉人物", "去掉人物",
+    "不要让人物出镜", "不要让人物入画", "避免人物出现", "不要拍到人物",
     "不含人物", "请避开人物", "请剪去人物", "不要人物入镜", "别让行人出镜", "别让人物入镜",
     "不要让人物入镜", "请不要让人物入镜", "别让任何人物出镜", "不要再出现人物", "不要拍到其他人",
     "不要让画面里出现人物", "不出现人物", "不要把人物拍进去", "人物不要入镜", "人物也去掉",

@@ -79,12 +79,20 @@ _PERSON_NAMES = "|".join(sorted(set(_PERSON_TERMS + _PEOPLE_WORDS), key=lambda s
 _HINT_VERBS = "|".join((*_INCLUDE_PREFIX, "包括"))
 _PERSON_MODIFIERS = r"再|让|把|有|出现|拍[到摄]?|看到?|其他|任何|带有|(?:镜头|画面)[中里]|" + _HINT_VERBS
 _REMOVE = r"(?:[剪裁删][去掉除]|去掉|排除|避开)"
-# Negating a removal preserves the person in either word order:
-# 不要裁掉人物的头 and 不要把人物的头裁掉.
+_BODY_PART = r"(?:的?(?:头部?|脑袋|脸部?|面部|手脚?|双?脚|身体|上半身|下半身))?"
+_CROP = r"(?:裁切|裁剪|[切截裁剪]断|切掉)"
+_FRAME_LOSS = (
+    rf"(?:被|给)?(?:{_REMOVE}|{_CROP}|遮挡|挡住)"
+    r"|(?:出|移出|离开|走出|跑出)(?:画面?|框|镜头)"
+    r"|的?(?:只(?:有|露出?|剩下?|拍到))?(?:一半|一部分|半截|局部)"
+)
+# A restriction on cropping or losing the subject is a framing constraint,
+# whether it precedes the person (不要裁掉人物) or follows (避免人物被裁切).
 _KEEP_PERSON = re.compile(
     r"(?:不(?:要|许|能|可|想要?|需要|希望|应该?)?|避免|勿|" + _DONT + r")\s*(?:再\s*)?"
-    rf"(?:{_REMOVE}\s*(?={_PERSON_NAMES})|(?:把|将|让)\s*"
-    rf"(?P<person>{_PERSON_NAMES})(?:的\w{{1,3}}?)?\s*(?:被|给)?{_REMOVE})"
+    rf"(?:(?:{_REMOVE}|{_CROP})\s*(?P<after>{_PERSON_NAMES}){_BODY_PART}"
+    rf"|(?:(?:把|将|让|拍[到摄]?|看到?)\s*)?(?P<before>{_PERSON_NAMES}){_BODY_PART}\s*"
+    rf"(?:{_FRAME_LOSS}))"
 )
 _EXCLUSION = (
     r"(?:" + "|".join(_EXCLUDE_PREFIX)
@@ -101,9 +109,12 @@ _PEOPLE_AFTER = re.compile(
 )
 
 
-def focus_clauses(text: str) -> str:
-    """Resolve linked commands for matching without rewriting the model prompt."""
-    return _KEEP_PERSON.sub(r"保留\g<person>", _SWITCH.sub("，", text))
+def focus_clauses(text: str, *, count_protected: bool = False) -> str:
+    """Keep both clause boundaries when a framing instruction has no commas."""
+    # Count the protected person for priority. Do not nominate an unrelated
+    # person as the requested subject, or send a contradictory exclusion.
+    replacement = r"，\g<before>\g<after>，" if count_protected else "，"
+    return _KEEP_PERSON.sub(replacement, _SWITCH.sub("，", text))
 
 
 def excludes_people(text: str) -> bool:
@@ -311,7 +322,7 @@ def parse_focus(
 
     # Keep the user's wording intact, but never repeat a negated request
     # as an affirmative instruction in the structured selection prompt.
-    clauses = focus_clauses(text)
+    clauses = focus_clauses(text, count_protected=True)
     include = _extract_terms_after(_NEGATED_HINT.sub(" ", clauses), _INCLUDE_PREFIX)
     exclude = _extract_terms_after(clauses, _EXCLUDE_PREFIX)
 
