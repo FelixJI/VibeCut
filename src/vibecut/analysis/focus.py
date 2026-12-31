@@ -11,7 +11,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from fractions import Fraction
-from itertools import chain
 
 MAX_FOCUS_TEXT = 500
 MAX_TERMS = 4
@@ -24,8 +23,8 @@ _MINUTE_UNIT = r"(?:分[多来]?钟|min(?![A-Za-z])|分(?!辨|制|之|以[上下
 _SECONDS = r"(?:秒钟?(?:\s*半)?|[sS](?![A-Za-z]))"
 _LINK = r"(?:[，,]?(?:或[者是]?|还是)|至|到|[-−－–—~～/])"
 _RANGE = re.compile(_LINK)
-_CLOCK = re.compile(r"(?<![\d:])\d{1,2}:\d{2}(?::\d{2})?(?![\d:])")
 _DURATION_RE = re.compile(
+    r"(?P<clock>(?<!\d)(?<!\d:)\d{1,2}:\d{2}(?::\d{2})?(?![\d:]))|"
     r"(?P<negative>[-−－负]\s*)?"
     rf"(?P<range_start>{_NUMBER}\s*{_LINK}\s*)?"
     rf"(?:(?P<hours>{_NUMBER})\s*(?P<hour_unit>{_HOUR_UNIT})"
@@ -36,11 +35,14 @@ _DURATION_RE = re.compile(
     rf"|(?P<seconds>{_NUMBER})\s*{_SECONDS})"
 )
 # Only nearby qualifiers count. Do not let e.g. "原片" apply to a later total.
+_TAKE = r"只?(?:要|保留|留|选取|挑选|取|挑|剪|截取|选|来)"
+_EDGE = ("前", "后", "前面", "后面")
+_NEXT_PART = re.compile(r"(?:和|及|与|、)(?:开头|结尾|最?[前后]面?)")
 _LOCAL_BEFORE = re.compile(
     r"(?:(?:原片|原始?视频|全景视频|片源|素材|拍了|拍摄了|录了)(?:总共|一共|合计|共)?|"
     r"(?:(?:每(?:隔|小时|个?镜头|个?片段|段|次|个时刻|个|部分)?|各自?|分别|镜头|开头|开始|中间|结尾|片头|片尾)都?"
     r"|(?:尾|后|时刻|时间点)都)"
-    r"(?:只?(?:要|保留|留|选取|挑选|取|挑|剪|截取|选|来))?|第|"
+    rf"(?:{_TAKE})?|第|"
     r"(?:不要|去掉|排除|跳过|删掉)(?:片头|片尾)?(?:开头|结尾|最?[前后]面?)?)"
     r"的?(?:总?时长|长度|总?长)?(?:是|有|为|控制在|最多|最少|至少|至多|不要超过|别超过|不超过)?[:：]?(?:大概|大约|约)?$"
 )
@@ -152,70 +154,78 @@ def _amount(token: str | None) -> Fraction:
     return Fraction(f"{value}.{part.translate(_HAN_DIGITS)}") if part else Fraction(value)
 
 
+def _duration_groups(text: str) -> list[list[re.Match[str]]]:
+    """Bind linked amounts before classifying the request as a whole."""
+    groups: list[list[re.Match[str]]] = []
+    for match in _DURATION_RE.finditer(text):
+        if groups:
+            previous = groups[-1][-1]
+            link = "".join(text[previous.end():match.start()].split())
+            # A minus sign between amounts can be part of the second match.
+            # "前5秒和后3秒都不要" shares the exclusion at the end.
+            paired = (_NEXT_PART.fullmatch(link)
+                      and text[:previous.start()].rstrip().endswith(_EDGE))
+            if paired or _RANGE.fullmatch(link) or (not link and match["negative"]):
+                groups[-1].append(match)
+                continue
+        groups.append([match])
+    return groups
+
+
 def _duration_from_text(text: str, default: Fraction) -> Fraction:
     """Prefer the requested total over durations of the input and its parts."""
-    groups: list[list[re.Match[str]]] = []
-    totals: list[list[re.Match[str]]] = []
-    matches = list(_DURATION_RE.finditer(text))
+    groups = _duration_groups(text)
+    totals: list[re.Match[str]] = []
+    fallback: list[re.Match[str]] = []
     ambiguous = "无法确定唯一成片时长，请用 --target-duration 指定总秒数"
-    # Bare clocks normally name positions. A requested length in clock
-    # notation needs confirmation in seconds. Keep portrait ratios intact.
-    for stamp in _CLOCK.finditer(text):
-        if stamp[0] != "9:16" and _TOTAL_BEFORE.search(text[:stamp.start()].rstrip()):
-            raise FocusError(ambiguous)
-    local = False
-    for i, match in enumerate(matches):
-        left = matches[i - 1].end() if i else 0
-        right = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        before = "".join(text[left:match.start()].split())
-        after = "".join(text[match.end():right].split())
-        # A bare written 分 can describe a score, composition or emphasis.
+    local = recurring = False
+    for i, group in enumerate(groups):
+        first, last = group[0], group[-1]
+        left = groups[i - 1][-1].end() if i else 0
+        right = groups[i + 1][0].start() if i + 1 < len(groups) else len(text)
+        before = "".join(text[left:first.start()].split())
+        after = "".join(text[last.end():right].split())
         total = _TOTAL_BEFORE.search(before) or _TOTAL_AFTER.search(after)
-        minutes = match["minutes"] or match["hour_minutes"]
-        if (match["unit"] == "分" and not match["half"] and not match["extra"]
-                and not minutes.isdecimal() and "." not in minutes
-                and not (total or _RANGE.fullmatch(before) or _RANGE.fullmatch(after))):
+        if recurring and re.fullmatch(_TAKE, before):
+            recurring = False
             continue
-        if before.endswith("分之") or after.startswith("热度"):
-            continue
-        # In "第5秒至8秒", the second number is another position.
-        # A list like "分别留2秒、3秒" extends the same local scope.
-        connected = _RANGE.fullmatch(before) or (i and not before and match["negative"])
-        # Both amounts in 每隔一小时挑三秒 describe parts of the input.
-        if (local and text[:matches[i - 1].start()].rstrip().endswith(("每", "每隔"))
-                and re.fullmatch(r"只?(?:选取|保留|留|取|挑|剪|截取|选)", before)):
-            continue
-        if local and (connected or (before in ("、", "和", "及", "与") and not _TOTAL_AFTER.search(after))
-                      or re.fullmatch(r"(?:和|及|与|、)(?:开头|结尾|最?[前后]面?)", before)):
+        recurring = before.endswith(("每", "每隔"))
+        if local and (before in ("、", "和", "及", "与") and not _TOTAL_AFTER.search(after)
+                      or _NEXT_PART.fullmatch(before)):
             continue
         # A requested intro or outro can itself be the output.
         suffix = _LOCAL_AFTER.search(after)
         component = suffix and not (total and suffix[0].endswith(("片头", "片尾")))
         local = bool(_LOCAL_BEFORE.search(before) or component
-                     or (before.endswith(("前", "后", "前面", "后面"))
+                     or (before.endswith(_EDGE)
                          and re.match(r"^(?:都|也)?(?:不要|去掉|排除|跳过|删掉|略过)", after))
-                     or (match["hours"] and not total and (
+                     or (first["hours"] and not total and (
                          before.endswith(("全景长", "视频长")) or re.match(r"^长?的?(?:360°?)?(?:全景|视频)", after)
                      ))
                      or (not total and re.match(r"^的?(?:360°?)?全景视频", after))
-                     or (_RANGE.fullmatch(after) and before.endswith(("选", "保留", "取", "从", "在"))))
+                     or (not total and len(group) > 1
+                         and before.endswith(("选", "保留", "取", "从", "在"))))
         if local:
             continue
-        # Keep alternatives in one scope even when only the last amount
-        # has a qualifier ("10秒或20秒的短片"). A later, unrelated range
-        # must not inherit a previous target.
-        if not connected or not groups or groups[-1][-1] is not matches[i - 1]:
-            groups.append([])
-        groups[-1].append(match)
-        if total:
-            totals.append(groups[-1])
+        if before.endswith("分之") or after.startswith("热度"):
+            continue
+        # Bare clocks usually locate footage. A clock used for a requested
+        # duration needs confirmation in seconds. Preserve portrait ratios.
+        if first["clock"] and (not total or first["clock"] == "9:16"):
+            continue
+        # A bare written 分 can describe a score, composition or emphasis.
+        if (not total and len(group) == 1 and first["unit"] == "分"
+                and not first["half"] and not first["extra"]
+                and not first["minutes"].isdecimal() and "." not in first["minutes"]):
+            continue
+        (totals if total else fallback).extend(group)
 
     # Select the scope before interpreting numbers. "日落两三秒" can
     # remain a preference when the whole film has an explicit length.
     options = set()
-    for match in chain.from_iterable(totals or groups):
+    for match in totals or fallback:
         minutes = match["minutes"] or match["hour_minutes"]
-        if match["range_start"] or match["unit"] in ("分多钟", "分来钟"):
+        if match["clock"] or match["range_start"] or match["unit"] in ("分多钟", "分来钟"):
             raise FocusError(ambiguous)
         seconds = match["seconds"] or match["extra"] or match["hour_seconds"]
         value = 3600 * _amount(match["hours"]) + 60 * _amount(minutes) + _amount(seconds)
