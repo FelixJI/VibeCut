@@ -1,6 +1,7 @@
 """Long sequence commands must keep the same media, timing and publication checks."""
 
 import errno
+import os
 import threading
 from dataclasses import replace
 from fractions import Fraction as F
@@ -10,7 +11,7 @@ import pytest
 
 from conftest import decode_gray_frames, make_luma_step_video, requires_ffmpeg
 from test_sequence import sequence
-from vibecut.core.output_paths import OutputDirectory
+from vibecut.core.output_paths import OutputDirectory, OutputSnapshot
 from vibecut.core.proc import ProcResult
 from vibecut.media.probe import probe_source
 from vibecut.render import dynamic
@@ -22,7 +23,8 @@ def _result(command, error=b""):
 
 
 @requires_ffmpeg
-def test_long_command_keeps_the_cut_and_cpu_fallback(tools, tmp_path, monkeypatch):
+@pytest.mark.parametrize("interference", [None, "after-failure", "before-drain", "restore-time", "shorter-cpu"])
+def test_long_command_keeps_the_cut_and_cpu_fallback(tools, tmp_path, monkeypatch, interference):
     directory = tmp_path / "湖边 '清晨', 图[1]"
     directory.mkdir()
     src = make_luma_step_video(tools, directory / "全景 片.mp4", width=320, height=160,
@@ -38,9 +40,23 @@ def test_long_command_keeps_the_cut_and_cpu_fallback(tools, tmp_path, monkeypatc
     attempted = []
     graphs = []
 
+    def rewrite(temp):
+        before = temp.stat()
+        with temp.open("r+b") as stream:
+            stream.write(b"other work")
+        modified = before.st_mtime_ns + (0 if interference == "restore-time" else 2_000_000_000)
+        os.utime(temp, ns=(before.st_atime_ns, modified))
+        assert before.st_size == temp.stat().st_size
+
     def constrained(self, command, **options):
         if "-filter_complex" in command:
             graphs.append(command[command.index("-filter_complex") + 1])
+            if interference == "shorter-cpu" and "h264_nvenc" not in command:
+                # Removing hardware flags can put this retry below the OS limit.
+                result = original(self, command, **options)
+                assert result.returncode == 0
+                rewrite(Path(command[-1]))
+                return replace(result, pipes_drained=False)
             raise OSError(errno.E2BIG, "argument list too long")
         for option in ("-/filter_complex", "-filter_complex_script"):
             if option not in command:
@@ -49,17 +65,34 @@ def test_long_command_keeps_the_cut_and_cpu_fallback(tools, tmp_path, monkeypatc
             assert script.read_bytes() == graphs[-1].encode("utf-8")
             if "h264_nvenc" in command:
                 attempted.append(script)
-                partial = b"partial hardware output"
-                Path(command[-1]).write_bytes(partial)
+                # Use a real writer on CPU-only hosts. Its bytes and progress
+                # are genuine even though the backend failure is injected.
+                temp = Path(command[-1])
                 assert command[command.index("-progress") + 1] == "pipe:1"
-                report = f"total_size={len(partial)}\nprogress=end\n".encode()
-                return replace(_result(command, b"hardware failed"), stdout_tail=report)
+                args = tools.ffmpeg_argv("-progress", "pipe:1", "-f", "lavfi", "-i",
+                                         "color=s=160x90:d=0.2", "-c:v", "libx264",
+                                         "-f", "mp4", "-y", str(temp))
+                encoded = original(self, args, **options)
+                assert encoded.returncode == 0 and encoded.pipes_drained
+                if interference and interference != "shorter-cpu":
+                    rewrite(temp)
+                if interference == "before-drain":
+                    return replace(encoded, pipes_drained=False)
+                return replace(encoded, returncode=1, stderr_tail=b"hardware failed")
             assert script != attempted[0]
         return original(self, command, **options)
 
     monkeypatch.setattr(dynamic, "probe_backends", lambda *args: (True, True, []))
     monkeypatch.setattr(type(tools), "run", constrained)
     result = dynamic.render_sequence(plan, {source.source_id: source}, tools, out, config)
+    if interference:
+        assert result.status == "failed" and "OutputExistsError" in result.error
+        assert not out.exists() and not result.artifact
+        assert len(graphs) == (2 if interference == "shorter-cpu" else 1) and len(attempted) == 1
+        remaining, = directory.glob("*.partial")
+        assert remaining.read_bytes().startswith(b"other work")
+        assert not list(directory.glob(".vibecut-camera-*"))
+        return
     assert result.status == "succeeded", result.error
     assert len(graphs) == 2 and len(attempted) == 1
     frames = decode_gray_frames(tools, out, 160, 90)
@@ -97,7 +130,8 @@ def test_rejected_command_never_adopts_another_writers_partial(tools, tmp_path, 
                 if when == "missing":
                     return _result(command, b"Error reading the value for option 'filter_complex' from file")
                 if when == "wrong-size":
-                    return replace(_result(command, b"failed"), stdout_tail=b"total_size=9\nprogress=end\n")
+                    return replace(_result(command, b"failed"), stdout_tail=b"total_size=9\nprogress=end\n",
+                                   output_at_exit=OutputSnapshot.capture(Path(command[-1])))
                 return result
         return real_run(self, command, **options)
 

@@ -80,8 +80,9 @@ class FFmpegTools:
         return cls(ffmpeg=ffmpeg, ffprobe=ffprobe)  # type: ignore[arg-type]
 
     def run(self, argv: Sequence[str], *, timeout_s: float, cancel_event=None,
-            tail_limit: int = DEFAULT_TAIL_LIMIT) -> ProcResult:
-        return run_bounded(argv, timeout_s=timeout_s, cancel_event=cancel_event, tail_limit=tail_limit)
+            tail_limit: int = DEFAULT_TAIL_LIMIT, watch_output: Path | None = None) -> ProcResult:
+        return run_bounded(argv, timeout_s=timeout_s, cancel_event=cancel_event,
+                           tail_limit=tail_limit, watch_output=watch_output)
 
     def ffmpeg_argv(self, *args: str) -> tuple[str, ...]:
         return (str(self.ffmpeg), "-hide_banner", "-nostdin", "-loglevel", "error", *args)

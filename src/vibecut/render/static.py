@@ -643,13 +643,26 @@ def render_static(
             argv = tools.ffmpeg_argv(*build_ffmpeg_argv(source, plan, config, tmp_out))
 
         # 3-4. run and wait for the REAL process exit
+        watch_sequence = False
+
         def run_encoder(command):
+            nonlocal watch_sequence
             _check_output_folder(folder)
             if camera_folder is not None:
                 _check_output_folder(camera_folder)
             _check_staged(staged, tmp_out)
+            if camera_folder is not None and "-progress" in command:
+                watch_sequence = True
+            elif watch_sequence:
+                # A CPU retry can fit inline after removing hardware flags.
+                # Keep the same evidence requirement for the entire retry.
+                command = (*command[:-1], "-progress", "pipe:1", command[-1])
             try:
-                result = tools.run(command, timeout_s=config.timeout_s, cancel_event=cancel_event)
+                if watch_sequence:
+                    result = tools.run(command, timeout_s=config.timeout_s, cancel_event=cancel_event,
+                                       watch_output=tmp_out)
+                else:
+                    result = tools.run(command, timeout_s=config.timeout_s, cancel_event=cancel_event)
             except OSError:
                 if camera_folder is not None:
                     # A refused sequence launch must leave our snapshot intact.
@@ -660,17 +673,18 @@ def render_static(
                     # Static exports and cached remuxes own their single attempt,
                     # including a partial write before a disk error.
                     staged.record_write(tmp_out)
-            if camera_folder is not None:
-                if "-progress" in command:
-                    # A graph-file attempt may fail before opening the output.
-                    # A parser diagnostic alone can never establish a write.
-                    written = _final_progress_count(result.stdout_tail, b"total_size=")
-                    if written:
-                        staged.record_write(tmp_out, expected_size=written)
-                else:
-                    staged.record_write(tmp_out)
+            recorded = True
+            if watch_sequence:
+                # A parser failure can precede any output. Match the last
+                # encoder report to the file as it was when the child exited.
+                written = _final_progress_count(result.stdout_tail, b"total_size=")
+                recorded = staged.record_encoder_write(result.output_at_exit, written)
+            elif camera_folder is not None:
+                staged.record_write(tmp_out)
             _check_output_folder(folder)
             _check_staged(staged, tmp_out)
+            if not recorded and result.returncode == 0:
+                raise ArtifactProcessError("无法确认长序列编码写入结果，未提交视频，请检查输出目录后重试")
             # Incomplete diagnostics prove neither hardware failure nor a bad
             # cache entry. Stop before fallback and check the CPU retry as well.
             if not (result.cancelled or result.timed_out) and not complete_diagnostics(result):
@@ -801,7 +815,9 @@ def render_static(
         return _fail(exc)
     finally:
         try:
-            if folder.unchanged() and staged.unchanged(tmp_out):
+            # Before publication a new link or a POSIX metadata change
+            # can also mean another writer took over the temporary file.
+            if folder.unchanged() and staged.unchanged(tmp_out, exclusive=final is None):
                 _remove_temp_artifact(tmp_out)
         finally:
             staged.close()
