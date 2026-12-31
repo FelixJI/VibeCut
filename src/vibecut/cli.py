@@ -73,7 +73,9 @@ def _analysis_arguments(parser: argparse.ArgumentParser) -> None:
                        help="允许首次推理加载未就绪的模型，默认关闭")
 
     budget = parser.add_argument_group("采样与请求预算")
-    budget.add_argument("--samples", type=int, default=12, help="全片均匀采样点数（1..64），默认 12")
+    budget.add_argument("--samples", type=int, default=12, help="全片采样点数上限（1..64），默认 12")
+    budget.add_argument("--at", action="append", metavar="TIME",
+                        help="优先观察原片时刻（秒数或时:分:秒，可重复）。占用已有采样点，不保证入选")
     budget.add_argument("--max-requests", type=int, default=32, help="模型请求总数上限（含重试），默认 32")
     budget.add_argument("--images-per-request", type=int, default=8, help="每次请求的图片上限（1..8），默认 8")
     budget.add_argument("--model-budget", type=float, default=900.0, help="模型探测与推理累计限时，默认 900 秒")
@@ -1083,6 +1085,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     from vibecut.analysis import AnalysisConfig, parse_focus
     from vibecut.analysis.errors import AnalysisError
     from vibecut.analysis.focus import FocusError
+    from vibecut.analysis.sampling import parse_sample_time
     from vibecut.analysis.service import DEFAULT_MODEL, analyze
     from vibecut.analysis.transport import validate_endpoint
     from vibecut.core.cache import Cache
@@ -1105,6 +1108,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         samples=args.samples, max_model_requests=args.max_requests, model_timeout_s=args.timeout,
         max_images_per_request=args.images_per_request, total_model_budget_s=args.model_budget,
         allow_jit_load=args.allow_jit_load,
+        marked_times=tuple(parse_sample_time(t) for t in args.at or ()),
     )
 
     tools = _resolve_tools()
@@ -1130,6 +1134,8 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         source, code = _probe_or_exit(args.input, tools, args.projection)
         if source is None:
             return code
+        if config.marked_times:
+            config.sampling_for(source)  # Check frame boundaries and capacity before registering the source.
         if autocut:
             project.check_revision()
             check_output(before_analysis=True)
@@ -1287,6 +1293,16 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
 def _print_analysis_summary(result) -> None:
     m = result.metering
     plan = result.plan
+    if m.budget.get("marked_times"):
+        from vibecut.analysis.views import default_view_set
+
+        used = {e.time_rel for s in plan.segments for e in s.evidence} if plan else set()
+        total = len(default_view_set())
+        for fraction in m.budget["marked_times"]:
+            t = Fraction(fraction)
+            count = sum(o.time_rel == t for o in result.observations)
+            status = "已作选片依据" if t in used else "未作选片依据"
+            print(f"标记原片帧  {t} 秒  已观察 {count}/{total} 个方向  {status}")
     if plan is not None:
         print(f"选片状态: {plan.status}  片段 {len(plan.segments)} 段  "
               f"总时长 {float(plan.total_duration_s):.1f}s / 目标 {float(plan.target_duration_s):.1f}s")
