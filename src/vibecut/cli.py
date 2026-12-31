@@ -1218,7 +1218,16 @@ class _AnalysisProgress:
             except OSError:
                 return  # Windows can refuse a switch with unread writes.
         try:
-            if os.write(self.pipe, data) != len(data):
+            if os.name == "nt":
+                # On a full Windows pipe os.write retries with successively
+                # smaller byte prefixes, which can split a multibyte character.
+                # Submit the line once, dropping it if the pipe has no room.
+                import _winapi
+                import msvcrt
+                written, _ = _winapi.WriteFile(msvcrt.get_osfhandle(self.pipe), data)
+            else:
+                written = os.write(self.pipe, data)
+            if written != len(data):
                 self.disabled = True
         finally:
             if self.merged:

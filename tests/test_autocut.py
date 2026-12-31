@@ -1282,6 +1282,31 @@ assert os.get_blocking(fd)
         assert "观察 1/28 批" in log.decode() and "推理 29 次" in log.decode()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows nonblocking pipe short writes")
+def test_stalled_progress_pipe_stays_decodable():
+    import _winapi
+    import msvcrt
+    import subprocess
+    import sys
+
+    script = """
+from vibecut.cli import _AnalysisProgress
+
+with _AnalysisProgress() as notify:
+    notify("asset", requests=0)
+    notify("features", planned=2, samples=2, batches=4, requests=0, limit=32, budget=900, timeout=300)
+    notify("observe", completed=0, hits=0, requests=0)
+    notify("stored", completed=1, hits=0, requests=1)
+"""
+    read, write = _winapi.CreatePipe(None, 256)
+    with os.fdopen(msvcrt.open_osfhandle(read, os.O_RDONLY | os.O_BINARY), "rb") as reader:
+        with os.fdopen(msvcrt.open_osfhandle(write, os.O_WRONLY | os.O_BINARY), "wb") as writer:
+            subprocess.run([sys.executable, "-c", script], stderr=writer, timeout=10,
+                           env=dict(os.environ, PYTHONIOENCODING="utf-8"), check=True)
+        text = reader.read().decode("utf-8")
+    assert "准备全景代理" in text and text.endswith("\n")
+
+
 def test_progress_does_not_make_merged_stdout_nonblocking():
     import subprocess
     import sys
