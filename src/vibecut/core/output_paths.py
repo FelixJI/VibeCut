@@ -162,13 +162,14 @@ class StagedFile:
             os.close(self._pin)
             self._pin = None
 
-    def record_write(self, path: Path) -> None:
+    def record_write(self, path: Path, *, expected_size: int | None = None) -> None:
         """Only the writer may advance size/mtime, never adopt another file."""
         try:
             current = path.lstat()
         except OSError:
             return
-        if os.path.samestat(self._written, current):
+        if (os.path.samestat(self._written, current)
+                and (expected_size is None or current.st_size == expected_size)):
             self._written = current
 
     def unchanged(self, path: Path, *, exclusive: bool = False) -> bool:

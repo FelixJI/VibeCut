@@ -290,20 +290,27 @@ def render_config_identity(config: StaticRenderConfig, plan: EditPlan | Sequence
     }
 
 
-def _decoded_frame_count(report: bytes) -> int:
-    """Only the final progress record proves how many pictures reached the null muxer."""
+def _final_progress_count(report: bytes, field: bytes) -> int | None:
+    """Read one unambiguous counter from the final FFmpeg progress block."""
     lines = report.splitlines()
     if not lines or lines.pop() != b"progress=end":
-        raise ArtifactProcessError("missing final video decode report")
+        return None
     counts = []
     for line in reversed(lines):
         if line.startswith(b"progress="):
             break
-        if line.startswith(b"frame="):
-            counts.append(line[6:])
-    if len(counts) != 1 or not counts[0].isdigit():
+        if line.startswith(field):
+            counts.append(line[len(field):])
+    if len(counts) == 1 and counts[0].isdigit():
+        return int(counts[0])
+    return None
+
+
+def _decoded_frame_count(report: bytes) -> int:
+    count = _final_progress_count(report, b"frame=")
+    if count is None:
         raise ArtifactProcessError("incomplete video decode frame count")
-    return int(counts[0])
+    return count
 
 
 def _check_cached_preview(payload: Path, validate, decode_to_eof, failure: Exception) -> tuple[str, str]:
@@ -620,9 +627,7 @@ def render_static(
             events.append(("cache-hit", cache_key))
             events.append(("backend", "cached-preview remux=cpu-copy; no projection/encoding"))
         elif dynamic:
-            from vibecut.render.dynamic import (
-                build_sequence_argv, graph_option_rejected, probe_backends, run_sequence_command,
-            )
+            from vibecut.render.dynamic import build_sequence_argv, probe_backends, run_sequence_command
             _check_output_folder(folder)
             # A finalizer must not recursively clean a different directory
             # that took over this pathname during a lengthy encode.
@@ -646,13 +651,24 @@ def render_static(
             try:
                 result = tools.run(command, timeout_s=config.timeout_s, cancel_event=cancel_event)
             except OSError:
-                # A refused launch cannot have advanced the output.
-                _check_staged(staged, tmp_out)
+                if camera_folder is not None:
+                    # A refused sequence launch must leave our snapshot intact.
+                    _check_staged(staged, tmp_out)
                 raise
-            # Parsing a rejected option also precedes any encoder writes.
-            # Keep the prior snapshot for both the next attempt and cleanup.
-            if camera_folder is None or not graph_option_rejected(command, result):
-                staged.record_write(tmp_out)
+            finally:
+                if camera_folder is None:
+                    # Static exports and cached remuxes own their single attempt,
+                    # including a partial write before a disk error.
+                    staged.record_write(tmp_out)
+            if camera_folder is not None:
+                if "-progress" in command:
+                    # A graph-file attempt may fail before opening the output.
+                    # A parser diagnostic alone can never establish a write.
+                    written = _final_progress_count(result.stdout_tail, b"total_size=")
+                    if written:
+                        staged.record_write(tmp_out, expected_size=written)
+                else:
+                    staged.record_write(tmp_out)
             _check_output_folder(folder)
             _check_staged(staged, tmp_out)
             # Incomplete diagnostics prove neither hardware failure nor a bad

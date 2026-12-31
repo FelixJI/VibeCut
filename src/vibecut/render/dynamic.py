@@ -179,21 +179,6 @@ def _argument_limit(exc: OSError) -> bool:
     return exc.errno == errno.E2BIG or getattr(exc, "winerror", None) == 206
 
 
-_GRAPH_FILE_OPTIONS = ("-/filter_complex", "-filter_complex_script")
-
-
-def graph_option_rejected(command, result) -> bool:
-    """An option parser refusal precedes any output writes by FFmpeg."""
-    if not result.returncode:
-        return False
-    for option in _GRAPH_FILE_OPTIONS:
-        if option in command:
-            unknown = f"Unrecognized option '{option[1:]}'.".encode()
-            lines = result.stderr_tail.splitlines()
-            return lines in ([unknown], [unknown, b"Error splitting the argument list: Option not found"])
-    return False
-
-
 def run_sequence_command(command, folder, launch, cancel_event):
     """Move only the graph to a file if the OS refuses to start FFmpeg."""
     from vibecut.render.static import ArtifactProcessError, _check_output_folder
@@ -216,9 +201,11 @@ def run_sequence_command(command, folder, launch, cancel_event):
     with tempfile.NamedTemporaryFile(dir=folder.resolved, prefix="graph-", suffix=".txt", delete=False) as graph:
         graph.write(command[index + 1].encode("utf-8"))
 
-    for option in _GRAPH_FILE_OPTIONS:
+    for option in ("-/filter_complex", "-filter_complex_script"):
         check_retry()
-        short = (*command[:index], option, graph.name, *command[index + 2:])
+        # A final output byte count also distinguishes an encoder that
+        # wrote a partial file from a process stopped by the option parser.
+        short = (*command[:index], option, graph.name, "-progress", "pipe:1", *command[index + 2:])
         try:
             result = launch(short)
         except OSError as exc:
@@ -230,8 +217,10 @@ def run_sequence_command(command, folder, launch, cancel_event):
 
         # FFmpeg 6.1 knows only the script option. Only a complete option
         # parser rejection permits a second attempt, never an encode error.
-        if (result.cancelled or result.timed_out or not complete_diagnostics(result)
-                or not graph_option_rejected(short, result)):
+        unknown = f"Unrecognized option '{option[1:]}'.".encode()
+        lines = result.stderr_tail.splitlines()
+        if (not result.returncode or not complete_diagnostics(result) or result.cancelled or result.timed_out
+                or lines not in ([unknown], [unknown, b"Error splitting the argument list: Option not found"])):
             return result
     raise ArtifactProcessError("此 FFmpeg 无法读取长序列滤镜文件。请升级 FFmpeg 或用 recut --keep 分段导出。")
 
