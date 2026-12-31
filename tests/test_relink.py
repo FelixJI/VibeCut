@@ -291,6 +291,42 @@ def test_unreadable_sibling_is_not_treated_as_an_offline_drive(records, monkeypa
     assert project.path.read_bytes() == before
 
 
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_offline_source_reappears_as_link_to_replacement(records, tmp_path, when, monkeypatch):
+    from vibecut.core import project as storage
+    from vibecut.media.relink import relink_source
+
+    project, source, other, target, _ = records
+    original = project.path.read_bytes()
+    missing = Path(other.path)
+    backup = missing.rename(tmp_path / "other-backup.mp4")
+    read = storage._read_project_payload
+
+    def restore_during_final_read(path):
+        payload = read(path)
+        if not missing.exists() and list(path.parent.glob(path.name + ".tmp-*")):
+            os.link(target, missing)
+        return payload
+
+    with monkeypatch.context() as patch:
+        if when == "before":
+            os.link(target, missing)
+        else:
+            patch.setattr(storage, "_read_project_payload", restore_during_final_read)
+        with pytest.raises(ProjectError):
+            relink_source(project, source.source_id, target)
+    assert missing.samefile(target)
+    assert project.path.read_bytes() == original
+    assert project.sources == {source.source_id: source, other.source_id: other}
+    assert not list(project.path.parent.glob("*.tmp-*"))
+    missing.unlink()
+    backup.replace(missing)
+    assert relink_source(project, source.source_id, target)
+    saved = Project.load(project.path)
+    assert saved.sources[other.source_id] == other
+    assert not Path(saved.sources[source.source_id].path).samefile(missing)
+
+
 def test_reconnect_only_the_requested_original_and_its_canonical_record(records, monkeypatch, capsys):
     project, source, other, target, _ = records
     monkeypatch.setattr(cli, "_resolve_tools", lambda: pytest.fail("no media tools required"))

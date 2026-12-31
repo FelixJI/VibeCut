@@ -275,7 +275,7 @@ class Project:
         return new_revision
 
     @contextlib.contextmanager
-    def recovery_lock(self) -> Iterator[Callable[[], None]]:
+    def recovery_lock(self) -> Iterator[Callable[[Callable[[], None] | None], None]]:
         """Lock a saved project and guard against independently edited copies."""
         self._check_recovery_path()
         with self.exclusive_lock(timeout_s=0):
@@ -283,13 +283,17 @@ class Project:
             # Keep the saved state before making any in-memory changes.
             expected = self.to_payload()
 
-            def verify() -> None:
+            def verify(final_check: Callable[[], None] | None) -> None:
                 self._check_recovery_path()
                 with guarded_read(self.path):
                     if Project.load(self.path).to_payload() != expected:
                         raise StaleRevisionError("工程内容在恢复期间发生变化，请重新打开工程")
+                    # Keep the verified project protected while checking
+                    # media that may have changed during its read.
+                    if final_check is not None:
+                        final_check()
 
-            verify()
+            verify(None)
             yield verify
 
     def _check_recovery_path(self) -> None:

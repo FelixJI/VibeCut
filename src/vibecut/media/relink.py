@@ -64,20 +64,32 @@ def relink_source(project: Project, source_id: str, replacement: Path, *, cancel
         _check_location(project, source_id, target)
         with closing(EdgeInputs()) as inputs:
             stream = inputs.rewind(target)
+            links = os.fstat(stream.fileno()).st_nlink
             if stream_fingerprint(stream, cancel_event=cancel_event) != source.content_fingerprint:
                 raise ProjectError("文件内容与登记原片不符，请选择同一份原片的完整副本")
 
-            def verify():
-                if not target.is_file() or replacement.resolve(strict=True) != target:
-                    raise ProjectError("重连期间原片位置已变化，请重新选择")
-                _check_location(project, source_id, target)
+            def check_open_file():
                 try:
                     inputs.verify()
                 except SourceUnavailableError as exc:
                     raise ProjectError("重连期间原片已变化，请确认副本后重试") from exc
-                verify_project()
+
+            def final_check():
+                _check_location(project, source_id, target)
+                if not target.is_file() or replacement.resolve(strict=True) != target:
+                    raise ProjectError("重连期间原片位置已变化，请重新选择")
+                check_open_file()
+                # A Windows read handle still permits new hard links, even
+                # at a source location we just checked while it was offline.
+                if os.fstat(stream.fileno()).st_nlink != links:
+                    raise ProjectError("重连期间原片的文件链接已变化，请检查其他素材后重试")
                 if cancel_event is not None and cancel_event.is_set():
                     raise ProbeCancelledError("已取消原片重连")
+
+            def verify():
+                # Reject a stale copy before parsing the entire project.
+                check_open_file()
+                verify_project(final_check)
 
             if source.path == str(target):
                 verify()
