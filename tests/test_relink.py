@@ -45,6 +45,85 @@ def records(tmp_path):
     return project, source, other, target, proxy
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Win32 filename normalization")
+@pytest.mark.parametrize("suffix", [".", " "])
+def test_windows_spelling_cannot_acquire_a_second_lock(records, suffix):
+    project, source, _, target, _ = records
+    alias = project.path.with_name(project.path.name + suffix)
+    assert alias.samefile(project.path)
+    before = project.path.read_bytes()
+    with project.exclusive_lock():
+        assert run("relink", alias, source.source_id, target) == 5
+    assert project.path.read_bytes() == before
+    assert not alias.with_name(alias.name + ".lock").exists()
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_diverged_project_copy_with_same_revision_is_not_overwritten(records, tmp_path, monkeypatch, when):
+    from vibecut.analysis.edge_inputs import EdgeInputs
+    from vibecut.media.relink import relink_source
+
+    project, source, _, target, _ = records
+    copy = tmp_path / "other-project.json"
+    copy.write_bytes(project.path.read_bytes())
+    incoming = Project.load(copy)
+    _register(project, tmp_path / "a.mp4", b"third")
+    _register(incoming, tmp_path / "b.mp4", b"fourth")
+    project.save()
+    incoming.save()
+    assert incoming.project_id == project.project_id and incoming.revision == project.revision
+    replacement = copy.read_bytes()
+    before = project.to_payload()
+    if when == "before":
+        copy.replace(project.path)
+    else:
+        verify = EdgeInputs.verify
+
+        def swap(inputs):
+            copy.replace(project.path)
+            verify(inputs)
+
+        monkeypatch.setattr(EdgeInputs, "verify", swap)
+    with pytest.raises(StaleRevisionError):
+        relink_source(project, source.source_id, target)
+    assert project.path.read_bytes() == replacement
+    assert project.to_payload() == before
+    assert not list(project.path.parent.glob("*.tmp-*"))
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("change", ["replace", "edit"])
+def test_relink_never_adopts_or_removes_another_writers_temporary_file(
+        records, tmp_path, monkeypatch, change, cancel):
+    from vibecut.analysis.edge_inputs import EdgeInputs
+    from vibecut.media.relink import relink_source
+
+    project, source, _, target, _ = records
+    event = threading.Event()
+    before = project.path.read_bytes()
+    verify = EdgeInputs.verify
+    foreign = {}
+
+    def substitute(inputs):
+        temp, = project.path.parent.glob("*.tmp-*")
+        stamp = temp.stat()
+        if change == "replace":
+            temp.replace(tmp_path / "relocated")
+        foreign[temp] = b"X" * stamp.st_size
+        temp.write_bytes(foreign[temp])
+        os.utime(temp, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        if cancel:
+            event.set()
+        verify(inputs)
+
+    monkeypatch.setattr(EdgeInputs, "verify", substitute)
+    with pytest.raises(ProbeCancelledError if cancel else OSError):
+        relink_source(project, source.source_id, target, cancel_event=event)
+    assert project.path.read_bytes() == before and project.sources[source.source_id] == source
+    temp, = foreign
+    assert temp.read_bytes() == foreign[temp]
+
+
 def test_project_replaced_during_final_media_check_is_preserved(records, tmp_path, monkeypatch):
     from vibecut.analysis.edge_inputs import EdgeInputs
     from vibecut.media.relink import relink_source

@@ -521,20 +521,62 @@ def write_json_atomic(path: Path, payload: dict[str, Any], *,
     import os
     import tempfile
 
+    from vibecut.core.output_paths import StagedFile
+
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".tmp-", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    staged = expected = original = None
+
+    def still_ours():
+        if staged is None:
+            return False
+        # An in-place edit can preserve size and timestamp. Check the name
+        # on both sides of the read: either file can move during that I/O.
+        if expected is not None and (not staged.unchanged(tmp, exclusive=True)
+                                     or tmp.read_bytes() != expected):
+            return False
+        return staged.unchanged(tmp, exclusive=True)
+
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=1, sort_keys=True)
-            fh.flush()
-            os.fsync(fh.fileno())
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                staged = StagedFile(fh.fileno())
+                if before_replace is None:
+                    json.dump(payload, fh, ensure_ascii=False, indent=1, sort_keys=True)
+                    fh.flush()
+                else:
+                    text = json.dumps(payload, ensure_ascii=False, indent=1, sort_keys=True)
+                    fh.write(text)
+                    fh.flush()
+                    expected = text.replace("\n", os.linesep).encode("utf-8")
+                os.fsync(fh.fileno())
+        finally:
+            if staged is not None:
+                staged.record_write(tmp)
         if before_replace is not None:
+            if os.path.lexists(path):
+                with path.open("rb") as current:
+                    original = StagedFile(current.fileno())
             before_replace()
+        if not still_ours():
+            raise OSError(f"工程临时文件已变化，未覆盖工程，请检查  {tmp}")
+        if before_replace is not None:
+            unchanged = (original.unchanged(path, exclusive=True) if original is not None
+                         else not os.path.lexists(path))
+            if not unchanged:
+                raise OSError(f"保存期间工程已变化，请重新打开  {path}")
         os.replace(tmp_name, path)
     except BaseException:
         try:
-            os.unlink(tmp_name)
+            if still_ours():
+                os.unlink(tmp_name)
         except OSError:
             pass
         raise
+    finally:
+        if staged is not None:
+            staged.close()
+        if original is not None:
+            original.close()

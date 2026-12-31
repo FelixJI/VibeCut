@@ -271,7 +271,24 @@ class Project:
             self._on_disk_id = self.project_id
         return new_revision
 
-    def check_recovery_path(self) -> None:
+    @contextlib.contextmanager
+    def recovery_lock(self) -> Iterator[Callable[[], None]]:
+        """Lock a saved project and guard against independently edited copies."""
+        self._check_recovery_path()
+        with self.exclusive_lock(timeout_s=0):
+            # Two copies can share an ID and revision after different edits.
+            # Keep the saved state before making any in-memory changes.
+            expected = self.to_payload()
+
+            def verify() -> None:
+                self._check_recovery_path()
+                if Project.load(self.path).to_payload() != expected:
+                    raise StaleRevisionError("工程内容在恢复期间发生变化，请重新打开工程")
+
+            verify()
+            yield verify
+
+    def _check_recovery_path(self) -> None:
         """An alias would take a different lock and replace only that name."""
         import stat
 
@@ -280,7 +297,15 @@ class Project:
         except FileNotFoundError:
             raise StaleRevisionError(f"project file disappeared: {self.path}") from None
         if not stat.S_ISREG(record.st_mode) or record.st_nlink > 1:
-            raise ProjectError("请使用独立的普通工程文件，避免通过文件链接恢复或分叉工程")
+            raise ProjectError("请直接使用独立的普通工程文件，避免通过文件链接保存到另一份工程")
+        if os.name == "nt":
+            from vibecut.core.output_paths import output_name_error
+
+            # Win32 can open the same file by its short name or discard a
+            # trailing dot/space, but adding ".lock" creates a different name.
+            if (output_name_error(self.path)
+                    or self.path.name.casefold() != self.path.resolve(strict=True).name.casefold()):
+                raise ProjectError("请使用工程文件的完整名称或指定工程目录")
 
     def check_revision(self) -> None:
         """Call under the project lock before beginning a long-running job."""

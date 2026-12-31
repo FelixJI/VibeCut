@@ -52,9 +52,7 @@ def relink_source(project: Project, source_id: str, replacement: Path, *, cancel
     from vibecut.analysis.edge_inputs import EdgeInputs
     from vibecut.analysis.errors import SourceUnavailableError
 
-    project.check_recovery_path()
-    with project.exclusive_lock(timeout_s=0):
-        project.check_revision()
+    with project.recovery_lock() as verify_project:
         source = project.sources.get(source_id)
         if source is None:
             raise ValueError("原片编号不存在，请执行 relink PROJECT 查看完整编号")
@@ -77,9 +75,7 @@ def relink_source(project: Project, source_id: str, replacement: Path, *, cancel
                     inputs.verify()
                 except SourceUnavailableError as exc:
                     raise ProjectError("重连期间原片已变化，请确认副本后重试") from exc
-                # The project itself can be replaced during slow media checks.
-                project.check_recovery_path()
-                project.check_revision()
+                verify_project()
                 if cancel_event is not None and cancel_event.is_set():
                     raise ProbeCancelledError("已取消原片重连")
 
