@@ -449,6 +449,64 @@ def test_missing_card_returns_after_its_last_check(records, tmp_path, monkeypatc
     assert Project.load(project.path).sources[other.source_id].path == str(second)
 
 
+@pytest.mark.parametrize("live_folder", [False, True])
+def test_offline_alias_cannot_redirect_to_the_returning_source(records, tmp_path, monkeypatch, live_folder):
+    from vibecut.media import relink
+
+    project, source, other, target, proxy = records
+    card = tmp_path / "card"
+    vault = tmp_path / "vault"
+    live = vault / "live"
+    dest = tmp_path / "dest"
+    live.mkdir(parents=True)
+    dest.mkdir()
+    target = target.rename(dest / "other.mp4")
+    if os.name == "nt":
+        from _winapi import CreateJunction
+
+        CreateJunction(str(live), str(card))
+    else:
+        card.symlink_to(live, target_is_directory=True)
+    if not live_folder:
+        live.rename(vault / "away")
+    second = card / target.name
+    project.sources[other.source_id] = replace(other, path=str(second))
+    project.save()
+    before = project.path.read_bytes()
+    proxy.rename(tmp_path / "removed.bin")
+    stat = relink._media_stat
+    checks = []
+
+    def inspect(path):
+        if path == proxy and list(project.path.parent.glob("*.tmp-*")):
+            checks.append(path)
+            if len(checks) == 2:
+                if os.name == "nt":
+                    with pytest.raises(PermissionError):
+                        card.rename(tmp_path / "unlinked")
+                else:
+                    card.unlink()
+                    card.symlink_to(dest, target_is_directory=True)
+        return stat(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(relink, "_media_stat", inspect)
+        if os.name == "nt":
+            assert relink.relink_source(project, source.source_id, target)
+            card.rmdir()
+        else:
+            with pytest.raises(ProjectError):
+                relink.relink_source(project, source.source_id, target)
+            assert second.samefile(target) and project.path.read_bytes() == before
+            card.unlink()
+    assert checks == [proxy, proxy] and not list(project.path.parent.glob("*.tmp-*"))
+    card.mkdir()
+    Path(other.path).rename(second)
+    assert relink.relink_source(project, source.source_id, target) == (os.name != "nt")
+    saved = Project.load(project.path)
+    assert not Path(saved.sources[source.source_id].path).samefile(second)
+
+
 def test_reconnect_only_the_requested_original_and_its_canonical_record(records, monkeypatch, capsys):
     project, source, other, target, _ = records
     monkeypatch.setattr(cli, "_resolve_tools", lambda: pytest.fail("no media tools required"))

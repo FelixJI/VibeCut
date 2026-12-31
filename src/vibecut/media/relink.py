@@ -65,6 +65,7 @@ def _check_location(project, source_id, target, *, hold=None) -> list[Path]:
 def _watch_offline(offline, guards):
     """Keep an offline name from reappearing after its last stat."""
     changes = {}
+    redirects = {}
     unavailable = []
     for path in offline:
         # A broken junction can become usable when its target reappears
@@ -76,6 +77,10 @@ def _watch_offline(offline, guards):
                 raise
             unavailable.append(path)
             continue
+        # A POSIX symlink can be repointed without changing the watched
+        # destination directory. Retain the original binding as well.
+        if location_key(path.absolute()) != location_key(actual):
+            redirects[path] = location_key(actual)
         for parent in actual.parents:
             info = _media_stat(parent)
             if info is not None and stat.S_ISDIR(info.st_mode):
@@ -92,6 +97,9 @@ def _watch_offline(offline, guards):
         for path in unavailable:
             if _media_stat(path) is not None:
                 raise ProjectError(f"重连期间设备已恢复，请核对素材后重试  {path}")
+        for path, destination in redirects.items():
+            if location_key(path.resolve()) != destination:
+                raise ProjectError(f"离线素材的链接已改指其他位置，请核对后重试  {path}")
         for parent, changed in changes.items():
             if changed():
                 raise ProjectError(f"离线素材目录已有变动，请核对后重试  {parent}")
