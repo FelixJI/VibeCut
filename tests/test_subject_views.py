@@ -200,14 +200,22 @@ def test_framing_constraint_preserves_the_adjacent_subject(framing):
     for sep in ("", "，"):
         for text in ("找湖上黄色帆船" + sep + framing, framing + sep + "找湖上黄色帆船"):
             assert set(subject_evidence(parse_focus(text), rows)) == {"a", "b"}
+    for instruction in ("只留", "只拍"):
+        focus = parse_focus(framing + instruction + "湖上黄色帆船")
+        assert set(subject_evidence(focus, rows)) == {"a", "b"}
 
 
 @pytest.mark.parametrize("verb", ["遮挡", "挡住"])
 def test_a_person_blocking_another_subject_does_not_nominate_that_subject(verb):
     rows = [picture("a", "黄色帆船"), replace(picture("b", "热气球"), person_framing="primary"),
             replace(picture("c", "黄色帆船", "热气球"), person_framing="primary")]
-    for prefix in ("不要", "不要让"):
-        focus = parse_focus(f"只保留湖上黄色帆船，{prefix}人物{verb}热气球的镜头")
+    for instruction in (
+        f"不要人物{verb}热气球的镜头", f"不要让人物{verb}热气球的镜头",
+        f"不要把人物{verb}热气球的镜头留下", f"不要将人物{verb}热气球的画面保留",
+        f"不要将人物的脸{verb}热气球的镜头留下",
+    ):
+        focus = parse_focus("只保留湖上黄色帆船，" + instruction)
+        assert focus.priority != "person"
         assert set(subject_evidence(focus, rows)) == {"a"}
 
 

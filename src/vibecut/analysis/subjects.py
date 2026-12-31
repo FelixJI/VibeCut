@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from vibecut.analysis.focus import FocusSpec, excludes_people, focus_clauses
+from vibecut.analysis.focus import REQUEST_PREFIX, FocusSpec, excludes_people, focus_clauses
 from vibecut.analysis.plan import Observation
 
 _FRAGMENT = re.compile(r"局部|远处|疑似|模糊|似乎|裁切|一角|部分|边缘|看不清|顶部|底部|边角|一小块")
@@ -20,8 +20,7 @@ _NEGATIVE = re.compile(
     r"去除|舍弃|抛弃|舍去|舍掉|排掉|除去|去掉|过滤|\b(?:no|not|avoid|exclude|without|skip)\b", re.I,
 )
 _POSITIVE = re.compile(
-    r"^(?:但是|但|不过)?(?:再|我|请|想|希望|专门|尽量|帮我|只|仅|就|还)*"
-    r"(?:优先|重点|给我|需要|包含|保留|留下|留着|留|找|拍|看见|看到|看|剪出|剪|选|要|突出|跟随|展现|抓拍)"
+    rf"^{REQUEST_PREFIX}"
     r"|(?:保留|留下|留着|优先|为主(?:体)?)$"
 )
 _PREFIX = re.compile(

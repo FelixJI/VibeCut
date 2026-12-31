@@ -77,12 +77,17 @@ _INCLUDE_PREFIX = ("包含", "要包括", "需要", "优先拍", "重点拍")
 _PEOPLE_WORDS = ("人物", "人像", "人们", "有人", "人群", "行人", "路人")
 _PERSON_NAMES = "|".join(sorted(set(_PERSON_TERMS + _PEOPLE_WORDS), key=lambda s: (-len(s), s)))
 _HINT_VERBS = "|".join((*_INCLUDE_PREFIX, "包括"))
-_PERSON_MODIFIERS = r"再|让|把|有|出现|拍[到摄]?|看到?|其他|任何|带有|(?:镜头|画面)[中里]|" + _HINT_VERBS
+_PERSON_MODIFIERS = r"再|让|把|将|有|出现|拍[到摄]?|看到?|其他|任何|带有|(?:镜头|画面)[中里]|" + _HINT_VERBS
 _REMOVE = r"(?:[剪裁删][去掉除]|去掉|排除|避开)"
 _BODY_PART = r"(?:的?(?:头部?|脑袋|脸部?|面部|手脚?|双?脚|身体|上半身|下半身))?"
 _CROP = r"(?:裁切|裁剪|[切截裁剪]断|切掉)"
 _CUT = rf"(?:被|给)?(?:{_REMOVE}|{_CROP})"
 _BLOCK = r"(?:遮挡|挡住)"
+# Shared with subject matching for unpunctuated instructions.
+REQUEST_PREFIX = (
+    r"(?:但是|但|不过)?(?:再|我|请|想|希望|专门|尽量|帮我|只|仅|就|还)*"
+    r"(?:优先|重点|给我|需要|包含|保留|留下|留着|留|找|拍|看见|看到|看|剪出|剪|选|要|突出|跟随|展现|抓拍)"
+)
 _FRAME_LOSS = (
     rf"{_CUT}|被{_BLOCK}"
     r"|(?:出|移出|离开|走出|跑出)(?:画面?|框|镜头)"
@@ -96,6 +101,9 @@ _KEEP_PERSON = re.compile(
     # 把/将 mark the person as the object even without 被. With 让 the
     # person may be blocking another subject, so keep that exclusion.
     rf"|(?:把|将)\s*(?P<blocked>{_PERSON_NAMES}){_BODY_PART}\s*给?{_BLOCK}"
+    # In 不要把人物挡住热气球的镜头留下, 挡住 still has an object.
+    # Only split at the end of a clause or a new editing instruction.
+    rf"(?:住|起来)?了?(?=\s*(?:$|[，,。.、；;！!？?]|不要|{REQUEST_PREFIX}))"
     rf"|(?:(?:把|将|让|拍[到摄]?|看到?)\s*)?(?P<before>{_PERSON_NAMES})"
     # An explicit cut verb can also qualify a short possessive such as 人物的手臂.
     rf"(?:{_BODY_PART}\s*(?:{_FRAME_LOSS})|的\w{{1,3}}?\s*{_CUT}))"
