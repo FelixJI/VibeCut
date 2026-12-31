@@ -25,12 +25,19 @@ def test_final_source_read_error_discards_unverified_plan(tmp_path, monkeypatch)
     monkeypatch.setattr(probe, "content_fingerprint", fingerprint)
     monkeypatch.setattr(service, "_cheap_features", lambda *args: ())
     monkeypatch.setattr(service.ModelClient, "probe", lambda *args, **kwargs: {"id": "fixture"})
-    monkeypatch.setattr(service, "_observe", lambda *args: ([], None))
-    monkeypatch.setattr(service, "_select", lambda *args: (SelectionPlan("complete", (), F(2), F(2)), []))
+    monkeypatch.setattr(service, "_observe", lambda *args, layout, marked: ([], None))
+
+    def select(*args, subject_images):
+        assert not subject_images
+        return SelectionPlan("complete", (), F(2), F(2)), []
+
+    monkeypatch.setattr(service, "_select", select)
     source = NS(source_id="source", path="synthetic", content_fingerprint="fp", video=NS(nb_frames=120, fps=F(30)))
     import vibecut.analysis.extract as extract
     monkeypatch.setattr(extract, "probe_asset_timing", lambda *args, **kwargs: NS(fps=F(30)))
-    asset = NS(path="synthetic", source_id="source", kind="proxy", asset_id="asset", time_map=NS(asset_start_source_rel=F(0), fps=F(30)))
+    media = tmp_path / "asset.mp4"
+    media.touch()
+    asset = NS(path=str(media), source_id="source", kind="proxy", asset_id="asset", time_map=NS(asset_start_source_rel=F(0), fps=F(30)))
     result = service.analyze(source, asset, None, Cache(tmp_path), service.AnalysisConfig(), parse_focus("red square"))
     assert count == 2 and result.status == "failed"
     assert result.plan is None and result.plan_status is None

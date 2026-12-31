@@ -13,7 +13,7 @@ from vibecut.core.cache import Cache
 from vibecut.core import proc
 
 
-@pytest.mark.parametrize("failure", ["truncated", "cancelled", "consumer"])
+@pytest.mark.parametrize("failure", ["truncated", "cancelled", "consumer", "undrained"])
 def test_interrupted_gray_stream_closes_and_retries_without_partial_cache(tmp_path, monkeypatch, failure):
     frame = bytes([80]) * (extract._THUMB_WIDTH * extract._THUMB_HEIGHT)
     files = []
@@ -24,7 +24,8 @@ def test_interrupted_gray_stream_closes_and_retries_without_partial_cache(tmp_pa
         stdout_file.write(frame * 2)
         if failure == "truncated" and len(files) == 1:
             stdout_file.write(b"x")
-        return SimpleNamespace(cancelled=False, timed_out=False, returncode=0, stderr_tail=b"")
+        return SimpleNamespace(cancelled=False, timed_out=False, returncode=0, stderr_tail=b"",
+                               pipes_drained=failure != "undrained" or len(files) > 1)
 
     def interrupt(frames, *args):
         assert next(frames) == frame
@@ -39,9 +40,11 @@ def test_interrupted_gray_stream_closes_and_retries_without_partial_cache(tmp_pa
               SimpleNamespace(identity=lambda *, timeout_s, cancel_event: "test", ffmpeg_argv=lambda *a: a),
               Cache(tmp_path), plan_sampling(Fraction(1), samples=1), service.AnalysisConfig(), cancel)
     monkeypatch.setattr(proc, "run_bounded", decode)
-    expected = {"truncated": ExtractionError, "cancelled": ModelCancelledError, "consumer": OSError}
+    expected = {"truncated": ExtractionError, "cancelled": ModelCancelledError,
+                "consumer": OSError, "undrained": ExtractionError}
     with monkeypatch.context() as patch:
-        patch.setattr(service, "compute_features", interrupt)
+        if failure in ("cancelled", "consumer"):
+            patch.setattr(service, "compute_features", interrupt)
         with pytest.raises(expected[failure]):
             service._cheap_features(*inputs, MeteringReport())
     assert files[0].closed

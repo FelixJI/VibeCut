@@ -1,4 +1,4 @@
-"""Interrupt a real, readiness-signalling child at the output or cache probe boundary."""
+"""Interrupt a real, readiness-signalling child at the source, output or cache probe boundary."""
 
 import subprocess
 import sys
@@ -49,8 +49,8 @@ def export(kind, source, tools, out, config, **kwargs):
     return render_static(static_plan(source), source, tools, out, config, **kwargs)
 
 
-def blocking_probe(monkeypatch, ready):
-    """validate_output's ffprobe metadata run becomes a real child that signals readiness, then blocks."""
+def blocking_probe(monkeypatch, ready, *, selector="-show_format"):
+    """The selected ffprobe metadata run signals readiness, then blocks."""
     real = FFmpegTools.ffprobe_argv
     script = (f"from pathlib import Path; import time; ready = Path({str(ready)!r})\n"
               "tmp = ready.with_suffix('.tmp')\n"
@@ -59,7 +59,7 @@ def blocking_probe(monkeypatch, ready):
               f"time.sleep({BLOCK_S})")
 
     def ffprobe_argv(self, *args):
-        if "-show_format" in args:  # the artifact probe; nothing else in an export ever runs ffprobe
+        if selector in args:
             return (sys.executable, "-c", script)
         return real(self, *args)
 
@@ -125,6 +125,25 @@ def assert_interrupted_after_readiness(children, ready, results, mode):
     assert results[0].pipes_drained
     announced = float(ready.read_text())
     assert time.monotonic() - announced < 10, "the blocked probe was not interrupted promptly"
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("mode", ["cancel", "timeout"])
+def test_source_display_check_is_interruptible_before_render(tools, tmp_path, monkeypatch, mode):
+    src = make_marker_equirect(tools, tmp_path / "source.mp4", yaw_deg=0, pitch_deg=0, frames=6)
+    source = probe_source(src, tools, declared_projection="equirect")
+    ready = tmp_path / "probe-ready"
+    cancel = threading.Event()
+    if mode == "timeout":
+        expire_process_timeout_when_ready(monkeypatch, ready, TIMEOUT_S)
+    results = blocking_probe(monkeypatch, ready, selector="-select_streams")
+    children = owned_children(monkeypatch, ready, cancel if mode == "cancel" else None)
+    out = tmp_path / "out.mp4"
+    result = export("preview", source, tools, out, config_for("preview"), cancel_event=cancel,
+                    on_ready=lambda: pytest.fail("render started without knowing the display geometry"))
+    assert result.status == ("cancelled" if mode == "cancel" else "failed")
+    assert not out.exists() and not list(tmp_path.glob("*.partial"))
+    assert_interrupted_after_readiness(children, ready, results, mode)
 
 
 @requires_ffmpeg

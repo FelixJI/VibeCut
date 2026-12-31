@@ -107,6 +107,73 @@ def test_normal_run_captures_output():
     assert b"hello" in res.stdout_tail and b"err" in res.stderr_tail
 
 
+def _intercept_read(monkeypatch, channel, receive):
+    popen = subprocess.Popen
+
+    def start(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        stream = getattr(child, channel)
+        read = stream.read
+        monkeypatch.setattr(stream, "read", lambda size: receive(stream, read(size)))
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+
+
+@pytest.mark.parametrize("channel,error", [("stdout", OSError), ("stderr", ValueError)])
+def test_reader_failure_is_not_eof(monkeypatch, channel, error):
+    lost = bytearray()
+
+    def fail(stream, data):
+        lost.extend(data)
+        raise error("injected read failure")
+
+    _intercept_read(monkeypatch, channel, fail)
+    script = f"import sys; sys.{channel}.buffer.write(b'!')"
+    result = run_bounded([PY, "-c", script], timeout_s=15)
+    assert result.returncode == 0 and lost == b"!"
+    assert result.stdout_tail == result.stderr_tail == b""
+    assert not result.pipes_drained
+
+
+def test_late_reader_keeps_its_pipe_and_cannot_revise_the_result(monkeypatch):
+    arrived, release = threading.Event(), threading.Event()
+    held = []
+
+    def delay(stream, data):
+        if data:
+            held.append((threading.current_thread(), stream, data))
+            arrived.set()
+            release.wait(15)
+        return data
+
+    _intercept_read(monkeypatch, "stderr", delay)
+    try:
+        script = "import sys; sys.stderr.buffer.write(b'!')"
+        result = run_bounded([PY, "-c", script], timeout_s=15, pipe_join_s=0.05)
+        assert arrived.wait(5) and result.returncode == 0
+        (reader, stream, data), = held
+        assert reader.is_alive() and not stream.closed and data == b"!"
+    finally:
+        release.set()
+    reader.join(timeout=5)
+    assert not reader.is_alive() and stream.closed
+    assert not result.pipes_drained and result.stderr_tail == b""
+
+
+@pytest.mark.parametrize("out_file,err_file", [(False, False), (True, False), (False, True), (True, True)])
+def test_empty_tails_can_be_complete(tmp_path, out_file, err_file):
+    script = "import sys; sys.stdout.buffer.write(b'o'*200000); sys.stderr.buffer.write(b'e'*200000)"
+    with (tmp_path / "out").open("xb") as out, (tmp_path / "err").open("xb") as err:
+        result = run_bounded([PY, "-c", script], timeout_s=15, tail_limit=0,
+                             stdout_file=out if out_file else None, stderr_file=err if err_file else None)
+        assert not out.closed and not err.closed
+    assert result.returncode == 0 and result.pipes_drained
+    assert result.stdout_tail == result.stderr_tail == b""
+    assert (tmp_path / "out").stat().st_size == (200000 if out_file else 0)
+    assert (tmp_path / "err").stat().st_size == (200000 if err_file else 0)
+
+
 def test_nonzero_exit_reported():
     res = run_bounded([PY, "-c", "import sys; sys.stderr.write('boom\\n'); sys.exit(3)"], timeout_s=15.0)
     assert res.returncode == 3
@@ -458,3 +525,14 @@ def test_posix_sigterm_ignoring_tree_is_killed(tmp_path):
     while pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.02)
     assert not pid_alive(pid)
+
+
+def test_bounded_child_can_seek_on_a_caller_owned_input(tmp_path):
+    path = tmp_path / "input.bin"
+    path.write_bytes(b"omit\x00\xffdata")
+    with path.open("rb") as stream:
+        cmd = [PY, "-c", "import sys; s=sys.stdin.buffer; s.seek(4); sys.stdout.buffer.write(s.read())"]
+        result = run_bounded(cmd, timeout_s=10, stdin_file=stream)
+        assert result.returncode == 0 and result.stdout_tail == b"\x00\xffdata"
+        stream.seek(0)
+        assert stream.read(4) == b"omit"

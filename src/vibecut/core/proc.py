@@ -7,6 +7,7 @@ Invariants (task #2):
     no unbounded memory); tail reads are limited.
   * we wait for the *actual* process exit; if a descendant keeps the pipe
     open we still return promptly (bounded join) with ``pipes_drained=False``.
+    Read errors also leave the result incomplete, even after the reader exits.
   * we only ever terminate processes we own: on Windows the child is placed
     in a dedicated Job Object with KILL_ON_JOB_CLOSE (kills the whole tree,
     never by name); on POSIX a new session is created and the process group
@@ -25,6 +26,7 @@ from dataclasses import dataclass
 from typing import BinaryIO, Mapping, Optional, Sequence
 
 IS_WINDOWS = sys.platform == "win32"
+DEFAULT_TAIL_LIMIT = 65536
 
 if IS_WINDOWS:
     import ctypes
@@ -182,6 +184,7 @@ class _TailBuffer:
 
     def __init__(self, limit: int) -> None:
         self.limit = limit
+        self.reached_eof = False
         self._buf = bytearray()
         self._lock = threading.Lock()
 
@@ -201,12 +204,13 @@ def run_bounded(
     *,
     timeout_s: float,
     cancel_event: Optional[threading.Event] = None,
-    tail_limit: int = 65536,
+    tail_limit: int = DEFAULT_TAIL_LIMIT,
     cwd: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
     poll_interval_s: float = 0.05,
     pipe_join_s: float = 2.0,
     hard_kill_after_s: float = 3.0,
+    stdin_file: Optional[BinaryIO] = None,
     stdout_file: Optional[BinaryIO] = None,
     stderr_file: Optional[BinaryIO] = None,
 ) -> ProcResult:
@@ -215,6 +219,8 @@ def run_bounded(
     ``timeout_s`` bounds execution; cleanup has at most two
     ``hard_kill_after_s`` waits and one shared ``pipe_join_s`` drain budget.
     Descendants are reclaimed even if the direct child has already exited.
+    A supplied ``stdin_file`` remains caller-owned. Its position may
+    change as the child reads or seeks. The default input is DEVNULL.
     ``stdout_file`` redirects large output to a caller-owned binary file;
     its handle remains caller-owned and stdout_tail is empty in that mode.
     stderr_file works the same way for standard error.
@@ -233,7 +239,7 @@ def run_bounded(
     popen_kwargs: dict = dict(
         stdout=stdout_file if stdout_file is not None else subprocess.PIPE,
         stderr=stderr_file if stderr_file is not None else subprocess.PIPE,
-        stdin=subprocess.DEVNULL,
+        stdin=stdin_file if stdin_file is not None else subprocess.DEVNULL,
         cwd=cwd,
         env=dict(env) if env is not None else None,
         bufsize=0,
@@ -252,6 +258,7 @@ def run_bounded(
             while True:
                 chunk = stream.read(65536)
                 if not chunk:
+                    buf.reached_eof = chunk == b""
                     break
                 buf.extend(chunk)
         except (OSError, ValueError):
@@ -324,7 +331,13 @@ def run_bounded(
                     if IS_WINDOWS:
                         proc._handle.Close()  # noqa: SLF001
 
-    pipes_drained = all(not reader.is_alive() for reader in readers)
+    # A stopped reader may have lost diagnostics. Only inspect its EOF flag
+    # after it has finished. Redirected files have no reader to wait for.
+    pipes_drained = (
+        all(not reader.is_alive() for reader in readers)
+        and (stdout_file is not None or out_buf.reached_eof)
+        and (stderr_file is not None or err_buf.reached_eof)
+    )
 
     return ProcResult(
         argv=argv,
