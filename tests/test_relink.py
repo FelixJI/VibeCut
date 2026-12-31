@@ -403,7 +403,8 @@ def test_online_source_cannot_be_redirected_during_final_scan(records, tmp_path,
     assert second.read_bytes() == b"second" and target.read_bytes() == b"master"
 
 
-def test_missing_card_returns_after_its_last_check(records, tmp_path, monkeypatch):
+@pytest.mark.parametrize("linked", [False, True])
+def test_missing_card_returns_after_its_last_check(records, tmp_path, monkeypatch, linked):
     from vibecut.media import relink
 
     project, source, other, target, proxy = records
@@ -413,9 +414,21 @@ def test_missing_card_returns_after_its_last_check(records, tmp_path, monkeypatc
     project.sources[other.source_id] = replace(other, path=str(second))
     project.save()
     before = project.path.read_bytes()
-    away = card.rename(tmp_path / "removed")
+    live = card
+    if linked:
+        vault = tmp_path / "vault"
+        vault.mkdir()
+        live = card.rename(vault / "live")
+        if os.name == "nt":
+            from _winapi import CreateJunction
+
+            CreateJunction(str(live), str(card))
+        else:
+            card.symlink_to(live, target_is_directory=True)
+        assert second.samefile(live / second.name)
+    away = live.rename(live.with_name("removed"))
     proxy.rename(tmp_path / "offline-proxy.bin")
-    os.utime(tmp_path, (946684800, 946684800))  # distinguish even coarse directory clocks
+    os.utime(live.parent, (946684800, 946684800))  # distinguish even coarse directory clocks
     stat = relink._media_stat
     checks = []
 
@@ -423,7 +436,7 @@ def test_missing_card_returns_after_its_last_check(records, tmp_path, monkeypatc
         if path == proxy and list(project.path.parent.glob("*.tmp-*")):
             checks.append(path)
             if len(checks) == 2:
-                away.rename(card)
+                away.rename(live)
         return stat(path)
 
     with monkeypatch.context() as patch:

@@ -13,6 +13,9 @@ from vibecut.core.project import Project, ProjectError
 from vibecut.media.probe import ProbeCancelledError, stream_fingerprint
 
 
+_OFFLINE_WINDOWS_ERRORS = (21, 1112, 1167)
+
+
 def _media_stat(path):
     try:
         return path.stat()
@@ -21,7 +24,7 @@ def _media_stat(path):
     except OSError as exc:
         # Windows: device not ready, no media in drive, device disconnected.
         # Unknown failures (including access denied) cannot rule out an alias.
-        if getattr(exc, "winerror", None) in (21, 1112, 1167):
+        if getattr(exc, "winerror", None) in _OFFLINE_WINDOWS_ERRORS:
             return None
         raise
 
@@ -64,7 +67,16 @@ def _watch_offline(offline, guards):
     changes = {}
     unavailable = []
     for path in offline:
-        for parent in path.absolute().parents:
+        # A broken junction can become usable when its target reappears
+        # outside the directory that contains the junction itself.
+        try:
+            actual = hold_path_links(path, guards)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in _OFFLINE_WINDOWS_ERRORS:
+                raise
+            unavailable.append(path)
+            continue
+        for parent in actual.parents:
             info = _media_stat(parent)
             if info is not None and stat.S_ISDIR(info.st_mode):
                 if parent not in changes:

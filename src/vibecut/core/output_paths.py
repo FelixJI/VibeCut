@@ -35,10 +35,10 @@ def _read_only_fd(path, _flags, *, entry=False, share_writes=False):
         raise
 
 
-def hold_path_links(path: Path, guards: ExitStack) -> None:
-    """Keep Windows directory junctions and symlinks from being swapped."""
+def hold_path_links(path: Path, guards: ExitStack) -> Path:
+    """Follow even dangling links and keep Windows links from being swapped."""
     if os.name != "nt":
-        return
+        return path.resolve()
     current = path.absolute()
     seen = set()
     while True:
@@ -53,7 +53,7 @@ def hold_path_links(path: Path, guards: ExitStack) -> None:
                 current = part.parent / part.readlink() / current.relative_to(part)
                 break
         else:
-            return
+            return current
 
 
 def watch_directory_names(directory: Path, guards: ExitStack):
