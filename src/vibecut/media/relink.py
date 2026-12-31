@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -10,6 +11,24 @@ from pathlib import Path
 from vibecut.core.output_paths import location_key
 from vibecut.core.project import Project, ProjectError
 from vibecut.media.probe import ProbeCancelledError, stream_fingerprint
+
+
+def _media_stat(path):
+    try:
+        return path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        # Windows: device not ready, no media in drive, device disconnected.
+        # Unknown failures (including access denied) cannot rule out an alias.
+        if getattr(exc, "winerror", None) in (21, 1112, 1167):
+            return None
+        raise
+
+
+def source_file_present(path):
+    info = _media_stat(Path(path))
+    return info is not None and stat.S_ISREG(info.st_mode)
 
 
 def _check_location(project, source_id, target):
@@ -23,11 +42,8 @@ def _check_location(project, source_id, target):
     for path in other:
         if location_key(path.absolute()) == key:
             raise ProjectError(f"新位置已被工程或其他素材占用，请选择独立的原片副本  {path}")
-        try:
-            same = os.path.samestat(path.stat(), info)
-        except FileNotFoundError:
-            continue  # An unrelated source may be offline.
-        if same:
+        registered = _media_stat(path)
+        if registered is not None and os.path.samestat(registered, info):
             raise ProjectError(f"新位置与工程或其他素材指向同一个文件  {path}")
 
 
@@ -36,12 +52,13 @@ def relink_source(project: Project, source_id: str, replacement: Path, *, cancel
     from vibecut.analysis.edge_inputs import EdgeInputs
     from vibecut.analysis.errors import SourceUnavailableError
 
+    project.check_recovery_path()
     with project.exclusive_lock(timeout_s=0):
         project.check_revision()
         source = project.sources.get(source_id)
         if source is None:
             raise ValueError("原片编号不存在，请执行 relink PROJECT 查看完整编号")
-        if not replacement.is_file():
+        if not source_file_present(replacement):
             raise ProjectError(f"找不到可读取的原片文件  {replacement}")
         target = replacement.resolve(strict=True)
         if target.stat().st_size != source.size_bytes:
@@ -53,7 +70,6 @@ def relink_source(project: Project, source_id: str, replacement: Path, *, cancel
                 raise ProjectError("文件内容与登记原片不符，请选择同一份原片的完整副本")
 
             def verify():
-                project.check_revision()
                 if not target.is_file() or replacement.resolve(strict=True) != target:
                     raise ProjectError("重连期间原片位置已变化，请重新选择")
                 _check_location(project, source_id, target)
@@ -61,6 +77,9 @@ def relink_source(project: Project, source_id: str, replacement: Path, *, cancel
                     inputs.verify()
                 except SourceUnavailableError as exc:
                     raise ProjectError("重连期间原片已变化，请确认副本后重试") from exc
+                # The project itself can be replaced during slow media checks.
+                project.check_recovery_path()
+                project.check_revision()
                 if cancel_event is not None and cancel_event.is_set():
                     raise ProbeCancelledError("已取消原片重连")
 

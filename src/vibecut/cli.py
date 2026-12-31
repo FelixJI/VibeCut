@@ -526,7 +526,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
 def _cmd_relink(args):
     from vibecut.media.probe import ProbeCancelledError
-    from vibecut.media.relink import relink_source
+    from vibecut.media.relink import relink_source, source_file_present
 
     project = _load_project(args.project)
     if args.source_id is None:
@@ -534,7 +534,7 @@ def _cmd_relink(args):
             print("工程还没有登记原片")
             return EXIT_OK
         for source in project.sources.values():
-            state = "文件在位" if Path(source.path).is_file() else "文件缺失"
+            state = "文件在位" if source_file_present(source.path) else "文件缺失"
             print(f"{source.source_id}  {state}  {source.path!r}")
         print("原片已移动时，请用 relink PROJECT 原片编号 新位置 重新关联。")
         return EXIT_OK
@@ -629,6 +629,7 @@ def _display_yaw(yaw):
 
 def _cmd_shots(args):
     from vibecut.editing import resolve_sequence
+    from vibecut.media.relink import source_file_present
 
     if args.keys and len(args.keys) > 1:
         raise ValueError("--keys 只能指定一次，请每次查看一个镜头")
@@ -669,7 +670,7 @@ def _cmd_shots(args):
                 origin = "自动选段，手动机位已锁定"
             source = project.sources.get(clip.source_id)
             name = f"{Path(source.path).name!r} " if source else ""
-            if source and not Path(source.path).is_file():
+            if source and not source_file_present(source.path):
                 print(f"  原片缺失  {source.path!r}，可用 relink PROJECT {source.source_id} NEW_FILE")
             print(f"  {number}  输出帧 [{start}, {stop})  共 {stop - start} 帧  "
                   f"{_sequence_seconds(start / plan.project_fps)}–{_sequence_seconds(stop / plan.project_fps)}  "
@@ -720,10 +721,11 @@ def _sequence_input(args, project):
 
 def _analysis_sequence(args, project, data):
     from vibecut.analysis.draft import sequence_from_analysis
+    from vibecut.media.relink import source_file_present
 
     plan = sequence_from_analysis(data, project.sources, project.fps, args.aspect or "16:9",
                                   use_source_fps=args.source_fps)
-    if not Path(project.sources[plan.clips[0].source_id].path).is_file():
+    if not source_file_present(project.sources[plan.clips[0].source_id].path):
         raise ValueError(f"分析所用的原片不存在，请恢复已登记的素材，或使用 "
                          f"relink PROJECT {plan.clips[0].source_id} NEW_FILE")
     target = Fraction(data["plan"]["target_duration_s"])
@@ -766,6 +768,7 @@ def _report_portrait(plan, reasons):
 def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
     import vibecut.core.jobs as jobs
     from vibecut.core.cache import Cache
+    from vibecut.media.relink import source_file_present
     from vibecut.render.dynamic import render_sequence
     from vibecut.render.static import PortraitRequest, StaticRenderConfig
 
@@ -811,7 +814,7 @@ def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
             _report_render_events(result)
             if result.status == "failed":
                 for source_id in dict.fromkeys(c.source_id for c in plan.clips):
-                    if not Path(project.sources[source_id].path).is_file():
+                    if not source_file_present(project.sources[source_id].path):
                         print(f"原片缺失，请恢复原文件或使用 relink PROJECT {source_id} NEW_FILE", file=sys.stderr)
             return _render_failure(result)
         code = _record_result(project, result, job_id, show_events=True)

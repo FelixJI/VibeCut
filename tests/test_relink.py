@@ -45,6 +45,87 @@ def records(tmp_path):
     return project, source, other, target, proxy
 
 
+def test_project_replaced_during_final_media_check_is_preserved(records, tmp_path, monkeypatch):
+    from vibecut.analysis.edge_inputs import EdgeInputs
+    from vibecut.media.relink import relink_source
+
+    project, source, _, target, _ = records
+    incoming = Project.create(tmp_path / "另一工程")
+    incoming.save()
+    replacement = incoming.path.read_bytes()
+    before = project.to_payload()
+    verify = EdgeInputs.verify
+
+    def swap_during_verification(inputs):
+        incoming.path.replace(project.path)
+        verify(inputs)
+
+    monkeypatch.setattr(EdgeInputs, "verify", swap_during_verification)
+    with pytest.raises(StaleRevisionError):
+        relink_source(project, source.source_id, target)
+    assert project.path.read_bytes() == replacement
+    assert project.to_payload() == before
+    assert not list(project.path.parent.glob("*.tmp-*"))
+
+
+@pytest.mark.parametrize("kind", ["hard"] if os.name == "nt" else ["hard", "symbolic"])
+def test_project_file_alias_cannot_fork_the_locked_project(records, tmp_path, kind):
+    project, source, _, target, _ = records
+    alias = tmp_path / "工程别名.json"
+    if kind == "symbolic":
+        alias.symlink_to(project.path)
+    else:
+        os.link(project.path, alias)
+    before = project.path.read_bytes()
+    with project.exclusive_lock():
+        assert run("relink", alias, source.source_id, target) == 5
+    assert alias.samefile(project.path) and project.path.read_bytes() == before
+    assert not alias.with_name(alias.name + ".lock").exists()
+
+
+@pytest.mark.parametrize("code", [21, 1112, 1167])
+def test_reconnect_two_originals_from_one_offline_drive(records, tmp_path, monkeypatch, capsys, code):
+    project, source, other, target, _ = records
+    second = tmp_path / "第二份 副本.mp4"
+    second.write_bytes(Path(other.path).read_bytes())
+    old = {Path(source.path), Path(other.path)}
+    stat = Path.stat
+
+    def unavailable(path, *args, **kwargs):
+        if path in old:
+            exc = OSError("offline drive")
+            exc.winerror = code
+            raise exc
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", unavailable)
+    assert run("relink", project.path) == 0
+    assert capsys.readouterr().out.count("文件缺失") == 2
+    assert run("relink", project.path, source.source_id, target) == 0
+    half = Project.load(project.path)
+    assert half.sources[other.source_id] == other
+    assert run("relink", project.path, other.source_id, second) == 0
+    done = Project.load(project.path)
+    assert done.revision == project.revision + 2
+    assert Path(done.sources[source.source_id].path).samefile(target)
+    assert Path(done.sources[other.source_id].path).samefile(second)
+
+
+def test_unreadable_sibling_is_not_treated_as_an_offline_drive(records, monkeypatch):
+    project, source, other, target, _ = records
+    before = project.path.read_bytes()
+    stat = Path.stat
+
+    def denied(path, *args, **kwargs):
+        if path == Path(other.path):
+            raise PermissionError("access denied")
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    assert run("relink", project.path, source.source_id, target) == 4
+    assert project.path.read_bytes() == before
+
+
 def test_reconnect_only_the_requested_original_and_its_canonical_record(records, monkeypatch, capsys):
     project, source, other, target, _ = records
     monkeypatch.setattr(cli, "_resolve_tools", lambda: pytest.fail("no media tools required"))

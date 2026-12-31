@@ -271,6 +271,17 @@ class Project:
             self._on_disk_id = self.project_id
         return new_revision
 
+    def check_recovery_path(self) -> None:
+        """An alias would take a different lock and replace only that name."""
+        import stat
+
+        try:
+            record = self.path.lstat()
+        except FileNotFoundError:
+            raise StaleRevisionError(f"project file disappeared: {self.path}") from None
+        if not stat.S_ISREG(record.st_mode) or record.st_nlink > 1:
+            raise ProjectError("请使用独立的普通工程文件，避免通过文件链接恢复或分叉工程")
+
     def check_revision(self) -> None:
         """Call under the project lock before beginning a long-running job."""
         try:
