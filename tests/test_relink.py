@@ -327,42 +327,37 @@ def test_offline_source_reappears_as_link_to_replacement(records, tmp_path, when
     assert not Path(saved.sources[source.source_id].path).samefile(missing)
 
 
-@pytest.mark.parametrize("restore", [True, False])
-def test_existing_hardlink_cannot_claim_an_offline_name(records, tmp_path, monkeypatch, restore):
-    from vibecut.media import relink
+@pytest.mark.parametrize("state", ["online", "offline", "returned"])
+def test_new_location_requires_an_independent_copy(records, tmp_path, state):
+    from vibecut.media.relink import relink_source
 
-    project, source, other, target, proxy = records
-    offline = tmp_path / "card"
-    saved = replace(other, path=str(offline / "other.mp4"))
-    project.sources[other.source_id] = saved
-    project.save()
-    before = project.path.read_bytes()
-    incoming = tmp_path / "returned"
+    project, source, other, target, _ = records
+    original = project.path.read_bytes()
+    incoming = tmp_path / "incoming"
     incoming.mkdir()
-    os.link(target, incoming / "other.mp4")
-    stat = relink._media_stat
-
-    def restore_during_proxy_check(path):
-        if (restore and path == proxy and incoming.exists()
-                and list(project.path.parent.glob("*.tmp-*"))):
-            incoming.rename(offline)
-        return stat(path)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(relink, "_media_stat", restore_during_proxy_check)
-        with pytest.raises(ProjectError):
-            relink.relink_source(project, source.source_id, target)
-    assert target.stat().st_nlink == 2
-    assert project.path.read_bytes() == before and project.sources[source.source_id] == source
-    assert not list(project.path.parent.glob("*.tmp-*"))
-    if restore:
-        assert Path(saved.path).samefile(target)
-        offline.rename(incoming)
-    offline.mkdir()
-    Path(other.path).rename(saved.path)
-    assert relink.relink_source(project, source.source_id, target)
-    assert Project.load(project.path).sources[other.source_id] == saved
-    assert not target.samefile(saved.path)
+    second = Path(other.path)
+    sibling = incoming / second.name
+    os.link(target, sibling)
+    if state != "online":
+        second.rename(tmp_path / "other-backup.mp4")
+    if state == "returned":
+        sibling.rename(second)
+    with pytest.raises(ProjectError):
+        relink_source(project, source.source_id, target)
+    assert project.path.read_bytes() == original and project.sources[source.source_id] == source
+    assert target.stat().st_nlink == 2 and not list(project.path.parent.glob("*.tmp-*"))
+    # A regular copy succeeds even if the card stays offline. A later
+    # additional name does not turn a same-path check into a write.
+    independent = tmp_path / "独立副本.mp4"
+    independent.write_bytes(target.read_bytes())
+    assert relink_source(project, source.source_id, independent)
+    saved = Project.load(project.path)
+    assert saved.sources[other.source_id] == other
+    assert Path(saved.sources[source.source_id].path).samefile(independent)
+    os.link(independent, tmp_path / "another-name.mp4")
+    revision = saved.revision
+    assert not relink_source(saved, source.source_id, independent)
+    assert Project.load(project.path).revision == revision
 
 
 def test_reconnect_only_the_requested_original_and_its_canonical_record(records, monkeypatch, capsys):

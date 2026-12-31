@@ -31,7 +31,7 @@ def source_file_present(path):
     return info is not None and stat.S_ISREG(info.st_mode)
 
 
-def _check_location(project, source_id, target) -> dict[Path, os.stat_result | None]:
+def _check_location(project, source_id, target) -> list[Path]:
     """Do not turn a proxy, another source or the project itself into an original."""
     other = [project.path, project.lock_path]
     other.extend(Path(s.path) for s in project.sources.values() if s.source_id != source_id)
@@ -39,30 +39,16 @@ def _check_location(project, source_id, target) -> dict[Path, os.stat_result | N
                  if (a.kind, a.source_id, a.asset_id) != ("canonical", source_id, source_id))
     info = target.stat()
     key = location_key(target)
-    checked = {}
+    offline = []
     for path in other:
         if location_key(path.absolute()) == key:
             raise ProjectError(f"新位置已被工程或其他素材占用，请选择独立的原片副本  {path}")
         registered = _media_stat(path)
-        checked[path] = registered
-        if registered is not None and os.path.samestat(registered, info):
+        if registered is None:
+            offline.append(path)
+        elif os.path.samestat(registered, info):
             raise ProjectError(f"新位置与工程或其他素材指向同一个文件  {path}")
-    return checked
-
-
-def _recheck_locations(checked, *, shared):
-    # A directory can return with a pre-existing hard link. Its arrival
-    # need not change the opened file's link count.
-    for path, previous in checked.items():
-        if previous is None:
-            if _media_stat(path) is not None:
-                raise ProjectError(f"重连期间离线位置已恢复，请核对素材后重试  {path}")
-            if shared:
-                raise ProjectError("有素材离线，无法排除硬链接冲突。请使用独立的原片副本或恢复其他素材后重试")
-        elif shared:
-            current = _media_stat(path)
-            if current is None or not os.path.samestat(previous, current):
-                raise ProjectError(f"重连期间登记位置已变化，请核对素材后重试  {path}")
+    return offline
 
 
 def relink_source(project: Project, source_id: str, replacement: Path, *, cancel_event=None) -> bool:
@@ -83,6 +69,11 @@ def relink_source(project: Project, source_id: str, replacement: Path, *, cancel
         with closing(EdgeInputs()) as inputs:
             stream = inputs.rewind(target)
             links = os.fstat(stream.fileno()).st_nlink
+            # Another directory can reappear with a pre-existing hard link
+            # after that directory was checked. No rescan or link count
+            # comparison can exclude this for a shared file.
+            if source.path != str(target) and links != 1:
+                raise ProjectError("重连需要独立原片副本，请复制文件后重试，不能用硬链接更换位置")
             if stream_fingerprint(stream, cancel_event=cancel_event) != source.content_fingerprint:
                 raise ProjectError("文件内容与登记原片不符，请选择同一份原片的完整副本")
 
@@ -93,8 +84,10 @@ def relink_source(project: Project, source_id: str, replacement: Path, *, cancel
                     raise ProjectError("重连期间原片已变化，请确认副本后重试") from exc
 
             def final_check():
-                checked = _check_location(project, source_id, target)
-                _recheck_locations(checked, shared=links > 1 and source.path != str(target))
+                offline = _check_location(project, source_id, target)
+                for path in offline:
+                    if _media_stat(path) is not None:
+                        raise ProjectError(f"重连期间离线位置已恢复，请核对素材后重试  {path}")
                 if not target.is_file() or replacement.resolve(strict=True) != target:
                     raise ProjectError("重连期间原片位置已变化，请重新选择")
                 check_open_file()
