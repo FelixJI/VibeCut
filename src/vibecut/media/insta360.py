@@ -16,10 +16,13 @@ from typing import Callable, Optional
 
 from vibecut.core.cache import Cache, CacheError, copy_file_checked, normalized_key
 from vibecut.core.contracts import ColorContract, MediaSource, frac_str, parse_frac
-from vibecut.core.proc import run_bounded
+from vibecut.core.proc import DEFAULT_TAIL_LIMIT, run_bounded
+from vibecut.media.ffmpeg import complete_diagnostics
 from vibecut.media.probe import (
-    ArtifactValidationError, ProbeError, UnsupportedSourceError,
-    _check_color, _ffprobe_json, _verify_cfr, _video_packet_pts, content_fingerprint, probe_source,
+    ArtifactValidationError, InvalidMediaError, MissingColorInfoError, ProbeCancelledError, ProbeError,
+    ProbeIncompleteError, ProbeTimeoutError, UnsupportedSourceError,
+    _audio_stream, _check_audio_codec, _check_color, _ffprobe_json, _probe_source_and_streams, _stream_list,
+    _verify_cfr, _video_packet_pts, content_fingerprint, reports_invalid_media,
 )
 from vibecut.media.proxy import estimate_proxy_bytes, proxy_is_cached
 
@@ -55,21 +58,32 @@ class _Input:
     color: ColorContract
 
 
-def _audio_bounds(streams, video_start):
-    audio = [stream for stream in streams if stream.get("codec_type") == "audio"]
-    if not audio:
+def _audio_tracks(streams):
+    tracks = []
+    for stream in streams:
+        if stream["codec_type"] != "audio":
+            continue
+        track = _audio_stream(stream)
+        ticks = stream.get("duration_ts")
+        if track.start_pts is None or type(ticks) is not int or ticks <= 0:
+            raise ProbeIncompleteError("incomplete audio bounds。未读全音频起止信息，请重试")
+        tracks.append((track, ticks))
+    return tracks
+
+
+def _audio_bounds(streams, video_start, *, confirmation=None):
+    tracks = _audio_tracks(streams)
+    # The second probe must describe the same tracks and clocks, including
+    # duration (which is deliberately not part of the saved MediaSource).
+    if confirmation is not None and (len(confirmation) != len(tracks) or _audio_tracks(confirmation) != tracks):
+        raise ProbeIncompleteError("inconsistent master audio probe。两次母版音轨探测不一致，请重试")
+    if not tracks:
         return None
-    if len(audio) != 1:
+    if len(tracks) != 1:
         raise X6ImportError("X6 import requires at most one audio track")
-    try:
-        base = parse_frac(audio[0]["time_base"])
-        start = int(audio[0]["start_pts"]) * base - video_start
-        duration = int(audio[0]["duration_ts"]) * base
-    except (KeyError, TypeError, ValueError) as exc:
-        raise X6ImportError("X6 audio requires a usable presentation start and duration") from exc
-    if base <= 0 or duration <= 0:
-        raise X6ImportError("X6 audio duration must be positive")
-    return start, start + duration
+    track, ticks = tracks[0]
+    start = track.start_pts * track.time_base - video_start
+    return start, start + ticks * track.time_base
 
 
 def _sdk_files(executable, model_root):
@@ -86,10 +100,10 @@ def _sdk_files(executable, model_root):
 def _raw_input(path, tools, remaining, cancel_event):
     data = _ffprobe_json(tools, path, ["-show_format", "-show_streams"],
                          timeout_s=remaining(), cancel_event=cancel_event)
-    streams = data.get("streams", ())
+    streams = _stream_list(data)
     videos = [s for s in streams if s.get("codec_type") == "video"
               and not s.get("disposition", {}).get("attached_pic")]
-    if len(videos) != 2 or not {"mp4", "mov"}.intersection(data.get("format", {}).get("format_name", "").split(",")):
+    if len(videos) != 2 or not {"mp4", "mov"}.intersection(data["format"]["format_name"].split(",")):
         raise X6ImportError("X6 INSV requires one container with two displayable video tracks")
     lenses = []
     for stream in videos:
@@ -220,7 +234,8 @@ def _remove_sdk_tail(path, video, tools, remaining, cancel_event):
         timeout_s=remaining(), cancel_event=cancel_event,
     )
     remaining()
-    if sample.returncode != 0 or sample.stderr_tail or not sample.pipes_drained:
+    if (sample.returncode != 0 or sample.stderr_tail or not sample.pipes_drained
+            or len(sample.stdout_tail) >= DEFAULT_TAIL_LIMIT):
         raise X6ImportError("could not verify the extra SDK display frame")
     summaries = {}
     for record in re.split(r"(?m)^frame:", sample.stdout_tail.decode("ascii", "replace"))[1:]:
@@ -260,8 +275,9 @@ def _remove_sdk_tail(path, video, tools, remaining, cancel_event):
 
 
 def _validate_master(path, expected, width, tools, remaining, cancel_event, *, strip_sdk_tail=False) -> MediaSource:
-    source = probe_source(path, tools, declared_projection="equirect", timeout_s=remaining(),
-                          cancel_event=cancel_event)
+    source, streams = _probe_source_and_streams(
+        path, tools, declared_projection="equirect", timeout_s=remaining(), cancel_event=cancel_event,
+    )
     video = source.video
     if (video.width, video.height, video.fps, source.color.bit_depth) != (
         width, width // 2, expected.fps, 8
@@ -269,6 +285,14 @@ def _validate_master(path, expected, width, tools, remaining, cancel_event, *, s
         raise X6ImportError("stitched master failed source shape, CFR or bit-depth verification")
     if video.codec != ("hevc" if width > 4096 else "h264"):
         raise X6ImportError("SDK output codec differs from the requested codec")
+    audio = None
+    if source.audio is not None or expected.audio_bounds is not None:
+        metadata = _ffprobe_json(tools, path, ["-select_streams", "a", "-show_streams"],
+                                 timeout_s=remaining(), cancel_event=cancel_event)
+        selected = [] if metadata.get("streams") == [] else _stream_list(metadata, filtered=True)
+        audio = _audio_bounds(streams, video.start_pts * video.time_base, confirmation=selected)
+    # A conflicting codec report is not grounds for replacing a cached master.
+    _check_audio_codec(source.audio)
     if strip_sdk_tail and video.nb_frames == expected.frame_count + 1:
         trimmed = _remove_sdk_tail(path, video, tools, remaining, cancel_event)
         verified = _validate_master(trimmed, expected, width, tools, remaining, cancel_event)
@@ -277,20 +301,24 @@ def _validate_master(path, expected, width, tools, remaining, cancel_event, *, s
         return verified
     if video.nb_frames != expected.frame_count:
         raise X6ImportError("stitched master frame count differs from the original")
-    if bool(source.audio) != (expected.audio_bounds is not None):
+    if (audio is None) != (expected.audio_bounds is None):
         raise X6ImportError("stitched master did not preserve audio presence")
-    if expected.audio_bounds is not None:
-        metadata = _ffprobe_json(tools, path, ["-select_streams", "a", "-show_streams"],
-                                 timeout_s=remaining(), cancel_event=cancel_event)
-        audio = _audio_bounds(metadata.get("streams", ()), video.start_pts * video.time_base)
-        if audio is None or any(abs(actual - wanted) > Fraction(2, 25)
-                                for actual, wanted in zip(audio, expected.audio_bounds)):
+    if audio is not None and expected.audio_bounds is not None:
+        if any(abs(actual - wanted) > Fraction(2, 25) for actual, wanted in zip(audio, expected.audio_bounds)):
             raise X6ImportError("stitched master audio start or end differs by more than 80 ms")
     decode = tools.run(tools.ffmpeg_argv("-xerror", "-err_detect", "explode", "-i", str(path), "-f", "null", "-"),
                        timeout_s=remaining(), cancel_event=cancel_event)
     remaining()
-    if decode.returncode != 0 or decode.stderr_tail or not decode.pipes_drained:
-        raise X6ImportError("stitched master could not be completely decoded")
+    if decode.cancelled:
+        raise ProbeCancelledError("master decode cancelled")
+    if decode.timed_out:
+        raise ProbeTimeoutError("master decode timed out")
+    if not complete_diagnostics(decode):
+        raise ProbeIncompleteError("incomplete master decode diagnostics。未读全母版解码信息，请重试")
+    if decode.returncode != 0 or decode.stderr_tail:
+        if reports_invalid_media(decode.stderr_tail, path):
+            raise X6ImportError("stitched master could not be completely decoded")
+        raise ProbeIncompleteError("master decode failed。无法确认母版解码结果，请检查工具与读取权限后重试")
     return source
 
 
@@ -400,9 +428,11 @@ def ensure_x6_master(
         raise X6ImportError("MediaSDKTest -help cancelled")
     if version.timed_out:
         raise X6ImportError("MediaSDKTest -help timed out during SDK startup")
-    if not version.pipes_drained:
-        raise X6ImportError("MediaSDKTest -help did not close its output pipes")
+    if not complete_diagnostics(version):
+        raise X6ImportError("MediaSDKTest -help incomplete diagnostics from output pipes")
     # The real demo exits with a non-zero code and prints ~8 KiB, below the 64 KiB tail.
+    if len(version.stdout_tail) >= DEFAULT_TAIL_LIMIT:
+        raise X6ImportError("incomplete SDK version output。SDK 帮助过长，无法确认版本")
     if not re.search(rb"(?m)^SDK version: 3\.1\.5\s*$", version.stdout_tail):
         raise X6ImportError("the verified MediaSDKTest interface is version 3.1.5 "
                             f"(rc={version.returncode}, {len(version.stdout_tail)} help bytes without that version line)")
@@ -486,8 +516,15 @@ def ensure_x6_master(
         cached_meta, master = cached
         try:
             result = _validate_master(master, expected, width, tools, remaining, cancel_event)
-        except (X6ImportError, ArtifactValidationError, ProbeError, UnsupportedSourceError):
+        except MissingColorInfoError as exc:
+            raise ProbeIncompleteError("missing master colour information。未读全母版色彩信息，请重试") from exc
+        except (X6ImportError, ArtifactValidationError, InvalidMediaError, UnsupportedSourceError):
             remaining()  # Cancellation or expiry must not restart the SDK.
+        except (ProbeCancelledError, ProbeTimeoutError, ProbeIncompleteError):
+            raise
+        except ProbeError as exc:
+            # A failed probe alone cannot establish that the cached input is bad.
+            raise ProbeIncompleteError("master probe failed。无法确认母版，请检查工具与读取权限后重试") from exc
         else:
             # The proxy need follows the real cache: a validated hot master may already have one.
             plan = preflight(True, build_proxy and not proxy_is_cached(
