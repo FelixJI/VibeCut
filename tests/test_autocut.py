@@ -1282,6 +1282,29 @@ assert os.get_blocking(fd)
         assert "观察 1/28 批" in log.decode() and "推理 29 次" in log.decode()
 
 
+def test_progress_does_not_make_merged_stdout_nonblocking():
+    import subprocess
+    import sys
+
+    script = """
+import os
+import sys
+from vibecut.cli import _AnalysisProgress
+
+fd = sys.stdout.fileno()
+assert os.get_blocking(fd)
+with _AnalysisProgress() as report:
+    report("asset", requests=0)
+    assert os.get_blocking(fd)
+    print("x" * 131072, flush=True)
+assert os.get_blocking(fd)
+"""
+    result = subprocess.run([sys.executable, "-c", script], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=15)
+    assert result.returncode == 0, result.stdout[-512:]
+    assert result.stdout.rstrip().endswith(b"x" * 131072)
+
+
 @requires_ffmpeg
 def test_failed_selection_releases_lock_before_caller_drains_diagnostics(tools, tmp_path):
     import subprocess

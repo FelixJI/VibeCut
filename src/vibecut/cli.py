@@ -1142,6 +1142,7 @@ class _AnalysisProgress:
         self.stream = sys.stderr
         self.pipe = None
         self.restore_blocking = False
+        self.merged = False
         self.started = time.monotonic()
         self.disabled = False
         self.total = self.completed = self.hits = 0
@@ -1161,12 +1162,21 @@ class _AnalysisProgress:
             try:
                 fd = self.stream.fileno()
                 if stat.S_ISFIFO(os.fstat(fd).st_mode):
-                    # Windows can refuse a second mode change while earlier
-                    # writes await a reader. Switch only once per analysis.
                     self.pipe = fd
                     if os.get_blocking(fd):
+                        # A 2>&1 redirection shares the blocking flag. Check
+                        # the actual transition: distinct Windows pipes can
+                        # have identical stat fields.
+                        try:
+                            watch = stat.S_ISFIFO(os.fstat(1).st_mode) and os.get_blocking(1)
+                        except OSError:
+                            watch = False
                         os.set_blocking(fd, False)
                         self.restore_blocking = True
+                        if watch and not os.get_blocking(1):
+                            os.set_blocking(fd, True)
+                            self.restore_blocking = False
+                            self.merged = True
             except (OSError, ValueError):
                 # If an already busy pipe refused the mode change, skip
                 # optional console output rather than trying a blocking write.
@@ -1200,8 +1210,19 @@ class _AnalysisProgress:
     def _write_pipe(self, data):
         import os
 
-        if os.write(self.pipe, data) != len(data):
-            self.disabled = True
+        if self.merged:
+            # Only the optional progress write may be lossy. Leave the
+            # ordinary stdout stream blocking before returning to the CLI.
+            try:
+                os.set_blocking(self.pipe, False)
+            except OSError:
+                return  # Windows can refuse a switch with unread writes.
+        try:
+            if os.write(self.pipe, data) != len(data):
+                self.disabled = True
+        finally:
+            if self.merged:
+                os.set_blocking(self.pipe, True)
 
     def __call__(self, stage, *, requests, **data):
         import time
@@ -1541,7 +1562,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error(f"{args.command} --timeout must be a positive finite number of seconds, got {timeout}")
     if args.command == "autocut" or (args.command == "analyze" and not args.json):
         with _AnalysisProgress() as progress:
-            if progress is not None and progress.pipe is not None:
+            if progress is not None and progress.pipe is not None and not progress.merged:
                 from contextlib import redirect_stderr
 
                 # Keep writes nonblocking through cancellation, failure and
