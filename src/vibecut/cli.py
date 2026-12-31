@@ -1131,20 +1131,54 @@ class _AnalysisProgress:
         "observed": "已核实的观察进度",
         "select-request": "等待模型选片",
         "select": "核对可选镜头",
+        "selection-stopped": "选片已中止",
         "selection-hit": "已复用选片缓存",
         "selection-stored": "已保存选片缓存",
         "validating": "核对原片与分析结果",
     }
 
-    def __init__(self):
+    def __init__(self, enabled=True):
         import time
+        self.stream = sys.stderr if enabled else None
+        self.pipe = None
+        self.restore_blocking = False
         self.started = time.monotonic()
         self.disabled = False
         self.total = self.completed = self.hits = 0
         self.last = None
         self.last_saved = 0
+        self.pipe_bytes = 0
         self.last_report = self.started
         self.waiting = False
+
+    def __enter__(self):
+        import os
+        import stat
+
+        if self.stream is None:
+            return None
+        if self.stream is sys.__stderr__:
+            try:
+                fd = self.stream.fileno()
+                if stat.S_ISFIFO(os.fstat(fd).st_mode):
+                    # Windows can refuse a second mode change while earlier
+                    # writes await a reader. Switch only once per analysis.
+                    self.pipe = fd
+                    self.restore_blocking = os.get_blocking(fd)
+                    if self.restore_blocking:
+                        os.set_blocking(fd, False)
+            except (OSError, ValueError):
+                return None
+        return self
+
+    def __exit__(self, *exc):
+        import os
+
+        if self.restore_blocking:
+            try:
+                os.set_blocking(self.pipe, True)
+            except OSError:
+                pass  # The caller may have closed the pipe.
 
     def __call__(self, stage, *, requests, **data):
         import time
@@ -1162,7 +1196,7 @@ class _AnalysisProgress:
             current = self.completed, self.hits, requests
             if stage == "observed":
                 if data["limited"]:
-                    message = "观察预算已用完，仍可使用已核实的批次"
+                    message = "观察预算已用完，" + ("仍可使用已核实的批次" if self.completed else "没有可用的观察")
                 elif current == self.last:
                     return
             elif stage == "reused" and self.completed != self.total:
@@ -1172,36 +1206,40 @@ class _AnalysisProgress:
                     return
                 self.waiting = True
             elif stage == "stored" and self.completed != self.total:
-                if (self.last_saved and self.completed - self.last_saved < max(1, self.total // 24)
-                        and now - self.last_report < 10):
+                if self.pipe is not None:
+                    # Spread the redirected updates over the whole clip.
+                    if self.last_saved and self.completed - self.last_saved < (self.total + 11) // 12:
+                        return
+                elif (self.last_saved and self.completed - self.last_saved < max(1, self.total // 24)
+                      and now - self.last_report < 10):
                     return
                 self.last_saved = self.completed
             self.last_report = now
             self.last = current
         if stage not in ("asset", "features", "probe"):
             message += f"  观察 {self.completed}/{self.total} 批，复用 {self.hits}，推理 {requests} 次"
-        self._emit(message)
+        self._emit(message, intermediate=stage == "stored" and self.completed < self.total)
 
-    def _emit(self, message):
+    def _emit(self, message, *, intermediate):
         import os
-        import stat
         import time
 
-        stream = sys.stderr
-        if stream is None:
-            self.disabled = True
-            return
         try:
             line = f"[{time.monotonic() - self.started:.1f}s] {message}"
             # A failed write through the buffered wrapper can make interpreter
             # shutdown return 120 even when the BrokenPipeError was handled.
             # Never take ownership of the caller's stream.
-            if stream is sys.__stderr__ and stat.S_ISFIFO(os.fstat(stream.fileno()).st_mode):
-                data = (line + os.linesep).encode(stream.encoding or "utf-8", errors="backslashreplace")
-                if os.write(stream.fileno(), data) != len(data):
+            if self.pipe is not None:
+                data = (line + os.linesep).encode(self.stream.encoding or "utf-8", errors="backslashreplace")
+                # Keep room for the final count and diagnostics in a typical
+                # 4 KiB pipe. Nonblocking writes also cover smaller or busy pipes.
+                if self.pipe_bytes + len(data) > (2048 if intermediate else 3072):
+                    return
+                if os.write(self.pipe, data) != len(data):
                     self.disabled = True
+                self.pipe_bytes += len(data)
             else:
-                print(line, file=stream, flush=True)
+                print(line, file=self.stream, flush=True)
         except (OSError, ValueError):
             self.disabled = True
 
@@ -1300,9 +1338,10 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
 
         try:
             clock = source.video.fps if autocut and args.source_fps else project.fps
-            result = analyze(source, asset, tools, cache, config, focus, cancel_event=cancel_event,
-                             project_fps=clock, coverage=args.coverage, prepared=prepared,
-                             on_progress=_AnalysisProgress() if autocut or not args.json else None)
+            with _AnalysisProgress(enabled=autocut or not args.json) as progress:
+                result = analyze(source, asset, tools, cache, config, focus, cancel_event=cancel_event,
+                                 project_fps=clock, coverage=args.coverage, prepared=prepared,
+                                 on_progress=progress)
         except KeyboardInterrupt:
             cancel_event.set()
             print("cancelled", file=sys.stderr)
@@ -1317,7 +1356,10 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
 
         if autocut:
             check_output()
-            print(f"分析状态  {result.status}  记录  {out}", flush=True)
+            status = result.status
+            if status == "succeeded" and result.plan_status == "empty":
+                status = "没有可预览的选片"
+            print(f"分析状态  {status}  记录  {out}", flush=True)
         if args.json:
             print(_stdout_json(payload, indent=1))
         else:

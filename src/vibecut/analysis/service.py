@@ -390,10 +390,16 @@ def analyze(
 
         notify("select")
         with _StageTimer(metering, "select"):
-            plan, select_diagnostics = _select(
-                source, asset, cache, client, config, focus, candidates, observations,
-                sampling, metering, cancel_event, selection_params, notify, project_fps, mode, subject_images=subjects.keys(),
-            )
+            try:
+                plan, select_diagnostics = _select(
+                    source, asset, cache, client, config, focus, candidates, observations,
+                    sampling, metering, cancel_event, selection_params, notify, project_fps, mode,
+                    subject_images=subjects.keys(),
+                )
+            except (AnalysisError, OSError, KeyboardInterrupt):
+                # The client's finally block has metered even an interrupted request.
+                notify("selection-stopped")
+                raise
         notify("validating")
         if cancel_event.is_set():
             raise ModelCancelledError("cancelled before result validation")

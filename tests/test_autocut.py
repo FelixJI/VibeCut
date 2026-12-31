@@ -993,7 +993,10 @@ def test_autocut_never_publishes_a_false_preview(tmp_path, monkeypatch, capsys, 
         monkeypatch.setattr(cli, "_write_result_noclobber", late)
     assert run("autocut", root, src, out, "--focus", "人物优先") == (5 if status in ("late", "existing") else 4)
     assert not out.exists() and not Project.load(path).sequences
-    assert "预览版本" not in capsys.readouterr().out
+    summary = capsys.readouterr().out
+    assert "预览版本" not in summary
+    if status == "empty":
+        assert "succeeded" not in summary and "没有可预览的选片" in summary
     if status == "late":
         assert not draft.exists()
     elif status == "existing":
@@ -1239,6 +1242,96 @@ def test_autocut_checks_instance_before_proxy_reuses_name_and_keeps_cache_origin
     finally:
         a.stop()
         b.stop()
+
+
+@pytest.mark.parametrize("fill", [False, True])
+def test_progress_returns_when_stderr_pipe_has_no_reader_capacity(fill):
+    import subprocess
+    import sys
+
+    script = """
+import os
+import sys
+from vibecut.cli import _AnalysisProgress
+
+fd = sys.stderr.fileno()
+if sys.argv[1] == "full":
+    os.set_blocking(fd, False)
+    try:
+        while os.write(fd, b"x" * 4096):
+            pass
+    except BlockingIOError:
+        pass
+    os.set_blocking(fd, True)
+with _AnalysisProgress() as notify:
+    if notify:
+        notify("features", planned=14, samples=14, batches=28, requests=0)
+        for i in range(1, 29):
+            notify("stored", completed=i, hits=0, requests=i)
+        notify("selection-stopped", requests=29)
+assert os.get_blocking(fd)
+"""
+    # Drain only after exit. A blocking write would deadlock a caller waiting for stdout.
+    args = [sys.executable, "-c", script, "full" if fill else "empty"]
+    with subprocess.Popen(args, stderr=subprocess.PIPE, env=dict(os.environ, PYTHONIOENCODING="utf-8")) as proc:
+        try:
+            assert proc.wait(timeout=10) == 0
+        finally:
+            _, log = proc.communicate(timeout=10)
+    if not fill:
+        assert "观察 1/28 批" in log.decode() and "推理 29 次" in log.decode()
+
+
+@requires_ffmpeg
+def test_interrupted_selection_reports_all_attempts_and_resumes(tools, tmp_path, monkeypatch, capsys):
+    from vibecut.analysis.transport import LoopbackTransport
+
+    src = make_marker_equirect(tools, tmp_path / "panorama.mp4", yaw_deg=-90, pitch_deg=0,
+                               span_deg=9, frames=120)
+    root, target = tmp_path / "work", tmp_path / "preview.mp4"
+    lm = OfflineLM().start()
+    post = LoopbackTransport.post_json
+
+    def interrupt(self, *args, **kwargs):
+        reply = post(self, *args, **kwargs)
+        if lm.chat_calls[-1]["images"] == 0:
+            raise KeyboardInterrupt
+        return reply
+
+    try:
+        args = ("autocut", root, src, target, *focus_args(lm))
+        fill_observe_script(lm, 2)
+        with monkeypatch.context() as mp:
+            mp.setattr(LoopbackTransport, "post_json", interrupt)
+            for requests in (5, 1):
+                recommend(lm)
+                before = len(lm.chat_calls)
+                assert run(*args) == 4
+                log = capsys.readouterr().err
+                assert len(lm.chat_calls) - before == requests
+                assert f"推理 {requests} 次" in log and "cancelled" in log
+                assert "已保存选片缓存" not in log
+                assert not target.exists() and not target.with_suffix(".analysis.json").exists()
+        recommend(lm)
+        assert run(*args) == 0
+        assert [r["images"] for r in lm.chat_calls] == [8, 6, 8, 6, 0, 0, 0]
+    finally:
+        lm.stop()
+
+
+@requires_ffmpeg
+def test_no_budget_without_cache_cannot_offer_saved_batches(tools, tmp_path, capsys):
+    src = make_marker_equirect(tools, tmp_path / "panorama.mp4", yaw_deg=-90, pitch_deg=0,
+                               span_deg=9, frames=120)
+    lm = OfflineLM().start()
+    try:
+        target = tmp_path / "preview.mp4"
+        assert run("autocut", tmp_path / "work", src, target, *focus_args(lm), "--max-requests", 0) == 4
+        err = capsys.readouterr().err
+        assert "没有可用的观察" in err and "观察 0/2 批" in err
+        assert not lm.chat_calls and not target.exists()
+    finally:
+        lm.stop()
 
 
 @requires_ffmpeg
