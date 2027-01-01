@@ -195,6 +195,45 @@ def test_external_write_during_private_read_survives(tmp_path):
         staged.close()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX uses a private encoder output")
+@pytest.mark.parametrize("cancel", [False, True])
+def test_write_before_copy_snapshot_is_not_owned(tmp_path, monkeypatch, cancel):
+    path = tmp_path / "render.partial"
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        staged = StagedFile(fd)
+    finally:
+        os.close(fd)
+    write = os.write
+    changed = False
+    data = b"x" * (4 << 20) + b"last block"
+
+    def race(fd, block):
+        nonlocal changed
+        n = write(fd, block)
+        if path.stat().st_size == len(data):
+            # Alter the first block before the last block's fstat.
+            with path.open("r+b") as other:
+                other.write(b"other work")
+            changed = True
+        return n
+
+    def check():
+        if changed and cancel:
+            raise InterruptedError("cancelled during copy")
+        static._check_staged(staged, path)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "write", race)
+            with pytest.raises(InterruptedError if cancel else FileExistsError):
+                staged.copy_private_output(io.BytesIO(data), len(data), check)
+        assert changed and not staged.unchanged(path, exclusive=True)
+        assert path.read_bytes().startswith(b"other work")
+    finally:
+        staged.close()
+
+
 def test_only_an_unsupported_option_allows_an_older_file_syntax(tmp_path):
     folder = OutputDirectory(tmp_path)
     cmd = ("ffmpeg", "-i", "a b.mp4", "-filter_complex", "滤镜", "-map", "[v]")

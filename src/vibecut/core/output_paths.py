@@ -228,6 +228,28 @@ class StagedFile:
         """Copy into our still-open POSIX reservation without reopening by name."""
         if self._pin is None or self._written.st_size or size <= 0:
             raise OSError("expected an empty pinned output")
+        empty = self._written
+        try:
+            self._copy_blocks(source, size, check)
+            # The fstat after a write can already include another writer's
+            # in-place edit, including an edit to an earlier block. Keep the
+            # last stamp fixed and compare the entire private result to it.
+            source.seek(0)
+            offset = 0
+            while offset < size:
+                check()
+                expected = source.read(min(4 << 20, size - offset))
+                if not expected or os.pread(self._pin, len(expected), offset) != expected:
+                    raise FileExistsError("视频临时文件已变动，请检查输出目录后重试")
+                offset += len(expected)
+            check()
+        except BaseException:
+            # A cancelled or incomplete copy cannot authorize cleanup of
+            # anything written since the empty reservation.
+            self._written = empty
+            raise
+
+    def _copy_blocks(self, source, size: int, check) -> None:
         source.seek(0)
         copied = 0
         while copied < size:

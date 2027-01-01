@@ -210,7 +210,10 @@ def _run_private_encoder(tools, command, folder, staged, path, timeout_s, cancel
         size = _final_progress_count(result.stdout_tail, b"total_size=")
         if not size or size != os.fstat(private.fileno()).st_size:
             raise ArtifactProcessError("无法确认长序列编码写入结果，未提交视频，请检查输出目录后重试")
-        staged.copy_private_output(private, size, check_copy)
+        try:
+            staged.copy_private_output(private, size, check_copy)
+        except FileExistsError as exc:
+            raise OutputExistsError(f"{exc}  {path}") from exc
         return result
 
 
@@ -547,7 +550,10 @@ def render_static(
     tmp_out = out_path.with_name(f".{temporary_label(out_path)}.tmp-{job_id}.partial")
     try:
         _check_output_folder(folder)
-        fd = os.open(tmp_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        # The POSIX sequence fallback appends through the pinned descriptor
+        # and reads it back without reopening a potentially reassigned name.
+        access = os.O_RDWR | os.O_APPEND if dynamic and os.name == "posix" else os.O_WRONLY
+        fd = os.open(tmp_out, access | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             staged = StagedFile(fd)
         finally:
