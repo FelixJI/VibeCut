@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from fractions import Fraction
 from pathlib import Path
 
 from vibecut.analysis.draft import AnalysisDraft, held_sequence, read_draft
 from vibecut.analysis.errors import StructuredOutputError, ValidationFailureError
-from vibecut.analysis.frames import displays_picture
+from vibecut.analysis.frames import fit_frame_window
 from vibecut.analysis.validate import parse_json_strict, validate_observations
 from vibecut.core.sequence import SequencePlan
 
@@ -31,9 +32,16 @@ def saved_observations(path: Path, project) -> AnalysisDraft:
             validate_observations({"observations": [row]}, frozenset({name}))
         except ValidationFailureError as exc:
             raise ValueError(f"{name} 的观察描述无效") from exc
-        if any(not part.isprintable() for part in [row["scene"], *row["subjects"]]):
+        if any(unicodedata.category(ch) == "Cc" for text in [row["scene"], *row["subjects"]] for ch in text):
             raise ValueError(f"{name} 的观察描述含有不可显示的字符")
     return draft
+
+
+def observation_caption(row: dict) -> str:
+    """Keep ordinary Unicode spaces, escape invisible formatting on the console."""
+    text = f"{'、'.join(row['subjects'])}  {row['scene']}"
+    return "".join(ch if ch.isprintable() or unicodedata.category(ch) == "Zs" else ascii(ch)[1:-1]
+                   for ch in text)
 
 
 def matching_images(draft: AnalysisDraft, query: str | None):
@@ -57,11 +65,20 @@ def picture_window(time: Fraction, length: Fraction, duration: Fraction, fps: Fr
     last = min(frames - 1, int(time * fps))
     starts = []
     if first <= last:
-        starts.append(time - max(first, min(last, frames // 2)) / fps)
+        centered = time - max(first, min(last, frames // 2)) / fps
+        starts.append(centered)
+        # When upsampling, the first available source frame can be more
+        # than one output tick away. Try the nearest source starts too.
+        position = centered * rate
+        for index in sorted((math.floor(position), math.ceil(position)), key=lambda i: abs(position - i)):
+            starts.append(index / rate)
+
     for left in [*starts, Fraction(0), duration - span]:
-        if (math.lcm(rate.numerator, left.denominator) < 2**31
-                and displays_picture(left, left + span, fps, time, rate)):
-            return left, left + span
+        right = left + span
+        # Use the renderer's full eligibility test. An inward adjustment
+        # here would shorten the explicitly requested number of frames.
+        if 0 <= left and right <= duration and fit_frame_window(left, right, fps, [time], rate) == (left, right):
+            return left, right
     return None
 
 

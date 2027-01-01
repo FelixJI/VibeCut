@@ -687,7 +687,7 @@ def _display_yaw(yaw):
 
 
 def _cmd_observations(args):
-    from vibecut.analysis.picks import matching_images, picture_window, saved_observations
+    from vibecut.analysis.picks import matching_images, observation_caption, picture_window, saved_observations
 
     project = _load_project(args.project)
     draft = saved_observations(args.analysis, project)
@@ -700,7 +700,7 @@ def _cmd_observations(args):
         selected = "已入选" if name in draft.selected else "未入选"
         print(f"  {name}  {float(when):.3f} 秒  原片帧 {int(when * draft.source.video.fps)}（从 0 开始）  "
               f"yaw {_display_yaw(view.yaw_deg):g}° pitch {view.pitch_deg:g}°  {selected}  "
-              f"{'、'.join(row['subjects'])}  {row['scene']}")
+              f"{observation_caption(row)}")
     if matches:
         name, row = matches[0]
         video = draft.source.video

@@ -510,7 +510,7 @@ def test_saved_observations_require_unambiguous_photo_bindings(tmp_path, draft, 
 
 @pytest.mark.parametrize("index", [0, 63, 96])
 def test_pick_includes_the_selected_picture_at_the_ends_and_between(index):
-    from vibecut.analysis.frames import displays_picture
+    from vibecut.analysis.frames import displays_picture, fit_frame_window
     from vibecut.analysis.picks import picture_window
 
     rate = F(24000, 1001)
@@ -521,8 +521,41 @@ def test_pick_includes_the_selected_picture_at_the_ends_and_between(index):
         assert 0 <= start < stop <= duration
         assert (stop - start) * fps == int(2 * fps)
         assert displays_picture(start, stop, fps, at, rate)
+        assert fit_frame_window(start, stop, fps, [at], rate) == (start, stop)
     if index == 96:
         assert picture_window(at, F(2), duration, F(5), rate) is None
+
+
+@requires_ffmpeg
+def test_pick_preserves_a_flash_on_a_faster_project_clock(tools, tmp_path, monkeypatch, draft, capsys):
+    from conftest import _encode_gray_video, decode_gray_frames
+
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tools.ffmpeg))
+    monkeypatch.setenv("VIBECUT_FFPROBE", str(tools.ffprobe))
+    pictures = [bytes([235 if n == 15 else 16]) * (160 * 80) for n in range(30)]
+    src = _encode_gray_video(tools, tmp_path / "flash.mp4", pictures, 160, 80, F(5))
+    root = tmp_path / "project"
+    assert cli("init", root, "--fps", "30000/1001") == 0
+    assert cli("add-source", root, src, "--projection", "equirect") == 0
+    source_id, = Project.load(root / "vibecut.project.json").sources
+    data, _ = draft
+    data.update(status="succeeded", source_id=source_id, asset_id="proxy", plan_status="empty", candidates=[])
+    data["plan"].update(status="empty", total_duration_s="0/1", segments=[])
+    data["metering"]["budget"]["effective_samples"] = 1
+    image, = data["observations"]
+    image.update(time_rel="3/1", subjects=["白色标记"], scene="white\u3000flash\u2028高光",
+                 quality="good", motion_hint="static")
+    file = tmp_path / "analysis.json"
+    file.write_text(json.dumps(data), encoding="utf-8")
+    assert cli("observations", root, file, "--find", "flash") == 0
+    listing = capsys.readouterr().out
+    assert "--pick s00.eq-90 4 --preview" in listing and "white\u3000flash\\u2028高光" in listing
+    for size, count, visible in (("4", 119, 6), ("3/20", 4, 4)):
+        out = tmp_path / f"take-{count}.mp4"
+        assert cli("render-sequence", root, file, out, "--pick", "s00.eq-90", size, "--preview", "--cpu") == 0
+        frames = decode_gray_frames(tools, out, 640, 360)
+        assert len(frames) == count
+        assert sum(f[180 * 640 + 320] > 150 for f in frames) == visible
 
 
 @requires_ffmpeg
@@ -565,7 +598,7 @@ def test_an_empty_selection_can_recover_a_picture_without_adopting_its_text_as_c
     picks = ("--pick", "s00.eq-90", 1, "--pick", "s00.eq+90", 1)
     assert cli(*args, *picks) == 2
     assert not preview.exists() and state.read_bytes() == before
-    assert cli(*args, *picks, "--preview") == 0
+    assert cli(*args, *picks, "--preview", "--portrait-framing", "center") == 0
     saved = Project.load(state)
     actual, = saved.sequences.values()
     assert all(c.path.camera.provenance == "derived" for c in actual.clips)
