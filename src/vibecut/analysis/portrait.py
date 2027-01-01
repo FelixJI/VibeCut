@@ -228,6 +228,29 @@ def _wider_portrait(view: ViewSpec, side: int) -> CameraView | None:
     return best
 
 
+def matches_portrait_crop(view: ViewSpec, camera: CameraView) -> bool:
+    """Recognize a held portrait reframing without rereading the panorama."""
+    if camera.roll_deg != view.roll_deg:
+        return False
+    if camera.h_fov_deg == view.h_fov_deg:
+        return (camera.yaw_deg, camera.pitch_deg) == (view.yaw_deg, view.pitch_deg)
+    if view.vfov_deg() < camera.h_fov_deg < view.h_fov_deg:
+        return any(_wider_portrait(view, side) == camera for side in (-1, 1))
+    if camera.h_fov_deg != view.vfov_deg():
+        return False
+
+    # A side crop can fall in two overlapping views. Its centre is the
+    # midpoint of two half-pixel bounds on the original square projection.
+    square = replace(view, width=SIDE, height=SIDE)
+    point = square.project_px(camera.yaw_deg, camera.pitch_deg)
+    if point is None:
+        return False
+    x, y = point
+    return (0 < x < SIDE and (x < _MARGIN or x > SIDE - _MARGIN)
+            and _MARGIN < y < SIDE - _MARGIN
+            and all(abs(4 * v - round(4 * v)) < 1e-6 for v in point))
+
+
 def motion_proposal(view: ViewSpec, data: bytes, *, frames: int) -> CameraView | None:
     """Opt-in held view with extra room for sustained motion, not a subject track.
 
