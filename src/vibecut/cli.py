@@ -269,18 +269,22 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load_project(project_path: Path):
+def _load_project(args, *, path: Path | None = None):
     from vibecut.core.project import PROJECT_FILENAME, Project, ProjectError
 
     # Anchor cache hits before their paths are saved for later CLI sessions.
-    path = Path(project_path).absolute()
+    path = Path(args.project if path is None else path).absolute()
     if path.is_dir():
         path = path / PROJECT_FILENAME
     try:
-        return Project.load(path)
+        project = Project.load(path)
     except ProjectError as exc:
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(EXIT_USAGE)
+    expected = args.expected_project
+    if expected is not None and (project.project_id, str(project.revision)) != expected:
+        raise ProjectError("此工程已更新，请重新打开后再操作")
+    return project
 
 
 def _resolve_tools():
@@ -372,7 +376,7 @@ def _cmd_rebuild_proxy(args):
     tools = _resolve_tools()
     if tools is None:
         return EXIT_TOOLS
-    project = _load_project(args.project)
+    project = _load_project(args)
     with _RenderInterrupt() as cancel:
         try:
             asset = rebuild_proxy(project, args.source_id, tools, timeout_s=args.timeout, cancel_event=cancel,
@@ -396,7 +400,7 @@ def _cmd_add_source(args: argparse.Namespace) -> int:
     tools = _resolve_tools()
     if tools is None:
         return EXIT_TOOLS
-    project = _load_project(args.project)
+    project = _load_project(args)
     with project.exclusive_lock(timeout_s=0):
         project.check_revision()
         source, code = _probe_or_exit(args.input, tools, args.projection)
@@ -462,7 +466,7 @@ def _cmd_add_x6(args: argparse.Namespace) -> int:
             raise X6ImportError("X6 import timed out")
         return available
 
-    project = _load_project(args.project)
+    project = _load_project(args)
     # Refuse before taking the project lock: the cache lives in the project
     # directory and must stay outside the original source directory tree.
     if project.path.parent.resolve().is_relative_to(args.input.resolve().parent):
@@ -577,7 +581,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
     tools = _resolve_tools()
     if tools is None:
         return EXIT_TOOLS
-    project = _load_project(args.project)
+    project = _load_project(args)
     with project.exclusive_lock(timeout_s=0):
         project.check_revision()
         return _export_locked(args, project, tools)
@@ -587,7 +591,7 @@ def _cmd_relink(args):
     from vibecut.media.probe import ProbeCancelledError
     from vibecut.media.relink import relink_source, source_file_present
 
-    project = _load_project(args.project)
+    project = _load_project(args)
     if args.source_id is None:
         if not project.sources:
             print("工程还没有登记原片")
@@ -689,7 +693,7 @@ def _display_yaw(yaw):
 def _cmd_observations(args):
     from vibecut.analysis.picks import example_pick, matching_images, observation_caption, saved_observations
 
-    project = _load_project(args.project)
+    project = _load_project(args)
     draft = saved_observations(args.analysis, project)
     matches = list(matching_images(draft, args.find))
     print(f"原片 {Path(draft.source.path).name!r}  找到 {len(matches)}/{len(draft.images)} 张观察画面。"
@@ -727,7 +731,7 @@ def _cmd_shots(args):
     key_shot = args.keys[0] if args.keys else None
     if key_shot is not None and args.job is None:
         raise ValueError("查看机位时请先指定 shots 列出的版本编号")
-    project = _load_project(args.project)
+    project = _load_project(args)
     # Job events are chronological, but the project stores sequences by
     # sorted ID. A saved version can outlive its last event.
     recent = {event.job_id: i for i, event in enumerate(project.jobs)}
@@ -854,7 +858,7 @@ def _cmd_sequence(args):
     tools = _resolve_tools()
     if tools is None:
         return EXIT_TOOLS
-    project = _load_project(args.project)
+    project = _load_project(args)
     with project.exclusive_lock(timeout_s=0):
         project.check_revision()
         plan = _sequence_input(args, project)
@@ -1159,7 +1163,9 @@ def _autocut_project(args):
     new_project = not path.is_file()
     if new_project and os.path.lexists(path):
         raise ProjectError("工程文件位置被目录占用")
-    project = Project.create(path.parent) if new_project else _load_project(path)
+    if new_project and args.expected_project is not None:
+        raise ProjectError("工程文件已移动，请重新打开后再操作")
+    project = Project.create(path.parent) if new_project else _load_project(args, path=path)
     lock = project.lock_path
     if os.path.lexists(lock) and not lock.is_file():
         raise ProjectError(f"工程锁位置不可用，请检查工程目录  {lock}")
@@ -1534,7 +1540,7 @@ def _cmd_analyze(args: argparse.Namespace, progress) -> int:
         if out is not None and out.exists():
             print(f"error: output already exists (never overwritten): {out}", file=sys.stderr)
             return EXIT_CONFLICT
-        project = _load_project(args.project)
+        project = _load_project(args)
 
     # Hold the project job lock from probe through revision-checked publication.
     with project.exclusive_lock(timeout_s=0):
@@ -1671,7 +1677,7 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
     except (KeyError, TypeError, ZeroDivisionError, OverflowError) as exc:
         raise ValueError(f"invalid subject seed JSON: {exc}") from exc
 
-    project = _load_project(args.project)
+    project = _load_project(args)
     with project.exclusive_lock(timeout_s=0):
         project.check_revision()
         source = project.sources.get(args.source_id)
@@ -1765,9 +1771,10 @@ def _print_analysis_summary(result) -> None:
           f"未命中={m.cache.get('observation_batches_miss', 0)} 选片={m.cache.get('selection')}")
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Optional[Sequence[str]] = None, *, expected_project: tuple[str, str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    args.expected_project = expected_project
     timeout = getattr(args, "timeout", None)
     if timeout is not None and not (math.isfinite(timeout) and timeout > 0):
         parser.error(f"{args.command} --timeout must be a positive finite number of seconds, got {timeout}")

@@ -3,6 +3,8 @@
 import subprocess
 import sys
 
+import pytest
+
 from vibecut.core.project import PROJECT_FILENAME, Project
 
 
@@ -33,3 +35,42 @@ def test_child_can_start_a_project_without_qt(tmp_path):
     ], input=b"", capture_output=True, encoding="utf-8", timeout=15)
     assert result.returncode == 0, result.stderr
     assert Project.load(root / PROJECT_FILENAME).fps == 25
+
+
+
+@pytest.mark.parametrize("change", ["saved", "moved"])
+def test_child_rechecks_the_project_when_the_command_begins(tmp_path, monkeypatch, capsys, change):
+    from vibecut import cli
+    from vibecut.ui import worker
+
+    doc = Project.create(tmp_path)
+    doc.save()
+    src = tmp_path / "source.mp4"
+    src.touch()
+    output = tmp_path / "draft.mp4"
+    other = tmp_path / "moved.json"
+
+    def resolve():
+        # Between the initial window check and the read used for the job.
+        if change == "saved":
+            doc.save()
+        else:
+            doc.path.rename(other)
+        return object()
+
+    def probe(*args, **kwargs):
+        pytest.fail("a stale job must stop before inspecting the source")
+
+    monkeypatch.setattr(worker, "_listen", lambda fd: None)
+    monkeypatch.setattr(cli, "_resolve_tools", resolve)
+    monkeypatch.setattr(cli, "_probe_or_exit", probe)
+    with src.open("rb") as stream:
+        monkeypatch.setattr(sys, "stdin", stream)
+        result = worker.main([doc.project_id, str(doc.revision), "autocut", str(tmp_path),
+                              str(src), str(output), "--focus", "风景"])
+    assert result == cli.EXIT_CONFLICT and "重新打开" in capsys.readouterr().err
+    assert not output.exists() and not output.with_suffix(".analysis.json").exists()
+    if change == "saved":
+        assert Project.load(doc.path).revision == doc.revision
+    else:
+        assert other.is_file() and not doc.path.exists()

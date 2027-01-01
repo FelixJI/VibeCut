@@ -68,13 +68,17 @@ class Shots(QWidget):
         self.frame.valueChanged.connect(self._go)
         self.keys = QListWidget()
         self.keys.setMaximumHeight(62)
-        self.keys.setAccessibleName("待应用的手工机位")
+        self.keys.setAccessibleName("已保存和待应用的手工机位")
         self.keys.itemClicked.connect(self._select_key)
         up, down, restore = QPushButton("上移"), QPushButton("下移"), QPushButton("撤销本次修改")
         up.clicked.connect(lambda: self._move(-1))
         down.clicked.connect(lambda: self._move(1))
         restore.clicked.connect(self.restore)
-        fixed, key, remove = QPushButton("固定本段"), QPushButton("设关键帧"), QPushButton("移除")
+        fixed, key = QPushButton("固定本段"), QPushButton("设关键帧")
+        move, remove = QPushButton("移至当前帧"), QPushButton("撤销选中")
+        fixed.setToolTip("用固定机位替换这一段的所有关键帧和跳切")
+        move.setToolTip("选中一个关键帧后，调整段内位置，再点击移动")
+        move.clicked.connect(self._move_key)
         fixed.clicked.connect(lambda: self._set_camera(True))
         key.clicked.connect(lambda: self._set_camera(False))
         remove.clicked.connect(self._remove)
@@ -89,8 +93,9 @@ class Shots(QWidget):
         box.addLayout(_row(up, down, restore))
         box.addWidget(self.detail)
         box.addLayout(form)
-        box.addLayout(_row(fixed, key, remove))
+        box.addLayout(_row(fixed, key))
         box.addWidget(self.keys)
+        box.addLayout(_row(move, remove))
         box.addWidget(save)
         self.load(None, {}, {})
 
@@ -204,44 +209,68 @@ class Shots(QWidget):
         view = CameraView(self.yaw.value(), self.pitch.value(), 0, self.fov.value())
         if fixed:
             self.changes.keys.pop(n, None)
+            self.changes.moves.pop(n, None)
             self.changes.views[n] = view
         else:
+            frame = self.frame.value() - 1
+            moves = self.changes.moves.get(n, {})
+            if frame in moves or frame in moves.values():
+                self.note.emit("请先保存或撤销移动，再修改该帧的角度。")
+                return
             self.changes.views.pop(n, None)
-            self.changes.keys.setdefault(n, {})[self.frame.value() - 1] = view
+            self.changes.keys.setdefault(n, {})[frame] = view
         self._show_keys()
         self._mark()
 
     def _show_keys(self):
         n = self._number()
         self.keys.clear()
-        if n in self.changes.views:
-            rows = [(None, self.changes.views[n])]
-        else:
-            rows = sorted(self.changes.keys.get(n, {}).items())
-        for frame, view in rows:
-            label = "整段" if frame is None else f"帧 {frame + 1}"
-            item = QListWidgetItem(f"{label}    {view.yaw_deg:g}°    {view.pitch_deg:g}°    视野 {view.h_fov_deg:g}°")
-            item.setData(Qt.ItemDataRole.UserRole, frame)
+        for offset, view, kind in self.changes.list_keys(self.plan, n):
+            label = "整段" if offset is None else f"帧 {offset + 1}"
+            item = QListWidgetItem(f"{kind} · {label}   {wrap_yaw(view.yaw_deg):g}°  "
+                                   f"{view.pitch_deg:g}°   视野 {view.h_fov_deg:g}°")
+            item.setData(Qt.ItemDataRole.UserRole, (offset, view))
             self.keys.addItem(item)
 
     def _select_key(self, item):
-        frame = item.data(Qt.ItemDataRole.UserRole)
-        if frame is None:
-            self._angles(self.changes.views[self._number()])
-        else:
-            self.frame.setValue(frame + 1)
-            self._angles(self.changes.keys[self._number()][frame])
+        frame, view = item.data(Qt.ItemDataRole.UserRole)
+        if frame is not None:
+            if frame.denominator != 1:
+                self.note.emit("原版本的帧间关键帧会保留。移动时请选择整帧关键帧。")
+                return
+            self.frame.setValue(int(frame) + 1)
+        self._angles(view)
+
+    def _move_key(self):
+        item = self.keys.currentItem()
+        if not item:
+            self.note.emit("选中一个关键帧，再改动段内位置或拖动播放条，最后点击移至当前帧。")
+            return
+        frame, _ = item.data(Qt.ItemDataRole.UserRole)
+        try:
+            self.changes.move_key(self.plan, self._number(), frame, self.frame.value() - 1)
+        except ValueError as exc:
+            self.note.emit(str(exc))
+            return
+        self._show_keys()
+        self._mark()
 
     def _remove(self):
         item = self.keys.currentItem()
         if not item:
             return
         n = self._number()
-        frame = item.data(Qt.ItemDataRole.UserRole)
+        frame, _ = item.data(Qt.ItemDataRole.UserRole)
         if frame is None:
             self.changes.views.pop(n)
-        else:
+        elif frame in self.changes.keys.get(n, {}):
             del self.changes.keys[n][frame]
+        elif frame in self.changes.moves.get(n, {}).values():
+            shifts = self.changes.moves[n]
+            del shifts[next(old for old, new in shifts.items() if new == frame)]
+        else:
+            self.note.emit("只能撤销本次尚未保存的设置。已存关键帧可修改角度或移动。")
+            return
         self._show_keys()
         self._mark()
 

@@ -36,7 +36,9 @@ def main(argv: list[str]) -> int:
             doc = Project.load(root / PROJECT_FILENAME if root.is_dir() else root)
             if (doc.project_id, str(doc.revision)) != (expected, revision):
                 raise ProjectError("此工程已更新，请重新打开后再操作")
-        return cli.main([command, target, *options])
+        # Bind the actual command read as well as the early window check.
+        pair = None if command == "init" else (expected, revision)
+        return cli.main([command, target, *options], expected_project=pair)
     except (OSError, ProjectError) as exc:
         print(str(exc), file=sys.stderr)
         return cli.EXIT_CONFLICT
