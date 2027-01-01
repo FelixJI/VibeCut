@@ -29,6 +29,33 @@ def resolve_sequence(sequences: dict[str, SequencePlan], reference: str) -> tupl
     return key, sequences[key]
 
 
+def assemble_sequence(sequences: dict[str, SequencePlan], takes: list[tuple[str, int]],
+                      *, mute: bool = False) -> SequencePlan:
+    """Join whole saved shots in take order, keeping their original sampling windows."""
+    if not takes:
+        raise ValueError("请用 --take 至少选择一个镜头")
+    if not isinstance(mute, bool):
+        raise ValueError("静音设置须为布尔值")
+    first = None
+    clips = []
+    for position, (reference, number) in enumerate(takes, 1):
+        try:
+            _, plan = resolve_sequence(sequences, reference)
+            if type(number) is not int or not 1 <= number <= len(plan.clips):
+                raise ValueError(f"该版本的镜头编号须为 1 到 {len(plan.clips)} 的整数")
+            if first is None:
+                first = plan
+            if plan.aspect != first.aspect or plan.project_fps != first.project_fps:
+                raise ValueError("请用 shots 选择画幅和输出帧率与第一段相同的版本")
+            if not mute and plan.audio != first.audio:
+                raise ValueError("保声和静音版本不能直接混剪。若要整片静音，请加 --mute")
+        except ValueError as exc:
+            raise ValueError(f"第 {position} 个 --take 无法使用。{exc}") from exc
+        clips.append(plan.clips[number - 1])
+    result = tuple(clips)
+    return replace(first, clips=result, audio=first.audio and not mute, schema_version=sequence_version(result))
+
+
 def _check_angles(yaw: float, pitch: float, fov: float, aspect: str):
     if not (-180 <= yaw <= 180 and -90 <= pitch <= 90 and 0 < fov < 180):
         raise ValueError("水平角须在 -180 到 180 度，俯仰角在 -90 到 90 度，水平视野大于 0 且小于 180 度")
