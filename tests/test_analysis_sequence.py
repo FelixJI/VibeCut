@@ -526,16 +526,15 @@ def test_pick_includes_the_selected_picture_at_the_ends_and_between(index):
         assert picture_window(at, F(2), duration, F(5), rate) is None
 
 
-@requires_ffmpeg
-def test_pick_preserves_a_flash_on_a_faster_project_clock(tools, tmp_path, monkeypatch, draft, capsys):
-    from conftest import _encode_gray_video, decode_gray_frames
+def _flash_observations(tools, tmp_path, monkeypatch, draft, rate, project_rate, count, index):
+    from conftest import _encode_gray_video
 
     monkeypatch.setenv("VIBECUT_FFMPEG", str(tools.ffmpeg))
     monkeypatch.setenv("VIBECUT_FFPROBE", str(tools.ffprobe))
-    pictures = [bytes([235 if n == 15 else 16]) * (160 * 80) for n in range(30)]
-    src = _encode_gray_video(tools, tmp_path / "flash.mp4", pictures, 160, 80, F(5))
+    pictures = [bytes([235 if n == index else 16]) * (160 * 80) for n in range(count)]
+    src = _encode_gray_video(tools, tmp_path / "flash.mp4", pictures, 160, 80, rate)
     root = tmp_path / "project"
-    assert cli("init", root, "--fps", "30000/1001") == 0
+    assert cli("init", root, "--fps", project_rate) == 0
     assert cli("add-source", root, src, "--projection", "equirect") == 0
     source_id, = Project.load(root / "vibecut.project.json").sources
     data, _ = draft
@@ -543,10 +542,35 @@ def test_pick_preserves_a_flash_on_a_faster_project_clock(tools, tmp_path, monke
     data["plan"].update(status="empty", total_duration_s="0/1", segments=[])
     data["metering"]["budget"]["effective_samples"] = 1
     image, = data["observations"]
-    image.update(time_rel="3/1", subjects=["白色标记"], scene="white\u3000flash\u2028高光",
+    image.update(time_rel=frac_str(index / rate), subjects=["白色标记"], scene="white\u3000flash\u2028高光",
                  quality="good", motion_hint="static")
+    if index != count // 2:
+        data["metering"]["budget"]["marked_times"] = [image["time_rel"]]
+        image["img_id"] = f"f{index}.eq-90"
     file = tmp_path / "analysis.json"
     file.write_text(json.dumps(data), encoding="utf-8")
+    return root, file
+
+
+@requires_ffmpeg
+@pytest.mark.parametrize("project_rate", [F(1, 5), F(1, 6)])
+def test_pick_example_can_render_the_last_slow_frame(tools, tmp_path, monkeypatch, draft, capsys, project_rate):
+    from conftest import decode_gray_frames
+
+    root, file = _flash_observations(tools, tmp_path, monkeypatch, draft, F(1, 6), project_rate, 6, 5)
+    assert cli("observations", root, file) == 0
+    example = capsys.readouterr().out.split("PREVIEW.mp4 ")[1].split()
+    out = tmp_path / "last.mp4"
+    assert cli("render-sequence", root, file, out, *example, "--cpu") == 0
+    frame, = decode_gray_frames(tools, out, 640, 360)
+    assert frame[180 * 640 + 320] > 150
+
+
+@requires_ffmpeg
+def test_pick_preserves_a_flash_on_a_faster_project_clock(tools, tmp_path, monkeypatch, draft, capsys):
+    from conftest import decode_gray_frames
+
+    root, file = _flash_observations(tools, tmp_path, monkeypatch, draft, F(5), F(30000, 1001), 30, 15)
     assert cli("observations", root, file, "--find", "flash") == 0
     listing = capsys.readouterr().out
     assert "--pick s00.eq-90 4 --preview" in listing and "white\u3000flash\\u2028高光" in listing

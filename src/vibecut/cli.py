@@ -687,7 +687,7 @@ def _display_yaw(yaw):
 
 
 def _cmd_observations(args):
-    from vibecut.analysis.picks import matching_images, observation_caption, picture_window, saved_observations
+    from vibecut.analysis.picks import example_pick, matching_images, observation_caption, saved_observations
 
     project = _load_project(args.project)
     draft = saved_observations(args.analysis, project)
@@ -702,12 +702,13 @@ def _cmd_observations(args):
               f"yaw {_display_yaw(view.yaw_deg):g}° pitch {view.pitch_deg:g}°  {selected}  "
               f"{observation_caption(row)}")
     if matches:
-        name, row = matches[0]
-        video = draft.source.video
-        duration = Fraction(video.nb_frames) / video.fps
-        size = min(Fraction(4), duration)
-        on_grid = picture_window(Fraction(row["time_rel"]), size, duration, project.fps, video.fps)
-        rate = "" if on_grid else " --source-fps"
+        name, _ = matches[0]
+        example = example_pick(draft, name, project.fps)
+        if example is None:
+            print("无法为第一项生成取景示例，请调整时长或改选其他画面。")
+            return EXIT_OK
+        size, use_source_fps = example
+        rate = " --source-fps" if use_source_fps else ""
         root = _example_path(project.path, "PROJECT")
         analysis = _example_path(args.analysis, "ANALYSIS")
         print(f"取第一项附近画面的示例  {_cli_command()} render-sequence {root} {analysis} PREVIEW.mp4 "

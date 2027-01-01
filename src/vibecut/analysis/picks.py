@@ -111,3 +111,17 @@ def picked_sequence(draft: AnalysisDraft, picks: list[list[str]], fps: Fraction,
             raise ValueError(f"{name} 不足一帧或当前帧率无法显示所选画面，{hint}")
         shots.append((*window, [t], view))
     return held_sequence(draft.source, shots, fps, aspect)
+
+
+def example_pick(draft: AnalysisDraft, name: str, fps: Fraction) -> tuple[Fraction, bool] | None:
+    """Offer only a pick that the preview command can put on its timeline."""
+    video = draft.source.video
+    size = min(Fraction(4), Fraction(video.nb_frames) / video.fps)
+    # A single source picture can last more than four seconds.
+    for rate, length in ((fps, size), (video.fps, max(size, 1 / video.fps))):
+        try:
+            picked_sequence(draft, [[name, str(length)]], rate, "16:9")
+        except ValueError:
+            continue
+        return length, rate != fps
+    return None
