@@ -159,6 +159,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sequence.add_argument("--from-analysis", action="store_true", help="直接渲染已登记素材的 AI 选片草稿")
     p_sequence.add_argument("--aspect", choices=["16:9", "9:16"], help="分析草稿输出画幅，默认 16:9")
     p_sequence.add_argument("--source-fps", action="store_true", help="分析草稿按原片帧率输出，保留工程设置")
+    p_sequence.add_argument("--pick", action="append", nargs=2, metavar=("IMAGE", "SECONDS"),
+                            help="按 observations 的完整编号和秒数取一段，重复使用按顺序拼接，保留所选方向")
+    p_observations = sub.add_parser("observations", help="离线查找已保存的分析画面，包括未入选的时刻",
+                                    epilog=f"示例  {command} observations my-project draft.json --find 帆船")
+    p_observations.add_argument("project", type=Path)
+    p_observations.add_argument("analysis", type=Path, help="analyze 或 autocut 保存的标准分析 JSON")
+    p_observations.add_argument("--find", metavar="TEXT", help="只显示主体或描述中含这段文字的画面")
     p_shots = sub.add_parser("shots", help="查看最近的镜头版本或指定版本逐镜头信息",
                              epilog=f"示例  {command} shots my-project 8d46f21a")
     p_shots.add_argument("project", type=Path)
@@ -679,6 +686,38 @@ def _display_yaw(yaw):
     return yaw if -180 <= yaw <= 180 else (yaw + 180) % 360 - 180
 
 
+def _cmd_observations(args):
+    from vibecut.analysis.picks import example_pick, matching_images, observation_caption, saved_observations
+
+    project = _load_project(args.project)
+    draft = saved_observations(args.analysis, project)
+    matches = list(matching_images(draft, args.find))
+    print(f"原片 {Path(draft.source.path).name!r}  找到 {len(matches)}/{len(draft.images)} 张观察画面。"
+          "文字由模型描述，可能有误。请用预览核对实际画面。")
+    for name, row in matches:
+        view = draft.views[row["view_id"]]
+        when = Fraction(row["time_rel"])
+        selected = "已入选" if name in draft.selected else "未入选"
+        print(f"  {name}  {float(when):.3f} 秒  原片帧 {int(when * draft.source.video.fps)}（从 0 开始）  "
+              f"yaw {_display_yaw(view.yaw_deg):g}° pitch {view.pitch_deg:g}°  {selected}  "
+              f"{observation_caption(row)}")
+    if matches:
+        name, _ = matches[0]
+        example = example_pick(draft, name, project.fps)
+        if example is None:
+            print("无法为第一项生成取景示例，请调整时长或改选其他画面。")
+            return EXIT_OK
+        size, use_source_fps = example
+        rate = " --source-fps" if use_source_fps else ""
+        root = _example_path(project.path, "PROJECT")
+        analysis = _example_path(args.analysis, "ANALYSIS")
+        print(f"取第一项附近画面的示例  {_cli_command()} render-sequence {root} {analysis} PREVIEW.mp4 "
+              f"--pick {name} {size} --preview{rate}")
+    else:
+        print("可去掉 --find 查看全部观察。")
+    return EXIT_OK
+
+
 def _cmd_shots(args):
     from vibecut.editing import resolve_sequence
     from vibecut.media.relink import source_file_present
@@ -768,6 +807,19 @@ def _sequence_input(args, project):
             raise OSError(str(exc)) from exc
         return edited
 
+    if args.pick:
+        from vibecut.analysis.picks import picked_sequence, saved_observations
+
+        draft = saved_observations(args.sequence, project)
+        fps = draft.source.video.fps if args.source_fps else project.fps
+        plan = picked_sequence(draft, args.pick, fps, args.aspect or "16:9")
+        print(f"按所选方向取景  {len(plan.clips)} 段  {plan.aspect}  {fps} fps  "
+              f"{int(plan.duration_rel * fps)} 帧  {_sequence_seconds(plan.duration_rel)}")
+        for (name, _), clip in zip(args.pick, plan.clips, strict=True):
+            print(f"  {name}  原片 [{clip.cut_in_rel}, {clip.cut_out_rel}) 秒  "
+                  f"{int((clip.cut_out_rel - clip.cut_in_rel) * fps)} 帧")
+        return plan
+
     data = json.loads(args.sequence.read_text(encoding="utf-8"))
     if not args.from_analysis:
         if args.aspect or args.source_fps:
@@ -856,7 +908,7 @@ def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
         new_draft = args.command == "autocut" or getattr(args, "from_analysis", False)
         defer_registration = new_draft or args.command in ("recut", "assemble")
         portrait = None
-        if new_draft and plan.aspect == "9:16":
+        if new_draft and plan.aspect == "9:16" and not getattr(args, "pick", None):
             portrait = PortraitRequest(args.portrait_framing or "auto", register)
         if not defer_registration:
             register()
@@ -883,7 +935,8 @@ def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
         code = _record_result(project, result, job_id, show_events=True)
     if code == EXIT_OK and args.command == "assemble":
         print(f"混剪版本  {job_id}")
-    if code == EXIT_OK and args.preview and (args.command == "autocut" or portrait is not None):
+    if (code == EXIT_OK and args.preview
+            and (args.command == "autocut" or portrait is not None or getattr(args, "pick", None))):
         project_arg = _example_path(project.path, "PROJECT")
         command = _cli_command()
         print(f"预览版本  {job_id}")
@@ -1747,10 +1800,15 @@ def _dispatch(args, progress=None):
         "track-subject": _cmd_track_subject,
         "render-sequence": _cmd_sequence,
         "shots": _cmd_shots,
+        "observations": _cmd_observations,
         "recut": _cmd_sequence,
         "assemble": _cmd_sequence,
     }
     try:
+        if getattr(args, "pick", None):
+            args.from_analysis = True
+            if args.portrait_framing not in (None, "center"):
+                raise ValueError("--pick 使用所选画面的中心机位，请去掉 --portrait-framing")
         if getattr(args, "portrait_framing", None) and (
                 args.aspect != "9:16" or (args.command != "autocut" and not args.from_analysis)):
             raise ValueError("--portrait-framing 仅适用于 autocut 或 render-sequence --from-analysis 的 --aspect 9:16")

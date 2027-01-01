@@ -109,6 +109,26 @@ uv run vibecut recut ./rough 8d46f21a confirmed.mp4 --accept-derived
 
 检测只读取已选时段的原片画面，需要额外解码。每段小图最多 64 MiB，过长或过短的镜头保留中心构图。命令会逐段说明取景依据和角度。运动也可能来自背景，镜头不会跟随主体，请检查整段再确认。若想直接使用看过的机位，选用 `recut` 和预览版本号。重剪和已有序列不会重新判定取景。
 
+## 从已观察的画面中补选镜头
+
+同一次试剪可能看到了两次帆船，却只剪进了气球。保留原片、工程和 `autocut` 或 `analyze` 的标准分析文件，关闭模型也能查看和补选已有画面。一份没有自动入选镜头的记录只要保留了可用的观察，也可以试用。
+
+```bash
+uv run vibecut observations ./trip draft.analysis.json --find 帆船
+uv run vibecut observations ./trip draft.analysis.json
+# 从自己的清单复制完整编号。示例依次选两段不同时间的帆船，中间插入气球。
+uv run vibecut render-sequence ./trip draft.analysis.json extra.mp4 --pick s00.eq+150 4 --pick s03.p+180 4 --pick s02.eq-150 4 --aspect 9:16 --preview
+uv run vibecut shots ./trip
+```
+
+清单按原片时间列出画面编号、从 0 开始的原片帧号、方向和初剪是否引用过这张图。`--find` 在主体和描述中查找文字。模型可能看错或漏写，请核对预览。
+
+清单末尾会尽量给出第一项的预览示例。默认取 4 秒，原片较短时最多取全片。若 4 秒不足一帧，示例可按原片帧率取一帧。
+
+每个 `--pick` 后跟编号和正秒数，秒数可用小数或分数。按参数顺序取景，时长向下取整到完整输出帧。靠近开头或结尾时向片内移动窗口，仍保留所选画面。帧率无法保留该帧时按提示调整长度或用 `--source-fps`。默认横版。竖版保持所选中心方向，可省略取景选项或明确指定 `--portrait-framing center`。
+
+原始选片和手工版本保留。补选生成的版本可以用 `recut` 重剪，也可以用 `assemble` 与其它兼容版本拼接。确认机位后再用 `--accept-derived` 导出成片。
+
 ## 从已有预览重剪
 
 用 `shots` 列出保存的版本，最近的任务排在前面。加上任务编号可以查看每个镜头的编号、输出帧、原片时间和起始机位。编号可以用完整值或唯一的前缀，前缀至少 8 位。下面两个编号需要换成你自己的。
