@@ -224,53 +224,6 @@ class StagedFile:
         self._encoder_change = observed.changed_ns
         return True
 
-    def copy_private_output(self, source, size: int, check) -> None:
-        """Copy into our still-open POSIX reservation without reopening by name."""
-        if self._pin is None or self._written.st_size or size <= 0:
-            raise OSError("expected an empty pinned output")
-        empty = self._written
-        try:
-            self._copy_blocks(source, size, check)
-            # The fstat after a write can already include another writer's
-            # in-place edit, including an edit to an earlier block. Keep the
-            # last stamp fixed and compare the entire private result to it.
-            source.seek(0)
-            offset = 0
-            while offset < size:
-                check()
-                expected = source.read(min(4 << 20, size - offset))
-                if not expected or os.pread(self._pin, len(expected), offset) != expected:
-                    raise FileExistsError("视频临时文件已变动，请检查输出目录后重试")
-                offset += len(expected)
-            check()
-        except BaseException:
-            # A cancelled or incomplete copy cannot authorize cleanup of
-            # anything written since the empty reservation.
-            self._written = empty
-            raise
-
-    def _copy_blocks(self, source, size: int, check) -> None:
-        source.seek(0)
-        copied = 0
-        while copied < size:
-            check()
-            block = source.read(min(4 << 20, size - copied))
-            if not block:
-                raise OSError("incomplete private encoder output")
-            view = memoryview(block)
-            while view:
-                # Reading a block or a previous short write can take time.
-                check()
-                n = os.write(self._pin, view)
-                if not n:
-                    raise OSError("short output write")
-                copied += n
-                current = os.fstat(self._pin)
-                if current.st_size != copied or current.st_nlink != 1:
-                    raise OSError("output changed while copying encoder results")
-                self._written = current
-                view = view[n:]
-
     def unchanged(self, path: Path, *, exclusive: bool = False) -> bool:
         try:
             if exclusive and self._encoder_change is not None:

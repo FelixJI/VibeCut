@@ -1,7 +1,6 @@
 """Long sequence commands must keep the same media, timing and publication checks."""
 
 import errno
-import io
 import os
 import subprocess
 import threading
@@ -13,7 +12,8 @@ import pytest
 
 from conftest import decode_gray_frames, make_luma_step_video, requires_ffmpeg
 from test_sequence import sequence
-from vibecut.core.output_paths import OutputDirectory, OutputSnapshot, StagedFile
+from vibecut.core.cache import Cache
+from vibecut.core.output_paths import OutputDirectory, OutputSnapshot
 from vibecut.core.proc import ProcResult
 from vibecut.media.probe import probe_source
 from vibecut.render import dynamic, static
@@ -175,63 +175,60 @@ def test_rejected_command_never_adopts_another_writers_partial(tools, tmp_path, 
     assert not list(tmp_path.glob(".vibecut-camera-*"))
 
 
+@requires_ffmpeg
 @pytest.mark.skipif(os.name != "posix", reason="POSIX uses a private encoder output")
-def test_external_write_during_private_read_survives(tmp_path):
-    path = tmp_path / "render.partial"
-    with path.open("xb") as reserved:
-        staged = StagedFile(reserved.fileno())
+@pytest.mark.parametrize("action", ["cancel", "interfere", "unique"])
+def test_long_retry_keeps_the_video_unnamed_until_commit(tools, tmp_path, monkeypatch, action):
+    src = make_luma_step_video(tools, tmp_path / "input.mp4", width=320, height=160,
+                               fps=F(10), frames=10, step_frame=5)
+    source = probe_source(src, tools, declared_projection="equirect")
+    plan = sequence(source, audio=False)
+    sources = {source.source_id: source}
+    cache = Cache(tmp_path / "cache")
+    out = tmp_path / "preview.mp4"
+    config = StaticRenderConfig(out_width=160, out_height=90, backend="cpu", preview=True)
+    run = type(tools).run
+    validate = static.validate_output
+    cancel = threading.Event()
+    observed = []
 
-    class SlowSource(io.BytesIO):
-        def read(self, size):
-            path.write_bytes(b"other work")
-            return super().read(size)
+    def constrained(self, command, **options):
+        if "-filter_complex" in command:
+            raise OSError(errno.E2BIG, "command too long")
+        return run(self, command, **options)
 
-    try:
-        with pytest.raises(static.OutputExistsError):
-            staged.copy_private_output(SlowSource(b"video data"), 10, lambda: static._check_staged(staged, path))
-        assert path.read_bytes() == b"other work"
-        assert not staged.unchanged(path, exclusive=True)
-    finally:
-        staged.close()
+    def during_validation(path, *args, **kwargs):
+        result = validate(path, *args, **kwargs)
+        reserved, = tmp_path.glob("*.partial")
+        assert path.stat().st_nlink == 0 and path.stat().st_size > 0
+        assert reserved.stat().st_size == 0
+        observed.append(path)
+        if action == "unique":
+            out.write_bytes(b"prior export")
+        else:
+            reserved.write_bytes(b"other work")
+            if action == "cancel":
+                cancel.set()
+                raise static.ProbeCancelledError("cancelled during validation")
+        return result
 
-
-@pytest.mark.skipif(os.name != "posix", reason="POSIX uses a private encoder output")
-@pytest.mark.parametrize("cancel", [False, True])
-def test_write_before_copy_snapshot_is_not_owned(tmp_path, monkeypatch, cancel):
-    path = tmp_path / "render.partial"
-    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        staged = StagedFile(fd)
-    finally:
-        os.close(fd)
-    write = os.write
-    changed = False
-    data = b"x" * (4 << 20) + b"last block"
-
-    def race(fd, block):
-        nonlocal changed
-        n = write(fd, block)
-        if path.stat().st_size == len(data):
-            # Alter the first block before the last block's fstat.
-            with path.open("r+b") as other:
-                other.write(b"other work")
-            changed = True
-        return n
-
-    def check():
-        if changed and cancel:
-            raise InterruptedError("cancelled during copy")
-        static._check_staged(staged, path)
-
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(os, "write", race)
-            with pytest.raises(InterruptedError if cancel else FileExistsError):
-                staged.copy_private_output(io.BytesIO(data), len(data), check)
-        assert changed and not staged.unchanged(path, exclusive=True)
-        assert path.read_bytes().startswith(b"other work")
-    finally:
-        staged.close()
+    with monkeypatch.context() as patch:
+        patch.setattr(type(tools), "run", constrained)
+        patch.setattr(static, "validate_output", during_validation)
+        result = dynamic.render_sequence(plan, sources, tools, out, config, cache=cache,
+                                         on_exists="unique", cancel_event=cancel)
+    assert len(observed) == 1 and not observed[0].exists(), result.error
+    assert not list(tmp_path.glob(".vibecut-camera-*"))
+    if action != "unique":
+        assert result.status == ("cancelled" if action == "cancel" else "failed")
+        assert not result.artifact and not out.exists() and cache.get(result.cache_key) is None
+        assert [p.read_bytes() for p in tmp_path.glob("*.partial")] == [b"other work"]
+        return
+    assert result.status == "succeeded" and result.artifact == tmp_path / "preview-1.mp4"
+    assert out.read_bytes() == b"prior export" and not list(tmp_path.glob("*.partial"))
+    assert len(decode_gray_frames(tools, result.artifact, 160, 90)) == 10
+    hot = dynamic.render_sequence(plan, sources, tools, tmp_path / "hot.mp4", config, cache=cache)
+    assert hot.status == "succeeded" and any(name == "cache-hit" for name, _ in hot.events)
 
 
 def test_only_an_unsupported_option_allows_an_older_file_syntax(tmp_path):
