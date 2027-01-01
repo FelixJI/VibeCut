@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from fractions import Fraction
 
 from vibecut.analysis.frames import fit_frame_window
@@ -146,19 +147,27 @@ def _whole_frames(start: Fraction, end: Fraction, fps: Fraction, times: list[Fra
     raise ValueError(message)
 
 
-def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_fps: Fraction,
-                           aspect: str = "16:9", *, use_source_fps: bool = False) -> SequencePlan:
-    """Validate an analyze --out document before creating a derived sequence.
+@dataclass(frozen=True)
+class AnalysisDraft:
+    source: MediaSource
+    views: dict[str, ViewSpec]
+    images: dict[str, dict]
+    shots: list[tuple[Fraction, Fraction, list[Fraction], ViewSpec]]
+    selected: frozenset[str]
 
-    Use only registered source metadata and the standard sampling geometry.
-    Never treat model text, paths, or image coordinates as camera instructions.
-    """
+
+def read_draft(data: dict, sources: dict[str, MediaSource], *, allow_empty: bool = False) -> AnalysisDraft:
+    """Verify the bindings even when a user intends to replace the selection."""
     if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
             or data["schema_version"] != ANALYSIS_SCHEMA_VERSION):
         raise ValueError("需要 analyze --out 生成的分析 v2 JSON")
     plan = data.get("plan")
-    if (data.get("status") not in ("succeeded", "partial") or not isinstance(plan, dict)
-            or plan.get("status") not in ("complete", "short") or data.get("plan_status") != plan["status"]):
+    unselected = (data.get("status") == "partial" and plan is None and data.get("plan_status") is None)
+    empty = isinstance(plan, dict) and plan.get("status") == data.get("plan_status") == "empty"
+    chosen = (isinstance(plan, dict) and plan.get("status") in ("complete", "short")
+              and data.get("plan_status") == plan["status"])
+    if (data.get("status") not in ("succeeded", "partial")
+            or not (chosen or (allow_empty and (unselected or empty)))):
         raise ValueError("分析未生成可用的非空选片，请检查分析状态和候选")
     source_id = data.get("source_id")
     source = sources.get(source_id) if isinstance(source_id, str) else None
@@ -166,19 +175,23 @@ def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_
         raise ValueError("工程缺少匹配的素材，请先用 add-source 登记分析时的原片")
     if source.vfr or not source.video.nb_frames:
         raise ValueError("需要已核验的恒定帧率素材")
-    if use_source_fps:
-        project_fps = source.video.fps
     duration = Fraction(source.video.nb_frames) / source.video.fps
     views, images, marked = _observations(data, source, duration)
     focus = data.get("focus")
     if not isinstance(focus, dict):
         raise ValueError("分析文件缺少剪辑重点")
     person = focus.get("priority") == "person"
-    candidates = _index(data, "candidates", "candidate_id")
+    candidates = {} if not chosen and data.get("candidates") == [] else _index(data, "candidates", "candidate_id")
     for candidate in candidates.values():
         if (candidate.get("source_id") != source_id or _id(candidate, "view_id") not in views
                 or not 0 <= _time(candidate, "start_rel") < _time(candidate, "end_rel") <= duration):
             raise ValueError("候选的素材、视角或时间范围无效")
+
+    if empty and (plan.get("segments") != [] or _time(plan, "total_duration_s") != 0
+                  or _time(plan, "target_duration_s") != _time(focus, "target_duration_s")):
+        raise ValueError("空选片仍有镜头或不一致的时长")
+    if not chosen:
+        return AnalysisDraft(source, views, images, [], frozenset())
 
     limits = SelectionParams()
     segments = _index(plan, "segments", "segment_id")
@@ -204,6 +217,21 @@ def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_
             or total != _time(plan, "total_duration_s") or total > target
             or (target - total > limits.tolerance_s) != (plan["status"] == "short")):
         raise ValueError("选片时长、目标与短缺状态不一致")
+    selected = frozenset(ref["img_id"] for segment in segments.values() for ref in segment["evidence"])
+    return AnalysisDraft(source, views, images, shots, selected)
+
+
+def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_fps: Fraction,
+                           aspect: str = "16:9", *, use_source_fps: bool = False) -> SequencePlan:
+    """Validate and replay only the original automatic selection."""
+    draft = read_draft(data, sources)
+    rate = draft.source.video.fps if use_source_fps else project_fps
+    return held_sequence(draft.source, draft.shots, rate, aspect)
+
+
+def held_sequence(source: MediaSource, shots, project_fps: Fraction, aspect: str) -> SequencePlan:
+    """Bind verified samples to their own default view and keep confirmation required."""
+    source_id = source.source_id
     clips = []
     for start, end, times, view in shots:
         try:
@@ -220,5 +248,5 @@ def sequence_from_analysis(data: dict, sources: dict[str, MediaSource], project_
         path = BoundCameraPath(source_id, aspect, camera, schema_version=2)
         clips.append(SequenceClip(source_id, left, right, path))
     sequence = SequencePlan(tuple(clips), project_fps, aspect, audio=source.audio is not None)
-    sequence.validate_sources(sources)
+    sequence.validate_sources({source_id: source})
     return sequence

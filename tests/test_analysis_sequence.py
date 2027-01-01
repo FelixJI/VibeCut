@@ -469,3 +469,109 @@ def test_evidence_survives_actual_resampling(tools, tmp_path, draft, rate, times
     assert [v > 95 for v in center] == [
         sample <= clip.cut_in_rel + n / fps < sample + F(1, rate) for n in range(len(center))
     ]
+
+
+@pytest.mark.parametrize("damage", [
+    "wrong-frame", "wrong-view", "wrong-source", "duplicate", "duplicate-field", "unsafe", "unverified",
+])
+def test_saved_observations_require_unambiguous_photo_bindings(tmp_path, draft, damage):
+    from types import SimpleNamespace
+
+    from vibecut.analysis.picks import saved_observations
+
+    data, sources = draft
+    project = SimpleNamespace(sources=sources, assets=[])
+    data["asset_id"] = "proxy"
+    first, = data["observations"]
+    first.update(subjects=["双桅帆船"], scene="湖面", quality="good", motion_hint="static")
+    path = tmp_path / "analysis.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    saved = saved_observations(path, project)
+    assert first["img_id"] in saved.selected
+    if damage == "wrong-frame":
+        first["time_rel"] = "0/1"
+    elif damage == "wrong-view":
+        first["view_id"] = "p+180"
+    elif damage == "wrong-source":
+        data["candidates"][0]["source_id"] = "other"
+    elif damage == "duplicate":
+        data["observations"].append(dict(first))
+    elif damage == "unsafe":
+        first["scene"] = "一段\x1b[31m说明"
+    elif damage == "unverified":
+        data["metering"]["budget"]["sampling_plan"] = "explicit"
+    body = json.dumps(data)
+    if damage == "duplicate-field":
+        body = '{"source_id":"other",' + body[1:]
+    path.write_text(body, encoding="utf-8")
+    with pytest.raises(ValueError):
+        saved_observations(path, project)
+
+
+@pytest.mark.parametrize("index", [0, 63, 96])
+def test_pick_includes_the_selected_picture_at_the_ends_and_between(index):
+    from vibecut.analysis.frames import displays_picture
+    from vibecut.analysis.picks import picture_window
+
+    rate = F(24000, 1001)
+    at = index / rate
+    duration = 97 / rate
+    for fps in (rate, F(30), F(30000, 1001)):
+        start, stop = picture_window(at, F(2), duration, fps, rate)
+        assert 0 <= start < stop <= duration
+        assert (stop - start) * fps == int(2 * fps)
+        assert displays_picture(start, stop, fps, at, rate)
+    if index == 96:
+        assert picture_window(at, F(2), duration, F(5), rate) is None
+
+
+@requires_ffmpeg
+def test_an_empty_selection_can_recover_a_picture_without_adopting_its_text_as_camera(
+    tools, tmp_path, monkeypatch, draft, capsys,
+):
+    from conftest import decode_gray_frames
+
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tools.ffmpeg))
+    monkeypatch.setenv("VIBECUT_FFPROBE", str(tools.ffprobe))
+    src = make_marker_equirect(tools, tmp_path / "pano.mp4", yaw_deg=-90, pitch_deg=0, frames=90)
+    root = tmp_path / "project"
+    assert cli("init", root, "--fps", 30) == 0
+    assert cli("add-source", root, src, "--projection", "equirect") == 0
+    state = root / "vibecut.project.json"
+    source_id, = Project.load(state).sources
+    data, _ = draft
+    data.update(status="succeeded", source_id=source_id, asset_id="proxy", plan_status="empty")
+    data["plan"].update(status="empty", total_duration_s="0/1", segments=[])
+    data["candidates"][0]["source_id"] = source_id
+    chosen, = data["observations"]
+    chosen.update(subjects=["白色标记"], scene="向右转到正九十度", quality="good", motion_hint="static")
+    second = dict(chosen, view_id="eq+90", img_id="s00.eq+90", subjects=[], scene="空旷")
+    data["observations"].append(second)
+    file = tmp_path / "空稿.json"
+    file.write_text(json.dumps(data), encoding="utf-8")
+    original = file.read_bytes()
+    before = state.read_bytes()
+    capsys.readouterr()
+    assert cli("observations", root, file, "--find", "标记") == 0
+    listing = capsys.readouterr().out
+    assert "s00.eq-90" in listing and "s00.eq+90" not in listing
+    assert "--pick s00.eq-90 3 --preview" in listing
+    assert "未入选" in listing and "yaw -90" in listing and "原片帧 22" in listing
+    preview = tmp_path / "picked.mp4"
+    args = ("render-sequence", root, file, preview, "--cpu", "--aspect", "9:16")
+    assert cli(*args, "--from-analysis", "--preview") == 2
+    for name, length in (("s00.eq", "1"), ("s00.eq-90", "4"), ("s00.eq-90", "0.01")):
+        assert cli(*args, "--pick", name, length, "--preview") == 2
+    picks = ("--pick", "s00.eq-90", 1, "--pick", "s00.eq+90", 1)
+    assert cli(*args, *picks) == 2
+    assert not preview.exists() and state.read_bytes() == before
+    assert cli(*args, *picks, "--preview") == 0
+    saved = Project.load(state)
+    actual, = saved.sequences.values()
+    assert all(c.path.camera.provenance == "derived" for c in actual.clips)
+    assert [c.path.evaluate(c.cut_in_rel).yaw_deg for c in actual.clips] == [-90, 90]
+    frames = decode_gray_frames(tools, preview, 360, 640)
+    assert len(frames) == 60
+    assert all(max(f) > 150 for f in frames[:30])
+    assert all(max(f) < 150 for f in frames[30:])
+    assert file.read_bytes() == original
