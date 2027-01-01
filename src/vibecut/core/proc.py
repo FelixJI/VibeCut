@@ -113,20 +113,21 @@ class ProcResult:
 
 def _output_at_exit(proc: subprocess.Popen, path: os.PathLike[str]) -> OutputSnapshot | None:
     """Sample the output before pipe draining or any caller-side work."""
+    if not IS_WINDOWS:
+        return None  # No portable way to date a write against the actual child exit.
     try:
         observed = OutputSnapshot.capture(path)
     except OSError:
         return None
-    if IS_WINDOWS:
-        # A writer can act between the child's actual exit and our
-        # next poll. FILETIME counts 100 ns ticks from 1601.
-        created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
-        if not _kernel32.GetProcessTimes(int(proc._handle), ctypes.byref(created), ctypes.byref(exited),
-                                        ctypes.byref(kernel), ctypes.byref(user)):
-            return None
-        ticks = (exited.dwHighDateTime << 32) | exited.dwLowDateTime
-        if max(observed.info.st_mtime_ns, observed.changed_ns) > (ticks - 116_444_736_000_000_000) * 100:
-            return None
+    # A writer can act between the child's actual exit and our
+    # next poll. FILETIME counts 100 ns ticks from 1601.
+    created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+    if not _kernel32.GetProcessTimes(int(proc._handle), ctypes.byref(created), ctypes.byref(exited),
+                                    ctypes.byref(kernel), ctypes.byref(user)):
+        return None
+    ticks = (exited.dwHighDateTime << 32) | exited.dwLowDateTime
+    if max(observed.info.st_mtime_ns, observed.changed_ns) > (ticks - 116_444_736_000_000_000) * 100:
+        return None
     return observed
 
 

@@ -11,7 +11,7 @@ import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import BinaryIO, Optional, Sequence
 
 from vibecut.core.proc import DEFAULT_TAIL_LIMIT, ProcResult, run_bounded
 
@@ -80,9 +80,10 @@ class FFmpegTools:
         return cls(ffmpeg=ffmpeg, ffprobe=ffprobe)  # type: ignore[arg-type]
 
     def run(self, argv: Sequence[str], *, timeout_s: float, cancel_event=None,
-            tail_limit: int = DEFAULT_TAIL_LIMIT, watch_output: Path | None = None) -> ProcResult:
+            tail_limit: int = DEFAULT_TAIL_LIMIT, watch_output: Path | None = None,
+            stdin_file: BinaryIO | None = None) -> ProcResult:
         return run_bounded(argv, timeout_s=timeout_s, cancel_event=cancel_event,
-                           tail_limit=tail_limit, watch_output=watch_output)
+                           tail_limit=tail_limit, watch_output=watch_output, stdin_file=stdin_file)
 
     def ffmpeg_argv(self, *args: str) -> tuple[str, ...]:
         return (str(self.ffmpeg), "-hide_banner", "-nostdin", "-loglevel", "error", *args)

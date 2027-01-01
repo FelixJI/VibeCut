@@ -21,6 +21,7 @@ import logging
 import os
 import threading
 import tempfile
+import time
 import uuid
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -180,6 +181,37 @@ def _check_output_folder(folder: OutputDirectory) -> None:
 def _check_staged(staged: StagedFile, path: Path) -> None:
     if not staged.unchanged(path, exclusive=True):
         raise OutputExistsError(f"视频临时文件已变动，请检查输出目录后重试  {path}")
+
+
+def _run_private_encoder(tools, command, folder, staged, path, timeout_s, cancel_event):
+    """POSIX cannot tell if a named file was rewritten before the first exit poll."""
+    if not os.path.isdir("/dev/fd"):
+        raise ArtifactProcessError("系统不支持 /dev/fd，无法安全重试长命令，请用 recut --keep 分段导出")
+    deadline = time.monotonic() + timeout_s
+
+    def check_copy():
+        if cancel_event is not None and cancel_event.is_set():
+            raise ArtifactProcessError("cancelled while copying encoded video")
+        if time.monotonic() >= deadline:
+            raise ArtifactProcessError("timed out copying encoded video")
+        _check_output_folder(folder)
+        _check_staged(staged, path)
+
+    # FFmpeg runs with -nostdin. Give it a private, seekable MP4 via fd 0
+    # so +faststart can reopen it, and reserve stdout for progress reports.
+    with tempfile.TemporaryFile(dir=path.parent) as private:
+        result = tools.run((*command[:-1], "/dev/fd/0"), timeout_s=timeout_s,
+                           cancel_event=cancel_event, stdin_file=private)
+        _check_output_folder(folder)
+        _check_staged(staged, path)
+        if (result.cancelled or result.timed_out or result.returncode != 0
+                or result.stderr_tail.strip() or not complete_diagnostics(result)):
+            return result
+        size = _final_progress_count(result.stdout_tail, b"total_size=")
+        if not size or size != os.fstat(private.fileno()).st_size:
+            raise ArtifactProcessError("无法确认长序列编码写入结果，未提交视频，请检查输出目录后重试")
+        staged.copy_private_output(private, size, check_copy)
+        return result
 
 
 def _commit_checked(staged: StagedFile, tmp: Path, requested: Path, reserved: set[Path], *, folder: OutputDirectory,
@@ -657,8 +689,12 @@ def render_static(
                 # A CPU retry can fit inline after removing hardware flags.
                 # Keep the same evidence requirement for the entire retry.
                 command = (*command[:-1], "-progress", "pipe:1", command[-1])
+            private = watch_sequence and os.name == "posix"
             try:
-                if watch_sequence:
+                if private:
+                    result = _run_private_encoder(tools, command, folder, staged, tmp_out,
+                                                  config.timeout_s, cancel_event)
+                elif watch_sequence:
                     result = tools.run(command, timeout_s=config.timeout_s, cancel_event=cancel_event,
                                        watch_output=tmp_out)
                 else:
@@ -674,12 +710,12 @@ def render_static(
                     # including a partial write before a disk error.
                     staged.record_write(tmp_out)
             recorded = True
-            if watch_sequence:
-                # A parser failure can precede any output. Match the last
-                # encoder report to the file as it was when the child exited.
+            if watch_sequence and not private:
+                # Zero is a valid final count when the encoder opened the
+                # file but failed during initialization. Missing is different.
                 written = _final_progress_count(result.stdout_tail, b"total_size=")
-                recorded = staged.record_encoder_write(result.output_at_exit, written)
-            elif camera_folder is not None:
+                recorded = staged.record_encoder_write(result.output_at_exit, written) and written > 0
+            elif not watch_sequence and camera_folder is not None:
                 staged.record_write(tmp_out)
             _check_output_folder(folder)
             _check_staged(staged, tmp_out)

@@ -217,12 +217,37 @@ class StagedFile:
 
     def record_encoder_write(self, observed: OutputSnapshot | None, written: int | None) -> bool:
         """Use only the process-exit observation, never a later lookup by name."""
-        if (observed is None or not written or observed.info.st_size != written
+        if (observed is None or written is None or observed.info.st_size != written
                 or observed.info.st_nlink != 1 or not os.path.samestat(self._written, observed.info)):
             return False
         self._written = observed.info
         self._encoder_change = observed.changed_ns
         return True
+
+    def copy_private_output(self, source, size: int, check) -> None:
+        """Copy into our still-open POSIX reservation without reopening by name."""
+        if self._pin is None or self._written.st_size or size <= 0:
+            raise OSError("expected an empty pinned output")
+        source.seek(0)
+        copied = 0
+        while copied < size:
+            check()
+            block = source.read(min(4 << 20, size - copied))
+            if not block:
+                raise OSError("incomplete private encoder output")
+            view = memoryview(block)
+            while view:
+                # Reading a block or a previous short write can take time.
+                check()
+                n = os.write(self._pin, view)
+                if not n:
+                    raise OSError("short output write")
+                copied += n
+                current = os.fstat(self._pin)
+                if current.st_size != copied or current.st_nlink != 1:
+                    raise OSError("output changed while copying encoder results")
+                self._written = current
+                view = view[n:]
 
     def unchanged(self, path: Path, *, exclusive: bool = False) -> bool:
         try:

@@ -1,7 +1,9 @@
 """Long sequence commands must keep the same media, timing and publication checks."""
 
 import errno
+import io
 import os
+import subprocess
 import threading
 from dataclasses import replace
 from fractions import Fraction as F
@@ -11,10 +13,10 @@ import pytest
 
 from conftest import decode_gray_frames, make_luma_step_video, requires_ffmpeg
 from test_sequence import sequence
-from vibecut.core.output_paths import OutputDirectory, OutputSnapshot
+from vibecut.core.output_paths import OutputDirectory, OutputSnapshot, StagedFile
 from vibecut.core.proc import ProcResult
 from vibecut.media.probe import probe_source
-from vibecut.render import dynamic
+from vibecut.render import dynamic, static
 from vibecut.render.static import ArtifactProcessError, StaticRenderConfig
 
 
@@ -23,7 +25,9 @@ def _result(command, error=b""):
 
 
 @requires_ffmpeg
-@pytest.mark.parametrize("interference", [None, "after-failure", "before-drain", "restore-time", "shorter-cpu"])
+@pytest.mark.parametrize("interference", [
+    None, "empty-init", "during-poll", "after-failure", "before-drain", "restore-time", "shorter-cpu",
+])
 def test_long_command_keeps_the_cut_and_cpu_fallback(tools, tmp_path, monkeypatch, interference):
     directory = tmp_path / "湖边 '清晨', 图[1]"
     directory.mkdir()
@@ -40,13 +44,17 @@ def test_long_command_keeps_the_cut_and_cpu_fallback(tools, tmp_path, monkeypatc
     attempted = []
     graphs = []
 
-    def rewrite(temp):
+    def rewrite():
+        # Write to the reserved name. On POSIX the encoder writes to a
+        # separate private file, leaving this name empty.
+        temp, = directory.glob("*.partial")
         before = temp.stat()
         with temp.open("r+b") as stream:
             stream.write(b"other work")
         modified = before.st_mtime_ns + (0 if interference == "restore-time" else 2_000_000_000)
         os.utime(temp, ns=(before.st_atime_ns, modified))
-        assert before.st_size == temp.stat().st_size
+        if os.name == "nt":
+            assert before.st_size == temp.stat().st_size
 
     def constrained(self, command, **options):
         if "-filter_complex" in command:
@@ -55,7 +63,7 @@ def test_long_command_keeps_the_cut_and_cpu_fallback(tools, tmp_path, monkeypatc
                 # Removing hardware flags can put this retry below the OS limit.
                 result = original(self, command, **options)
                 assert result.returncode == 0
-                rewrite(Path(command[-1]))
+                rewrite()
                 return replace(result, pipes_drained=False)
             raise OSError(errno.E2BIG, "argument list too long")
         for option in ("-/filter_complex", "-filter_complex_script"):
@@ -67,15 +75,36 @@ def test_long_command_keeps_the_cut_and_cpu_fallback(tools, tmp_path, monkeypatc
                 attempted.append(script)
                 # Use a real writer on CPU-only hosts. Its bytes and progress
                 # are genuine even though the backend failure is injected.
-                temp = Path(command[-1])
                 assert command[command.index("-progress") + 1] == "pipe:1"
+                bad_preset = ("-preset", "invalidsetting") if interference == "empty-init" else ()
                 args = tools.ffmpeg_argv("-progress", "pipe:1", "-f", "lavfi", "-i",
-                                         "color=s=160x90:d=0.2", "-c:v", "libx264",
-                                         "-f", "mp4", "-y", str(temp))
-                encoded = original(self, args, **options)
+                                         "color=s=160x90:d=0.2", "-c:v", "libx264", *bad_preset,
+                                         "-f", "mp4", "-y", command[-1])
+                poll = subprocess.Popen.poll
+                changed = False
+
+                def after_exit(child):
+                    nonlocal changed
+                    rc = poll(child)
+                    if rc is not None and not changed:
+                        rewrite()
+                        changed = True
+                    return rc
+
+                with monkeypatch.context() as patch:
+                    if interference == "during-poll":
+                        patch.setattr(subprocess.Popen, "poll", after_exit)
+                    encoded = original(self, args, **options)
+                if bad_preset:
+                    assert encoded.returncode != 0 and encoded.pipes_drained
+                    if os.name == "nt":
+                        assert b"total_size=0" in encoded.stdout_tail and b"progress=end" in encoded.stdout_tail
+                    return encoded
                 assert encoded.returncode == 0 and encoded.pipes_drained
-                if interference and interference != "shorter-cpu":
-                    rewrite(temp)
+                if interference == "during-poll":
+                    assert changed
+                elif interference and interference != "shorter-cpu":
+                    rewrite()
                 if interference == "before-drain":
                     return replace(encoded, pipes_drained=False)
                 return replace(encoded, returncode=1, stderr_tail=b"hardware failed")
@@ -85,7 +114,7 @@ def test_long_command_keeps_the_cut_and_cpu_fallback(tools, tmp_path, monkeypatc
     monkeypatch.setattr(dynamic, "probe_backends", lambda *args: (True, True, []))
     monkeypatch.setattr(type(tools), "run", constrained)
     result = dynamic.render_sequence(plan, {source.source_id: source}, tools, out, config)
-    if interference:
+    if interference not in (None, "empty-init"):
         assert result.status == "failed" and "OutputExistsError" in result.error
         assert not out.exists() and not result.artifact
         assert len(graphs) == (2 if interference == "shorter-cpu" else 1) and len(attempted) == 1
@@ -122,8 +151,9 @@ def test_rejected_command_never_adopts_another_writers_partial(tools, tmp_path, 
         for option, step in (("-/filter_complex", "modern"), ("-filter_complex_script", "legacy")):
             if option in command:
                 attempts.append(step)
+                temp, = tmp_path.glob("*.partial")
                 if step == last:
-                    Path(command[-1]).write_bytes(b"other work")
+                    temp.write_bytes(b"other work")
                 result = _result(command, f"Unrecognized option '{option[1:]}'.\n".encode())
                 if when == "incomplete" and step == "legacy":
                     return replace(result, stderr_tail=b"Unrecognized option 'filter", pipes_drained=False)
@@ -131,7 +161,7 @@ def test_rejected_command_never_adopts_another_writers_partial(tools, tmp_path, 
                     return _result(command, b"Error reading the value for option 'filter_complex' from file")
                 if when == "wrong-size":
                     return replace(_result(command, b"failed"), stdout_tail=b"total_size=9\nprogress=end\n",
-                                   output_at_exit=OutputSnapshot.capture(Path(command[-1])))
+                                   output_at_exit=OutputSnapshot.capture(temp))
                 return result
         return real_run(self, command, **options)
 
@@ -143,6 +173,26 @@ def test_rejected_command_never_adopts_another_writers_partial(tools, tmp_path, 
     assert attempts[-1] == last and attempts.count(last) == 1
     assert [f.read_bytes() for f in tmp_path.glob("*.partial")] == [b"other work"]
     assert not list(tmp_path.glob(".vibecut-camera-*"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX uses a private encoder output")
+def test_external_write_during_private_read_survives(tmp_path):
+    path = tmp_path / "render.partial"
+    with path.open("xb") as reserved:
+        staged = StagedFile(reserved.fileno())
+
+    class SlowSource(io.BytesIO):
+        def read(self, size):
+            path.write_bytes(b"other work")
+            return super().read(size)
+
+    try:
+        with pytest.raises(static.OutputExistsError):
+            staged.copy_private_output(SlowSource(b"video data"), 10, lambda: static._check_staged(staged, path))
+        assert path.read_bytes() == b"other work"
+        assert not staged.unchanged(path, exclusive=True)
+    finally:
+        staged.close()
 
 
 def test_only_an_unsupported_option_allows_an_older_file_syntax(tmp_path):
