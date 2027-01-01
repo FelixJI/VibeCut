@@ -10,6 +10,33 @@ from test_analysis_sequence import draft
 from vibecut.core.project import PROJECT_FILENAME, Project, ProjectError
 
 
+@pytest.mark.parametrize("setting,value", [
+    ("QT_D3D_ADAPTER_INDEX", "0"),
+    ("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", "d3d11va"),
+    ("QT_MEDIA_BACKEND", "windows"),
+])
+def test_explicit_qt_settings_keep_the_users_playback_path(monkeypatch, setting, value):
+    from vibecut.ui import __main__ as desktop
+
+    monkeypatch.setattr(desktop, "_software_adapter", lambda: pytest.fail("unexpected device probe"))
+    env = {setting: value}
+    desktop._configure_windows_preview(env)
+    assert env == {setting: value}
+
+
+@pytest.mark.parametrize("index", [None, 0, 2])
+def test_software_preview_needs_an_available_adapter(monkeypatch, index):
+    from vibecut.ui import __main__ as desktop
+
+    monkeypatch.setattr(desktop, "_software_adapter", lambda: index)
+    env = {}
+    desktop._configure_windows_preview(env)
+    if index is None:
+        assert not env
+    else:
+        assert env == {"QT_D3D_ADAPTER_INDEX": str(index), "QT_FFMPEG_DECODING_HW_DEVICE_TYPES": ","}
+
+
 def test_child_checks_the_open_project_and_preserves_a_newer_revision(tmp_path):
     root = tmp_path / "旅行 工程"
     root.mkdir()

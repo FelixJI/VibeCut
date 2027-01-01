@@ -21,15 +21,19 @@ from test_autocut import recommend
 
 from vibecut.analysis.draft import sequence_from_analysis
 from vibecut.core.project import PROJECT_FILENAME, Project
+from vibecut.ui.__main__ import create_application
 from vibecut.ui.window import Editor
 
 
 def wait_for(editor, ready, limit=60):
     deadline = time.monotonic() + limit
-    while not ready():
-        if time.monotonic() >= deadline:
-            pytest.fail(editor.log.toPlainText()[-600:])
+    # Check the deadline first. A blocked callback can deliver a correct
+    # image long after the window stopped responding.
+    while time.monotonic() < deadline:
+        if ready():
+            return
         QTest.qWait(25)
+    pytest.fail(editor.log.toPlainText()[-600:])
 
 
 def click(button):
@@ -61,7 +65,7 @@ def choose(editor, button, method, path, code=0):
 
 @pytest.fixture
 def editor(tmp_path):
-    app = QApplication.instance() or QApplication([])
+    app = QApplication.instance() or create_application()
     window = Editor()
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     window.show()
