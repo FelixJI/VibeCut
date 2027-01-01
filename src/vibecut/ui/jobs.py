@@ -22,6 +22,10 @@ class Runner(QObject):
     def busy(self) -> bool:
         return self._child is not None
 
+    @property
+    def cancellation_requested(self) -> bool:
+        return self._cancelling
+
     def start(self, project, *args):
         if self.busy:
             raise RuntimeError("已有任务在进行")

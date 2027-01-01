@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 
 from vibecut.analysis.draft import sequence_from_analysis
 from vibecut.analysis.errors import StructuredOutputError
+from vibecut.analysis.portrait import matches_portrait_crop
 from vibecut.analysis.validate import parse_json_strict
+from vibecut.analysis.views import default_view_set
 from vibecut.core.project import ProjectError
 from vibecut.core.sequence import SequencePlan
 
@@ -58,12 +60,20 @@ def _read_selection(project, saved, path):
     proposal = sequence_from_analysis(data, project.sources, saved.project_fps, saved.aspect)
     if saved.project_fps not in (project.fps, project.sources[data["source_id"]].video.fps):
         raise ValueError("无法按原时钟重放分析记录")
-    for original, actual in zip(proposal.clips, saved.clips, strict=True):
-        if ((original.source_id, original.cut_in_rel, original.cut_out_rel)
-                != (actual.source_id, actual.cut_in_rel, actual.cut_out_rel)
-                or actual.path.camera.provenance != "derived"):
+    views = {view.view_id: view for view in default_view_set()}
+    ids = tuple(segment["view_id"] for segment in data["plan"]["segments"])
+    for original, actual, view_id in zip(proposal.clips, saved.clips, ids, strict=True):
+        if original == actual:
+            continue
+        # Only the held direction and FOV can change during portrait preflight.
+        held = actual.path.camera.keys[0][1]
+        if saved.aspect != "9:16" or not matches_portrait_crop(views[view_id], held):
+            raise ValueError("分析记录与版本机位不匹配")
+        path = original.path
+        camera = replace(path.camera, keys=tuple((t, held) for t, _ in path.camera.keys))
+        if replace(original, path=replace(path, camera=camera)) != actual:
             raise ValueError("分析记录与版本不匹配")
-    return data, tuple(segment["view_id"] for segment in data["plan"]["segments"])
+    return data, ids
 
 
 _READ_ERRORS = (OSError, KeyError, ValueError, TypeError, OverflowError, ZeroDivisionError, RecursionError,
@@ -82,7 +92,7 @@ def read_for_reframe(key, views, project, path):
 
 
 def selection(project, version):
-    """Offer a sibling analysis only when the validated source windows match."""
+    """Offer a sibling analysis only when the saved shots match."""
     if version.path is None:
         return None
     path = version.path.with_suffix(".analysis.json")

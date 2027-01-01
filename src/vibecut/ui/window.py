@@ -339,7 +339,7 @@ class Editor(QMainWindow):
             low = output.lower()
             if "重新打开" in detail:
                 message = detail
-            elif detail.strip() == "interrupted" or "cancelled" in low or "已取消" in output:
+            elif code == 4 and (self.runner.cancellation_requested or detail.strip() == "interrupted"):
                 message = "已取消。请检查已保存的版本，需要时重新执行本次操作。"
             elif "output already exists" in low or "已存在" in output:
                 message = "已有同名文件，请换一个新文件名。"

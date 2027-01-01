@@ -111,3 +111,48 @@ def test_reframe_rejects_another_valid_edit_of_the_same_source(tmp_path, draft, 
     path.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(ProjectError, match="重新打开"):
         read_for_reframe("first", shown.view_ids, project, path)
+    assert selection(project, version) is None  # opening the project afresh
+
+
+@pytest.mark.parametrize("mode", ["side", "motion", "wide"])
+def test_reopen_recognizes_only_the_original_view_of_an_automatic_portrait(tmp_path, draft, mode):
+    from dataclasses import replace
+    from test_analysis_portrait import RIGHT, WEST, _drift, image
+    from vibecut.analysis.draft import sequence_from_analysis
+    from vibecut.analysis.portrait import motion_proposal, side_proposal
+    from vibecut.ui.library import Version, selection
+
+    data, sources = draft
+    data["focus"]["text"] = "远景"
+    project = Project.create(tmp_path)
+    project.sources.update(sources)
+    plan = sequence_from_analysis(data, sources, project.fps, "9:16")
+    clip, = plan.clips
+    if mode == "side":
+        held = side_proposal(WEST, image(RIGHT) * 3, frames=3)
+    elif mode == "motion":
+        held = motion_proposal(WEST, b"".join(_drift(i) for i in range(17)), frames=17)
+    else:
+        held = replace(clip.path.camera.keys[0][1], h_fov_deg=90)
+    assert held is not None
+    camera = replace(clip.path.camera, keys=tuple((t, held) for t, _ in clip.path.camera.keys))
+    shot = replace(clip, path=replace(clip.path, camera=camera))
+    project.sequences["first"] = replace(plan, clips=(shot,))
+    project.save()
+    doc = Project.load(project.path)
+    version = Version("first", doc.sequences["first"], tmp_path / "draft.mp4", "succeeded")
+    path = tmp_path / "draft.analysis.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert selection(doc, version).view_ids == ("eq-90",)
+
+    # The shifted subject can be visible from a neighbouring view too.
+    segment, = data["plan"]["segments"]
+    ref, = segment["evidence"]
+    ref["view_direction_yaw_pitch_deg"] = [-30, 0]
+    for row in (ref, segment, data["observations"][0], data["candidates"][0]):
+        row["view_id"] = "eq-30"
+        if "img_id" in row:
+            row["img_id"] = "s00.eq-30"
+    assert sequence_from_analysis(data, sources, project.fps, "9:16") != plan
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert selection(doc, version) is None

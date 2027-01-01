@@ -219,9 +219,10 @@ def test_failed_import_and_cancel_do_not_lose_the_project(editor, tmp_path, tool
     with patch.object(QFileDialog, "getOpenFileName", return_value=("", "")):
         click(pane.x6)
     assert "SDK" in editor.info.text()
-    damaged = tmp_path / "damaged.mp4"
+    damaged = tmp_path / "cancelled.mp4"
     damaged.write_bytes(b"not a movie")
     choose(editor, pane.standard, "getOpenFileName", damaged, 4)
+    assert "文件可读性" in editor.info.text()
     assert project.read_bytes() == before
     source = make_marker_equirect(tools, tmp_path / "source.mp4", yaw_deg=-90, pitch_deg=0, frames=120)
     choose(editor, pane.standard, "getOpenFileName", source)
