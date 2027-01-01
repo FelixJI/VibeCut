@@ -1,4 +1,4 @@
-"""Dynamic sequences. Version 2 retains the original sampling window for frame edits."""
+"""Dynamic sequences. v2 keeps the original sampling window, v3 separates shot selection and camera edits."""
 from __future__ import annotations
 
 import math
@@ -125,6 +125,22 @@ class SequenceClip:
     # Only a cropped shot needs its pre-edit video sampling window. The
     # active cut still defines the audio window, camera times and duration.
     sampling_window: tuple[Fraction, Fraction] | None = None
+    # A manual camera can now override an automatic shot without
+    # switching the original frame clock or waiving final confirmation.
+    redirected_auto: bool = False
+    # An endpoint added only for playback must not become a locked key
+    # when the user adds another key in a later edit.
+    held_edges: tuple[bool, bool] = (False, False)
+
+    @property
+    def explicit_keys(self) -> tuple[tuple[Fraction, CameraView], ...]:
+        left, right = self.held_edges
+        keys = self.path.camera.keys
+        return keys[int(left):len(keys) - int(right)]
+
+    @property
+    def selected_automatically(self) -> bool:
+        return self.redirected_auto or self.path.camera.provenance == "derived"
 
     @property
     def duration_rel(self):
@@ -137,6 +153,26 @@ class SequenceClip:
                "camera asset binding mismatch")
         _check(self.path.camera.keys[0][0] <= self.cut_in_rel and self.path.camera.keys[-1][0] >= self.cut_out_rel,
                "camera must cover entire clip window")
+        _check(type(self.redirected_auto) is bool
+               and (not self.redirected_auto or self.path.camera.provenance == "user"),
+               "a redirected automatic shot needs a manual camera")
+        edges = self.held_edges
+        _check(isinstance(edges, tuple) and len(edges) == 2 and all(type(v) is bool for v in edges),
+               "invalid camera holds")
+        if any(edges):
+            keys = self.path.camera.keys
+            _check(self.path.camera.provenance == "user" and len(keys) > sum(edges),
+                   "camera holds require explicit keys on a manual camera")
+            if self.sampling_window is not None:
+                _check(isinstance(self.sampling_window, tuple) and len(self.sampling_window) == 2,
+                       "camera hold needs a valid window")
+            start, end = self.sampling_window or (self.cut_in_rel, self.cut_out_rel)
+            if edges[0]:
+                _check(keys[0] == (start, keys[1][1]) and keys[1][0] not in self.path.cuts,
+                       "invalid leading hold")
+            if edges[1]:
+                _check(keys[-1] == (end, keys[-2][1]) and end not in self.path.cuts,
+                       "invalid trailing hold")
         if self.sampling_window is not None:
             bounds = self.sampling_window
             _check(isinstance(bounds, tuple) and len(bounds) == 2 and all(isinstance(t, Fraction) for t in bounds),
@@ -146,11 +182,14 @@ class SequenceClip:
                    and bounds != (self.cut_in_rel, self.cut_out_rel),
                    "sampling window must enclose the edited shot within its camera path")
 
-    def to_json(self):
+    def to_json(self, *, include_selection=False):
         row = {"source_id": self.source_id, "cut_in_rel": frac_str(self.cut_in_rel),
                "cut_out_rel": frac_str(self.cut_out_rel), "path": self.path.to_json()}
         if self.sampling_window is not None:
             row["sampling_window"] = [frac_str(t) for t in self.sampling_window]
+        if include_selection or self.redirected_auto or any(self.held_edges):
+            row["selection_origin"] = "derived" if self.selected_automatically else "user"
+            row["held_edges"] = list(self.held_edges)
         return row
 
     @classmethod
@@ -161,8 +200,20 @@ class SequenceClip:
             _check(isinstance(raw, list) and len(raw) == 2 and all(isinstance(t, str) for t in raw),
                    "sampling window needs two rational times")
             window = (parse_frac(raw[0]), parse_frac(raw[1]))
+        path = BoundCameraPath.from_json(d["path"])
+        edges = d.get("held_edges", [False, False])
+        _check(isinstance(edges, list), "missing camera holds")
+        origin = d.get("selection_origin", path.camera.provenance)
+        _check(origin in ("user", "derived") and (origin == "derived" or path.camera.provenance == "user"),
+               "invalid shot selection origin")
         return cls(d["source_id"], parse_frac(d["cut_in_rel"]), parse_frac(d["cut_out_rel"]),
-                   BoundCameraPath.from_json(d["path"]), window)
+                   path, window, origin != path.camera.provenance, tuple(edges))
+
+
+def sequence_version(clips: tuple[SequenceClip, ...]) -> int:
+    if any(c.redirected_auto or any(c.held_edges) for c in clips):
+        return 3
+    return 2 if any(clip.sampling_window is not None for clip in clips) else 1
 
 
 @dataclass(frozen=True)
@@ -174,9 +225,8 @@ class SequencePlan:
     schema_version: int = 1
 
     def __post_init__(self):
-        edited = any(c.sampling_window is not None for c in self.clips)
-        _check(type(self.schema_version) is int and self.schema_version == (2 if edited else 1),
-               "unsupported sequence schema or missing frame edits")
+        _check(type(self.schema_version) is int and self.schema_version == sequence_version(self.clips),
+               "unsupported sequence schema or missing shot edits")
         _check(isinstance(self.audio, bool), "audio must be a boolean")
         _check(bool(self.clips), "sequence needs clips")
         _check(isinstance(self.project_fps, Fraction) and self.project_fps > 0, "sequence fps must be a positive Fraction")
@@ -210,8 +260,8 @@ class SequencePlan:
             _check(clip.path.camera.keys[-1][0] <= duration, "camera key exceeds source range")
 
     def to_json(self):
-        clips = [c.to_json() for c in self.clips]
-        if self.schema_version == 2:
+        clips = [c.to_json(include_selection=self.schema_version == 3) for c in self.clips]
+        if self.schema_version >= 2:
             # Missing information must not look like a deliberately untrimmed shot.
             for row in clips:
                 row.setdefault("sampling_window", None)
@@ -223,9 +273,11 @@ class SequencePlan:
         _check(isinstance(d, dict) and isinstance(d.get("clips"), list), "sequence clips must be a list")
         required = {"schema_version", "clips", "project_fps", "aspect"}
         fields = {"source_id", "cut_in_rel", "cut_out_rel", "path"}
-        if d.get("schema_version") == 2:
+        if d.get("schema_version") in (2, 3):
             _check(set(d) == required | {"audio"}, "unsupported or incomplete edited sequence")
             fields.add("sampling_window")
+            if d["schema_version"] == 3:
+                fields.update(("selection_origin", "held_edges"))
         else:
             # v1 allows the optional track-subject report and defaults audio
             # to True. A misplaced or renamed frame edit must not disappear.

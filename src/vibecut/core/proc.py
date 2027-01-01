@@ -7,6 +7,7 @@ Invariants (task #2):
     no unbounded memory); tail reads are limited.
   * we wait for the *actual* process exit; if a descendant keeps the pipe
     open we still return promptly (bounded join) with ``pipes_drained=False``.
+    Read errors also leave the result incomplete, even after the reader exits.
   * we only ever terminate processes we own: on Windows the child is placed
     in a dedicated Job Object with KILL_ON_JOB_CLOSE (kills the whole tree,
     never by name); on POSIX a new session is created and the process group
@@ -24,7 +25,10 @@ import time
 from dataclasses import dataclass
 from typing import BinaryIO, Mapping, Optional, Sequence
 
+from vibecut.core.output_paths import OutputSnapshot
+
 IS_WINDOWS = sys.platform == "win32"
+DEFAULT_TAIL_LIMIT = 65536
 
 if IS_WINDOWS:
     import ctypes
@@ -75,6 +79,7 @@ if IS_WINDOWS:
         ("CreateJobObjectW", [ctypes.c_void_p, wintypes.LPCWSTR], wintypes.HANDLE),
         ("SetInformationJobObject", [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD], wintypes.BOOL),
         ("AssignProcessToJobObject", [wintypes.HANDLE, wintypes.HANDLE], wintypes.BOOL),
+        ("GetProcessTimes", [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4, wintypes.BOOL),
         ("TerminateJobObject", [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL),
         ("CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
         ("CreateToolhelp32Snapshot", [wintypes.DWORD, wintypes.DWORD], wintypes.HANDLE),
@@ -103,6 +108,27 @@ class ProcResult:
     duration_s: float
     stdout_tail: bytes
     stderr_tail: bytes
+    output_at_exit: OutputSnapshot | None = None
+
+
+def _output_at_exit(proc: subprocess.Popen, path: os.PathLike[str]) -> OutputSnapshot | None:
+    """Sample the output before pipe draining or any caller-side work."""
+    if not IS_WINDOWS:
+        return None  # No portable way to date a write against the actual child exit.
+    try:
+        observed = OutputSnapshot.capture(path)
+    except OSError:
+        return None
+    # A writer can act between the child's actual exit and our
+    # next poll. FILETIME counts 100 ns ticks from 1601.
+    created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+    if not _kernel32.GetProcessTimes(int(proc._handle), ctypes.byref(created), ctypes.byref(exited),
+                                    ctypes.byref(kernel), ctypes.byref(user)):
+        return None
+    ticks = (exited.dwHighDateTime << 32) | exited.dwLowDateTime
+    if max(observed.info.st_mtime_ns, observed.changed_ns) > (ticks - 116_444_736_000_000_000) * 100:
+        return None
+    return observed
 
 
 def _make_job_object() -> Optional[int]:
@@ -182,6 +208,7 @@ class _TailBuffer:
 
     def __init__(self, limit: int) -> None:
         self.limit = limit
+        self.reached_eof = False
         self._buf = bytearray()
         self._lock = threading.Lock()
 
@@ -201,7 +228,7 @@ def run_bounded(
     *,
     timeout_s: float,
     cancel_event: Optional[threading.Event] = None,
-    tail_limit: int = 65536,
+    tail_limit: int = DEFAULT_TAIL_LIMIT,
     cwd: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
     poll_interval_s: float = 0.05,
@@ -210,6 +237,7 @@ def run_bounded(
     stdin_file: Optional[BinaryIO] = None,
     stdout_file: Optional[BinaryIO] = None,
     stderr_file: Optional[BinaryIO] = None,
+    watch_output: os.PathLike[str] | None = None,
 ) -> ProcResult:
     """Run ``argv`` with bounded lifetime, bounded pipe memory and tree kill.
 
@@ -221,6 +249,8 @@ def run_bounded(
     ``stdout_file`` redirects large output to a caller-owned binary file;
     its handle remains caller-owned and stdout_tail is empty in that mode.
     stderr_file works the same way for standard error.
+    For a normal exit, watch_output captures file metadata before pipe
+    cleanup. Missing or uncertain evidence leaves output_at_exit unset.
     """
     argv = tuple(str(a) for a in argv)
     if not argv:
@@ -255,6 +285,7 @@ def run_bounded(
             while True:
                 chunk = stream.read(65536)
                 if not chunk:
+                    buf.reached_eof = chunk == b""
                     break
                 buf.extend(chunk)
         except (OSError, ValueError):
@@ -269,6 +300,7 @@ def run_bounded(
     cancelled = False
     killed = False
     returncode: Optional[int] = None
+    output_at_exit = None
     deadline = start + timeout_s
     job = None
     proc = None
@@ -294,6 +326,9 @@ def run_bounded(
                 timed_out = True
                 break
             time.sleep(min(poll_interval_s, max(0, deadline - time.monotonic())))
+        else:
+            if watch_output is not None:
+                output_at_exit = _output_at_exit(proc, watch_output)
         if cancelled or timed_out:
             killed = True
             _terminate_job_tree(job, proc)
@@ -327,7 +362,13 @@ def run_bounded(
                     if IS_WINDOWS:
                         proc._handle.Close()  # noqa: SLF001
 
-    pipes_drained = all(not reader.is_alive() for reader in readers)
+    # A stopped reader may have lost diagnostics. Only inspect its EOF flag
+    # after it has finished. Redirected files have no reader to wait for.
+    pipes_drained = (
+        all(not reader.is_alive() for reader in readers)
+        and (stdout_file is not None or out_buf.reached_eof)
+        and (stderr_file is not None or err_buf.reached_eof)
+    )
 
     return ProcResult(
         argv=argv,
@@ -339,4 +380,5 @@ def run_bounded(
         duration_s=time.monotonic() - start,
         stdout_tail=out_buf.value(),
         stderr_tail=err_buf.value(),
+        output_at_exit=output_at_exit,
     )

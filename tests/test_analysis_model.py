@@ -531,3 +531,21 @@ def test_select_final_failure_still_attaches_every_confirmed_invalid_item():
         assert len(dropped) == 2 and dropped[-1].startswith("c0001:")  # both rounds stay observable
     finally:
         lm.stop()
+
+
+@pytest.mark.parametrize("phase", ["first", "repair", "truncated"])
+def test_wrong_reply_model_is_not_observed_or_repaired(phase):
+    lm = OfflineLM().start()
+    try:
+        client, usage = _client(lm)
+        if phase == "repair":
+            lm.chat_script.append({"content": observe_payload(["wrong-img"])})
+        content = json.dumps(observe_payload([k for k, _ in _observe_images()]))
+        choice = {"message": {"content": content}, "finish_reason": "length" if phase == "truncated" else "stop"}
+        lm.chat_script.append({"raw": json.dumps({"model": MODEL + "-other", "choices": [choice]})})
+        with pytest.raises(ModelAPIError) as err:
+            client.observe(_observe_images(), _observe_meta())
+        assert (err.value.stage, err.value.code) == ("model-request", "model-mismatch")
+        assert usage.request_count == len(lm.chat_calls) == (2 if phase == "repair" else 1)
+    finally:
+        lm.stop()
