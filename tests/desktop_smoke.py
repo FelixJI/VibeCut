@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 from analysis_offline_server import OfflineLM
 from conftest import audio_onset_seconds, make_marker_equirect, make_tone_audio, mux_av, run_ffprobe_json
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QPushButton
 from test_analysis_service import fill_observe_script
@@ -75,7 +75,10 @@ def editor(tmp_path):
             wait_for(window, lambda: not window.runner.busy, 12)
         with patch.object(window, "_ask", return_value=True):
             window.close()
-        QTest.qWait(100)
+        # The tests don't run QApplication.exec(). Drop each closed editor
+        # and its multimedia children before pytest tears down the fixture.
+        window.deleteLater()
+        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def picture(editor, frame, width, bright):
