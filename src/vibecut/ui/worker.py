@@ -26,6 +26,7 @@ def main(argv: list[str]) -> int:
     if len(argv) < 4:
         return cli.EXIT_USAGE
     expected, revision, command, target, *options = argv
+    reader = None
     try:
         threading.Thread(target=_listen, args=(sys.stdin.fileno(),), daemon=True).start()
         if command == "init":
@@ -36,14 +37,23 @@ def main(argv: list[str]) -> int:
             doc = Project.load(root / PROJECT_FILENAME if root.is_dir() else root)
             if (doc.project_id, str(doc.revision)) != (expected, revision):
                 raise ProjectError("此工程已更新，请重新打开后再操作")
+        if command == "reframe":
+            from functools import partial
+            from vibecut.ui.library import read_for_reframe
+
+            if len(options) < 4:
+                return cli.EXIT_USAGE
+            key, views, *options = options
+            reader = partial(read_for_reframe, key, tuple(views.split(",")))
+            command = "render-sequence"
         # Bind the actual command read as well as the early window check.
         pair = None if command == "init" else (expected, revision)
-        return cli.main([command, target, *options], expected_project=pair)
+        return cli.main([command, target, *options], expected_project=pair, analysis_reader=reader)
     except (OSError, ProjectError) as exc:
         print(str(exc), file=sys.stderr)
         return cli.EXIT_CONFLICT
     except KeyboardInterrupt:
-        print("操作已中止，请核对已保存的版本。", file=sys.stderr)
+        print("操作已取消，请核对已保存的版本。", file=sys.stderr)
         return cli.EXIT_RENDER
 
 

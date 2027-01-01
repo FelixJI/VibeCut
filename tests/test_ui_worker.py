@@ -1,11 +1,13 @@
 """The optional desktop worker must be usable without Qt or an installed SDK."""
 
+import json
 import subprocess
 import sys
 
 import pytest
+from test_analysis_sequence import draft
 
-from vibecut.core.project import PROJECT_FILENAME, Project
+from vibecut.core.project import PROJECT_FILENAME, Project, ProjectError
 
 
 def test_child_checks_the_open_project_and_preserves_a_newer_revision(tmp_path):
@@ -20,7 +22,7 @@ def test_child_checks_the_open_project_and_preserves_a_newer_revision(tmp_path):
     result = subprocess.run([
         sys.executable, "-B", "-X", "utf8", "-m", "vibecut.ui.worker", project.project_id, str(previous),
         "recut", str(root), "saved", str(root / "export.mp4"),
-    ], input=b"", capture_output=True, encoding="utf-8", timeout=15)
+    ], input="", capture_output=True, encoding="utf-8", timeout=15)
     assert result.returncode == 5, result.stderr
     assert "重新打开" in result.stderr
     assert (root / PROJECT_FILENAME).read_bytes() == snapshot
@@ -32,10 +34,9 @@ def test_child_can_start_a_project_without_qt(tmp_path):
     result = subprocess.run([
         sys.executable, "-B", "-X", "utf8", "-m", "vibecut.ui.worker", "-", "0",
         "init", str(root), "--fps", "25",
-    ], input=b"", capture_output=True, encoding="utf-8", timeout=15)
+    ], input="", capture_output=True, encoding="utf-8", timeout=15)
     assert result.returncode == 0, result.stderr
     assert Project.load(root / PROJECT_FILENAME).fps == 25
-
 
 
 @pytest.mark.parametrize("change", ["saved", "moved"])
@@ -74,3 +75,39 @@ def test_child_rechecks_the_project_when_the_command_begins(tmp_path, monkeypatc
         assert Project.load(doc.path).revision == doc.revision
     else:
         assert other.is_file() and not doc.path.exists()
+
+
+@pytest.mark.parametrize("substitution", ["different-cut", "opposite-view"])
+def test_reframe_rejects_another_valid_edit_of_the_same_source(tmp_path, draft, substitution):
+    from vibecut.analysis.draft import sequence_from_analysis
+    from vibecut.ui.library import Version, read_for_reframe, selection
+
+    data, sources = draft
+    data["focus"]["text"] = "沿途风景"
+    segment, = data["plan"]["segments"]
+    segment.update(confidence=.02, reason="远景")
+    project = Project.create(tmp_path)
+    project.sources.update(sources)
+    plan = sequence_from_analysis(data, sources, project.fps)
+    project.sequences["first"] = plan
+    version = Version("first", plan, tmp_path / "draft.mp4", "succeeded")
+    path = tmp_path / "draft.analysis.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    shown = selection(project, version)
+    assert "2%" in shown.reasons[1]
+    assert read_for_reframe("first", shown.view_ids, project, path) == data
+
+    if substitution == "different-cut":
+        segment.update(cut_in_rel="1/5", duration_rel="4/5")
+        data["plan"]["total_duration_s"] = "4/5"
+    else:
+        ref, = segment["evidence"]
+        ref["view_direction_yaw_pitch_deg"] = [90, 0]
+        for row in (ref, segment, data["observations"][0], data["candidates"][0]):
+            row["view_id"] = "eq+90"
+            if "img_id" in row:
+                row["img_id"] = "s00.eq+90"
+    assert sequence_from_analysis(data, sources, project.fps) != plan
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ProjectError, match="重新打开"):
+        read_for_reframe("first", shown.view_ids, project, path)

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
 from vibecut.analysis.draft import sequence_from_analysis
+from vibecut.analysis.errors import StructuredOutputError
+from vibecut.analysis.validate import parse_json_strict
+from vibecut.core.project import ProjectError
 from vibecut.core.sequence import SequencePlan
 
 
@@ -40,35 +42,67 @@ class Selection:
     text: str
     seconds: Fraction
     reasons: dict[int, str]
+    view_ids: tuple[str, ...]
+
+
+def _read_selection(project, saved, path):
+    """Read once. A portrait crop may shift the angle, but never the source windows."""
+    if not path.is_file():
+        raise ValueError("缺少分析记录")
+    limit = 16 * 1024**2
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("分析记录过大")
+    data = parse_json_strict(raw.decode("utf-8"))
+    proposal = sequence_from_analysis(data, project.sources, saved.project_fps, saved.aspect)
+    if saved.project_fps not in (project.fps, project.sources[data["source_id"]].video.fps):
+        raise ValueError("无法按原时钟重放分析记录")
+    for original, actual in zip(proposal.clips, saved.clips, strict=True):
+        if ((original.source_id, original.cut_in_rel, original.cut_out_rel)
+                != (actual.source_id, actual.cut_in_rel, actual.cut_out_rel)
+                or actual.path.camera.provenance != "derived"):
+            raise ValueError("分析记录与版本不匹配")
+    return data, tuple(segment["view_id"] for segment in data["plan"]["segments"])
+
+
+_READ_ERRORS = (OSError, KeyError, ValueError, TypeError, OverflowError, ZeroDivisionError, RecursionError,
+                StructuredOutputError)
+
+
+def read_for_reframe(key, views, project, path):
+    """Validate the very same data the renderer will consume under the project lock."""
+    try:
+        data, current = _read_selection(project, project.sequences[key], path)
+        if current == views:
+            return data
+    except _READ_ERRORS:
+        pass
+    raise ProjectError("分析记录已更改或与所选版本不符，请重新打开工程核对。")
 
 
 def selection(project, version):
     """Offer a sibling analysis only when the validated source windows match."""
     if version.path is None:
         return None
-    draft = version.path.with_suffix(".analysis.json")
+    path = version.path.with_suffix(".analysis.json")
     try:
-        if not draft.is_file() or draft.stat().st_size > 16 * 1024**2:
-            return None
-        data = json.loads(draft.read_bytes())
-        saved = version.plan
-        proposal = sequence_from_analysis(data, project.sources, saved.project_fps, saved.aspect)
-        if len(proposal.clips) != len(saved.clips):
-            return None
-        for original, actual in zip(proposal.clips, saved.clips):
-            if ((original.source_id, original.cut_in_rel, original.cut_out_rel)
-                    != (actual.source_id, actual.cut_in_rel, actual.cut_out_rel)
-                    or actual.path.camera.provenance != "derived"):
-                return None
+        data, views = _read_selection(project, version.plan, path)
         focus = data["focus"]["text"]
         if not isinstance(focus, str):
             return None
         reasons = {}
         for i, segment in enumerate(data["plan"]["segments"], 1):
             reason = segment.get("reason")
+            score = segment.get("confidence")
+            parts = []
+            if type(score) in (int, float) and 0 <= score <= 1:
+                parts.append(f"模型自评置信度 {score:.0%}")
             if isinstance(reason, str) and reason.strip():
-                reasons[i] = f"初选建议 · {reason.strip()[:160]}"
-        return Selection(draft, data["source_id"], focus, Fraction(data["plan"]["target_duration_s"]), reasons)
-    except (OSError, KeyError, ValueError, TypeError, OverflowError, ZeroDivisionError, RecursionError):
+                parts.append(reason.strip()[:160])
+            if parts:
+                reasons[i] = "初选建议 · " + " · ".join(parts)
+        return Selection(path, data["source_id"], focus, Fraction(data["plan"]["target_duration_s"]), reasons, views)
+    except _READ_ERRORS:
         # The saved version can still be reviewed and exported offline.
         return None

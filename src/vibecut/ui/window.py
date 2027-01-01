@@ -339,7 +339,7 @@ class Editor(QMainWindow):
             low = output.lower()
             if "重新打开" in detail:
                 message = detail
-            elif "cancelled" in low or "已取消" in output:
+            elif detail.strip() == "interrupted" or "cancelled" in low or "已取消" in output:
                 message = "已取消。请检查已保存的版本，需要时重新执行本次操作。"
             elif "output already exists" in low or "已存在" in output:
                 message = "已有同名文件，请换一个新文件名。"
@@ -489,8 +489,10 @@ class Editor(QMainWindow):
             return
         other = "16:9" if self.version.plan.aspect == "9:16" else "9:16"
         path = self._draft()
-        self._start("复用分析换画幅", "render-sequence", self.root, self.analysis.path, path,
-                    "--from-analysis", "--preview", "--aspect", other, *self._cpu(), artifact=path)
+        rate = ["--source-fps"] if self.version.plan.project_fps != self.project.fps else []
+        self._start("复用分析换画幅", "reframe", self.root, self.version.key, ",".join(self.analysis.view_ids),
+                    self.analysis.path, path, "--from-analysis", "--preview", "--aspect", other,
+                    *rate, *self._cpu(), artifact=path)
 
     def _apply(self):
         try:
@@ -529,10 +531,19 @@ class Editor(QMainWindow):
             event.ignore()
             return
         if self.runner.busy:
-            event.ignore()
-            if self._ask("任务进行中", "取消当前操作并等待进程退出后关闭窗口吗？"):
-                self.closing = True
-                self.runner.cancel()
-            return
+            active = self.pending
+            if not self._ask("任务进行中", "取消当前操作并等待进程退出后关闭窗口吗？"):
+                event.ignore()
+                return
+            # The confirmation runs a nested event loop. A job can finish
+            # (and even start the next stage) while the question is open.
+            if self.runner.busy:
+                event.ignore()
+                if self.pending is active:
+                    self.closing = True
+                    self.runner.cancel()
+                else:
+                    self._note("上一项任务已结束，正在处理下一步。请重新确认关闭。")
+                return
         self.preview.clear()
         event.accept()

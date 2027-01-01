@@ -5,6 +5,7 @@ answers, confirmation answers and loopback model responses are scripted.
 """
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QPushButton
 from test_analysis_service import fill_observe_script
 from test_autocut import recommend
 
+from vibecut.analysis.draft import sequence_from_analysis
 from vibecut.core.project import PROJECT_FILENAME, Project
 from vibecut.ui.window import Editor
 
@@ -113,6 +115,7 @@ def test_import_preview_compare_reopen_and_export(editor, tmp_path, tools):
         run(editor, pane.autocut)
         assert [row["images"] for row in model.chat_calls] == [8, 6, 8, 6, 0]
         assert editor.analysis.reasons and editor.shots.items.count() == 2
+        assert "模型自评置信度" in editor.shots.detail.text()
     finally:
         model.stop()
 
@@ -133,8 +136,25 @@ def test_import_preview_compare_reopen_and_export(editor, tmp_path, tools):
     assert Path(editor.source.path) == second and editor.version.key == first
     assert pane.brief.toPlainText() == "只看第二条" and pane.duration.value() == 3
     assert pane.aspect.currentData() == "9:16" and not pane.other.isEnabled()
+    other_id = editor.source.source_id
     pane.source.setCurrentIndex(pane.source.findData(editor.analysis.source_id))
     assert Path(editor.source.path) == source
+
+    # A valid analysis can be restored independently of the open project.
+    # Changing aspect must still use the same original and cut windows.
+    path = editor.analysis.path
+    contents = path.read_bytes()
+    swapped = contents.replace(editor.analysis.source_id.encode(), other_id.encode())
+    alternate = sequence_from_analysis(json.loads(swapped), editor.project.sources, editor.project.fps)
+    assert alternate.clips[0].source_id == other_id
+    snapshot = editor.project.path.read_bytes()
+    path.write_bytes(swapped)
+    try:
+        run(editor, pane.other, 5)
+        assert "重新打开" in editor.info.text() and editor.version.key == first
+        assert editor.project.path.read_bytes() == snapshot
+    finally:
+        path.write_bytes(contents)
 
     run(editor, pane.other)
     portrait = editor.version.path
@@ -235,6 +255,34 @@ def test_failed_import_and_cancel_do_not_lose_the_project(editor, tmp_path, tool
         choose(editor, editor.export, "getSaveFileName", output, 5)
         assert "重新打开" in editor.info.text() and not output.exists()
         assert project.read_bytes() == modified
+
+
+def test_job_finishing_in_the_close_dialog_still_closes_the_window(editor, tmp_path):
+    other = tmp_path / "新工程"
+    other.mkdir()
+
+    def finish_during_dialog(*args):
+        wait_for(editor, lambda: not editor.runner.busy)
+        return True
+
+    with patch.object(QFileDialog, "getExistingDirectory", return_value=str(other)):
+        click(editor.new)
+    assert editor.runner.busy
+    with patch.object(editor, "_ask", side_effect=finish_during_dialog):
+        assert editor.close()
+    assert not editor.isVisible() and editor.pending is None
+    assert editor.root == other
+
+
+def test_cancel_during_import_does_not_blame_the_file(editor, tmp_path, tools):
+    source = make_marker_equirect(tools, tmp_path / "valid.mp4", yaw_deg=0, pitch_deg=0, frames=120)
+    snapshot = editor.project.path.read_bytes()
+    with patch.object(QFileDialog, "getOpenFileName", return_value=(str(source), "")):
+        click(editor.input.standard)
+    click(editor.stop)
+    wait_for(editor, lambda: not editor.runner.busy, 10)
+    assert "已取消" in editor.info.text()
+    assert editor.project.path.read_bytes() == snapshot and not list(tmp_path.rglob("*.partial"))
 
 
 def test_hdr_and_model_timeout_leave_a_retry_path(editor, tmp_path, tools):

@@ -824,7 +824,10 @@ def _sequence_input(args, project):
                   f"{int((clip.cut_out_rel - clip.cut_in_rel) * fps)} 帧")
         return plan
 
-    data = json.loads(args.sequence.read_text(encoding="utf-8"))
+    if args.from_analysis and args.analysis_reader is not None:
+        data = args.analysis_reader(project, args.sequence)
+    else:
+        data = json.loads(args.sequence.read_text(encoding="utf-8"))
     if not args.from_analysis:
         if args.aspect or args.source_fps:
             raise ValueError("--aspect 和 --source-fps 仅适用于 --from-analysis，已有序列使用自身画幅和帧率")
@@ -1771,10 +1774,12 @@ def _print_analysis_summary(result) -> None:
           f"未命中={m.cache.get('observation_batches_miss', 0)} 选片={m.cache.get('selection')}")
 
 
-def main(argv: Optional[Sequence[str]] = None, *, expected_project: tuple[str, str] | None = None) -> int:
+def main(argv: Optional[Sequence[str]] = None, *, expected_project: tuple[str, str] | None = None,
+         analysis_reader: Callable | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     args.expected_project = expected_project
+    args.analysis_reader = analysis_reader
     timeout = getattr(args, "timeout", None)
     if timeout is not None and not (math.isfinite(timeout) and timeout > 0):
         parser.error(f"{args.command} --timeout must be a positive finite number of seconds, got {timeout}")
