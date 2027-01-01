@@ -1,9 +1,11 @@
 """Dynamic FFmpeg graph construction; artifact lifecycle stays in render.static."""
 from __future__ import annotations
 
+import errno
 from fractions import Fraction
 import math
 from pathlib import Path
+import tempfile
 import time
 
 from vibecut.core.geometry import v360_args
@@ -170,6 +172,57 @@ def build_sequence_argv(sources, plan: SequencePlan, config, tmp_out: Path, dire
     return tuple(args + ["-r", str(plan.project_fps), "-pix_fmt", "yuv420p", "-color_primaries", "bt709",
                          "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", "-map_metadata", "-1",
                          "-metadata:s:v:0", "rotate=0", "-movflags", "+faststart", "-f", "mp4", "-y", str(tmp_out)])
+
+
+def _argument_limit(exc: OSError) -> bool:
+    # CreateProcessW reports ERROR_FILENAME_EXCED_RANGE for a long command.
+    return exc.errno == errno.E2BIG or getattr(exc, "winerror", None) == 206
+
+
+def run_sequence_command(command, folder, launch, cancel_event):
+    """Move only the graph to a file if the OS refuses to start FFmpeg."""
+    from vibecut.render.static import ArtifactProcessError, _check_output_folder
+
+    try:
+        return launch(command)
+    except OSError as exc:
+        if not _argument_limit(exc):
+            raise
+
+    def check_retry():
+        if cancel_event is not None and cancel_event.is_set():
+            raise ArtifactProcessError("cancelled during filter graph preparation")
+        _check_output_folder(folder)
+
+    check_retry()
+    index = command.index("-filter_complex")
+    # Close before the child opens it on Windows. The camera directory
+    # owns cleanup, including partial writes and hardware fallback.
+    with tempfile.NamedTemporaryFile(dir=folder.resolved, prefix="graph-", suffix=".txt", delete=False) as graph:
+        graph.write(command[index + 1].encode("utf-8"))
+
+    for option in ("-/filter_complex", "-filter_complex_script"):
+        check_retry()
+        # A final output byte count also distinguishes an encoder that
+        # wrote a partial file from a process stopped by the option parser.
+        short = (*command[:index], option, graph.name, "-progress", "pipe:1", *command[index + 2:])
+        try:
+            result = launch(short)
+        except OSError as exc:
+            if not _argument_limit(exc):
+                raise
+            raise ArtifactProcessError(
+                "素材路径等参数仍超过系统启动限制。请用 --cpu 重试，或用 recut --keep 分段导出。"
+            ) from exc
+
+        # FFmpeg 6.1 knows only the script option. Only a complete option
+        # parser rejection permits a second attempt, never an encode error.
+        unknown = f"Unrecognized option '{option[1:]}'.".encode()
+        lines = result.stderr_tail.splitlines()
+        if (not result.returncode or not complete_diagnostics(result) or result.cancelled or result.timed_out
+                or lines not in ([unknown], [unknown, b"Error splitting the argument list: Option not found"])):
+            return result
+    raise ArtifactProcessError("此 FFmpeg 无法读取长序列滤镜文件。请升级 FFmpeg 或用 recut --keep 分段导出。")
 
 
 def render_sequence(plan, sources, tools, out_path, config=None, **kwargs):

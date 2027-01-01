@@ -107,6 +107,30 @@ def test_normal_run_captures_output():
     assert b"hello" in res.stdout_tail and b"err" in res.stderr_tail
 
 
+@pytest.mark.skipif(not IS_WINDOWS, reason="Windows records the child exit time")
+def test_writer_after_exit_before_next_poll_cannot_claim_the_output(tmp_path, monkeypatch):
+    path = tmp_path / "child.partial"
+    poll = subprocess.Popen.poll
+    changed = False
+
+    def intercept(child):
+        nonlocal changed
+        rc = poll(child)
+        if rc is not None and not changed:
+            changed = True
+            assert path.read_bytes() == b"ours"
+            path.write_bytes(b"else")
+            later = time.time_ns() + 2_000_000_000
+            os.utime(path, ns=(later, later))
+        return rc
+
+    monkeypatch.setattr(subprocess.Popen, "poll", intercept)
+    script = "import sys; from pathlib import Path; Path(sys.argv[1]).write_bytes(b'ours')"
+    result = run_bounded([PY, "-c", script, str(path)], timeout_s=15, watch_output=path)
+    assert result.returncode == 0 and changed and path.read_bytes() == b"else"
+    assert result.output_at_exit is None
+
+
 def _intercept_read(monkeypatch, channel, receive):
     popen = subprocess.Popen
 

@@ -3,6 +3,7 @@
 import ntpath
 import os
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path, PurePath, PureWindowsPath
 
 
@@ -148,11 +149,53 @@ def blocked_parent(path: Path) -> Path | None:
     return None
 
 
+def _windows_change_ns(fd: int) -> int:
+    # A copy can restore LastWriteTime. st_ctime on Windows is creation
+    # time, so read the separate metadata change time from FileBasicInfo.
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class FileBasicInfo(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_int64) for name in
+                    ("CreationTime", "LastAccessTime", "LastWriteTime", "ChangeTime")]
+        _fields_.append(("FileAttributes", wintypes.DWORD))
+
+    query = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByHandleEx
+    query.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    query.restype = wintypes.BOOL
+    basic = FileBasicInfo()
+    if not query(msvcrt.get_osfhandle(fd), 0, ctypes.byref(basic), ctypes.sizeof(basic)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if basic.ChangeTime <= 0:
+        raise OSError("output metadata change time unavailable")
+    return (basic.ChangeTime - 116_444_736_000_000_000) * 100
+
+
+@dataclass(frozen=True)
+class OutputSnapshot:
+    info: os.stat_result
+    changed_ns: int
+
+    @classmethod
+    def capture(cls, path: os.PathLike[str]) -> "OutputSnapshot":
+        if os.name != "nt":
+            info = os.lstat(path)
+            return cls(info, info.st_ctime_ns)
+        # Pin this entry and deny writes while observing both timestamps.
+        fd = _read_only_fd(path, 0, entry=True)
+        try:
+            return cls(os.fstat(fd), _windows_change_ns(fd))
+        finally:
+            os.close(fd)
+
+
 class StagedFile:
     """Follow our exclusive creation, even if its name is later reused."""
 
     def __init__(self, fd: int):
         self._written = os.fstat(fd)
+        self._encoder_change: int | None = None
         # Keep the inode allocated across unlink/recreate on POSIX. A CRT
         # handle on Windows would prevent renaming the containing folder.
         self._pin = os.dup(fd) if os.name == "posix" else None
@@ -170,10 +213,26 @@ class StagedFile:
             return
         if os.path.samestat(self._written, current):
             self._written = current
+            self._encoder_change = None
+
+    def record_encoder_write(self, observed: OutputSnapshot | None, written: int | None) -> bool:
+        """Use only the process-exit observation, never a later lookup by name."""
+        if (observed is None or written is None or observed.info.st_size != written
+                or observed.info.st_nlink != 1 or not os.path.samestat(self._written, observed.info)):
+            return False
+        self._written = observed.info
+        self._encoder_change = observed.changed_ns
+        return True
 
     def unchanged(self, path: Path, *, exclusive: bool = False) -> bool:
         try:
-            current = path.lstat()
+            if exclusive and self._encoder_change is not None:
+                snapshot = OutputSnapshot.capture(path)
+                if snapshot.changed_ns != self._encoder_change:
+                    return False
+                current = snapshot.info
+            else:
+                current = path.lstat()
         except OSError:
             return False
         return (os.path.samestat(self._written, current)

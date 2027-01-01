@@ -151,7 +151,27 @@ def _remove_temp_artifact(path: Path) -> None:
         logging.getLogger(__name__).warning("Could not remove temporary artifact %s: %s", path, exc)
 
 
-def commit_artifact(tmp: Path, final: Path) -> Path:
+@dataclass(frozen=True)
+class _PrivateOutput:
+    """An unnamed Linux MP4. The original reservation stays empty throughout."""
+    path: Path
+    directory_fd: int
+    written: os.stat_result
+
+    def unchanged(self, final: Path | None = None) -> bool:
+        try:
+            # Follow only our own /proc descriptor, never a link at the destination.
+            current = self.path.stat() if final is None else final.lstat()
+        except OSError:
+            return False
+        return (os.path.samestat(self.written, current)
+                and self.written.st_size == current.st_size
+                and self.written.st_mtime_ns == current.st_mtime_ns
+                and (final is not None or (current.st_nlink == 0
+                     and self.written.st_ctime_ns == current.st_ctime_ns)))
+
+
+def commit_artifact(tmp: Path | _PrivateOutput, final: Path) -> Path:
     """No-clobber commit via hard link.
 
     ``os.link`` fails with FileExistsError when the destination exists (never
@@ -160,10 +180,17 @@ def commit_artifact(tmp: Path, final: Path) -> Path:
     check+rename - the original file is always preserved.
     """
     try:
-        os.link(tmp, final)
+        if isinstance(tmp, _PrivateOutput):
+            # A directory descriptor selects linkat; follow the /proc reference
+            # to publish its inode, with no intermediate directory entry.
+            os.link(tmp.path, final.name, dst_dir_fd=tmp.directory_fd, follow_symlinks=True)
+        else:
+            os.link(tmp, final)
     except FileExistsError as exc:
         raise OutputExistsError(f"output already exists: {final}") from exc
     except OSError as exc:
+        if isinstance(tmp, _PrivateOutput):
+            raise ExportError(f"无法安全提交成片，请更换支持硬链接的目录或用 recut --keep 分段导出 ({exc})") from exc
         raise ExportError(
             f"atomic no-clobber commit unavailable on this filesystem ({exc}); "
             "refusing to risk overwriting an existing artifact"
@@ -182,18 +209,60 @@ def _check_staged(staged: StagedFile, path: Path) -> None:
         raise OutputExistsError(f"视频临时文件已变动，请检查输出目录后重试  {path}")
 
 
+def _run_private_encoder(tools, command, folder, staged, path, timeout_s, cancel_event, keep):
+    """Never copy into a visible temporary name, even after FFmpeg exits."""
+    unsupported = "无法在输出目录创建或访问匿名文件，请检查磁盘空间和文件系统支持，或用 recut --keep 分段导出"
+    if not hasattr(os, "O_TMPFILE") or not os.path.isdir("/dev/fd"):
+        raise ArtifactProcessError(unsupported)
+    with ExitStack() as attempt:
+        try:
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            attempt.callback(os.close, directory)
+            _check_output_folder(folder)
+            if not os.path.samestat(os.fstat(directory), folder.resolved.stat()):
+                raise OutputExistsError(f"输出目录已变动，请检查后重试  {folder.requested}")
+            # O_EXCL here would permanently forbid linking the validated result.
+            fd = os.open(".", os.O_TMPFILE | os.O_RDWR, 0o600, dir_fd=directory)
+            attempt.callback(os.close, fd)
+            media = Path(f"/proc/{os.getpid()}/fd/{fd}")
+            if not os.path.samestat(os.fstat(fd), media.stat()):
+                raise ArtifactProcessError(unsupported)
+        except OSError as exc:
+            raise ArtifactProcessError(f"{unsupported} ({exc})") from exc
+
+        # -nostdin leaves fd 0 free. FFmpeg can reopen it for +faststart.
+        with os.fdopen(fd, "w+b", closefd=False) as stream:
+            result = tools.run((*command[:-1], "/dev/fd/0"), timeout_s=timeout_s,
+                               cancel_event=cancel_event, stdin_file=stream)
+        _check_output_folder(folder)
+        _check_staged(staged, path)
+        if (result.cancelled or result.timed_out or result.returncode != 0
+                or result.stderr_tail.strip() or not complete_diagnostics(result)):
+            return result, None
+        size = _final_progress_count(result.stdout_tail, b"total_size=")
+        info = os.fstat(fd)
+        if not size or size != info.st_size or info.st_nlink:
+            raise ArtifactProcessError("无法确认长序列编码写入结果，未提交视频，请检查输出目录后重试")
+        # Keep the exact same file through probe, complete decode and commit.
+        keep.enter_context(attempt.pop_all())
+        return result, _PrivateOutput(media, directory, info)
+
+
 def _commit_checked(staged: StagedFile, tmp: Path, requested: Path, reserved: set[Path], *, folder: OutputDirectory,
-                    unique: bool, cancel_event: Optional[threading.Event]) -> Optional[Path]:
+                    unique: bool, cancel_event: Optional[threading.Event],
+                    private: _PrivateOutput | None = None) -> Optional[Path]:
     """Check every name, including the first, immediately before publication."""
     candidates = _unique_candidates(requested, reserved) if unique else (requested,)
     for cand in candidates:
         _check_output_folder(folder)
         _check_staged(staged, tmp)
+        if private is not None and not private.unchanged():
+            raise OutputExistsError("临时视频已变动，未提交视频，请检查输出目录后重试")
         # Even the final folder and media checks may have taken time.
         if cancel_event is not None and cancel_event.is_set():
             return None
         try:
-            return commit_artifact(tmp, cand)
+            return commit_artifact(private or tmp, cand)
         except OutputExistsError:
             if not unique:
                 raise
@@ -290,20 +359,27 @@ def render_config_identity(config: StaticRenderConfig, plan: EditPlan | Sequence
     }
 
 
-def _decoded_frame_count(report: bytes) -> int:
-    """Only the final progress record proves how many pictures reached the null muxer."""
+def _final_progress_count(report: bytes, field: bytes) -> int | None:
+    """Read one unambiguous counter from the final FFmpeg progress block."""
     lines = report.splitlines()
     if not lines or lines.pop() != b"progress=end":
-        raise ArtifactProcessError("missing final video decode report")
+        return None
     counts = []
     for line in reversed(lines):
         if line.startswith(b"progress="):
             break
-        if line.startswith(b"frame="):
-            counts.append(line[6:])
-    if len(counts) != 1 or not counts[0].isdigit():
+        if line.startswith(field):
+            counts.append(line[len(field):])
+    if len(counts) == 1 and counts[0].isdigit():
+        return int(counts[0])
+    return None
+
+
+def _decoded_frame_count(report: bytes) -> int:
+    count = _final_progress_count(report, b"frame=")
+    if count is None:
         raise ArtifactProcessError("incomplete video decode frame count")
-    return int(counts[0])
+    return count
 
 
 def _check_cached_preview(payload: Path, validate, decode_to_eof, failure: Exception) -> tuple[str, str]:
@@ -518,6 +594,8 @@ def render_static(
     except OSError as exc:
         return _fail(ExportError(f"cannot exclusively create temp artifact: {exc}"))
     command_dir = camera_folder = None
+    private_output = None
+    private_handles = ExitStack()
     try:
         # Output validation and cache diagnostics share the same job controls.
         def _check_frame_count(actual: int) -> None:
@@ -620,7 +698,7 @@ def render_static(
             events.append(("cache-hit", cache_key))
             events.append(("backend", "cached-preview remux=cpu-copy; no projection/encoding"))
         elif dynamic:
-            from vibecut.render.dynamic import build_sequence_argv, probe_backends
+            from vibecut.render.dynamic import build_sequence_argv, probe_backends, run_sequence_command
             _check_output_folder(folder)
             # A finalizer must not recursively clean a different directory
             # that took over this pathname during a lengthy encode.
@@ -636,29 +714,70 @@ def render_static(
             argv = tools.ffmpeg_argv(*build_ffmpeg_argv(source, plan, config, tmp_out))
 
         # 3-4. run and wait for the REAL process exit
+        watch_sequence = False
+
         def run_encoder(command):
+            nonlocal watch_sequence, private_output
             _check_output_folder(folder)
             if camera_folder is not None:
                 _check_output_folder(camera_folder)
             _check_staged(staged, tmp_out)
+            if camera_folder is not None and "-progress" in command:
+                watch_sequence = True
+            elif watch_sequence:
+                # A CPU retry can fit inline after removing hardware flags.
+                # Keep the same evidence requirement for the entire retry.
+                command = (*command[:-1], "-progress", "pipe:1", command[-1])
+            private = watch_sequence and os.name == "posix"
             try:
-                result = tools.run(command, timeout_s=config.timeout_s, cancel_event=cancel_event)
+                if private:
+                    result, private_output = _run_private_encoder(
+                        tools, command, folder, staged, tmp_out, config.timeout_s, cancel_event, private_handles,
+                    )
+                elif watch_sequence:
+                    result = tools.run(command, timeout_s=config.timeout_s, cancel_event=cancel_event,
+                                       watch_output=tmp_out)
+                else:
+                    result = tools.run(command, timeout_s=config.timeout_s, cancel_event=cancel_event)
+            except OSError:
+                if camera_folder is not None:
+                    # A refused sequence launch must leave our snapshot intact.
+                    _check_staged(staged, tmp_out)
+                raise
             finally:
+                if camera_folder is None:
+                    # Static exports and cached remuxes own their single attempt,
+                    # including a partial write before a disk error.
+                    staged.record_write(tmp_out)
+            recorded = True
+            if watch_sequence and not private:
+                # Zero is a valid final count when the encoder opened the
+                # file but failed during initialization. Missing is different.
+                written = _final_progress_count(result.stdout_tail, b"total_size=")
+                recorded = staged.record_encoder_write(result.output_at_exit, written) and written > 0
+            elif not watch_sequence and camera_folder is not None:
                 staged.record_write(tmp_out)
             _check_output_folder(folder)
             _check_staged(staged, tmp_out)
+            if not recorded and result.returncode == 0:
+                raise ArtifactProcessError("无法确认长序列编码写入结果，未提交视频，请检查输出目录后重试")
             # Incomplete diagnostics prove neither hardware failure nor a bad
             # cache entry. Stop before fallback and check the CPU retry as well.
             if not (result.cancelled or result.timed_out) and not complete_diagnostics(result):
                 raise ArtifactProcessError("incomplete ffmpeg diagnostics。编码或封装信息未读完，未提交视频，请重试")
             return result
 
-        res = run_encoder(argv)
+        def encode(command):
+            if camera_folder is None:
+                return run_encoder(command)
+            return run_sequence_command(command, camera_folder, run_encoder, cancel_event)
+
+        res = encode(argv)
         if dynamic and (nvdec or nvenc) and not res.cancelled and not res.timed_out and (res.returncode != 0 or res.stderr_tail.strip()):
             events.append(("cpu-fallback", res.stderr_tail.decode("utf-8", "replace")[:1200]))
             _check_output_folder(camera_folder)
             argv = tools.ffmpeg_argv(*build_sequence_argv(sources, plan, config, tmp_out, Path(command_dir.name), cancel_event=cancel_event))
-            res = run_encoder(argv)
+            res = encode(argv)
             events.append(("backend", "decode=cpu projection=cpu-v360 encode=libx264"))
         if res.cancelled:
             events.append(("cancelled", f"duration={res.duration_s:.2f}s"))
@@ -670,7 +789,9 @@ def render_static(
             return _fail(ArtifactProcessError(f"ffmpeg timed out after {config.timeout_s}s"))
         if res.returncode != 0 or tail:
             return _fail_hot(ArtifactProcessError(f"ffmpeg exited rc={res.returncode}: {tail}"))
-        if not tmp_out.exists():
+        encoded_path = private_output.path if private_output else tmp_out
+        published = private_output or staged
+        if not encoded_path.exists():
             return _fail_hot(ArtifactProcessError("ffmpeg exited 0 but no artifact was produced"))
         events.append(("process-exit", f"rc=0 duration={res.duration_s:.2f}s"))
 
@@ -682,7 +803,7 @@ def render_static(
         # 5. probe-validate BEFORE any commit
         header_error = None
         try:
-            _validate(tmp_out)
+            _validate(encoded_path)
         except ProbeCancelledError as exc:
             return _fail(ExportError(f"cancelled during output validation: {exc}"), "cancelled")
         except ArtifactTimingError as exc:
@@ -701,7 +822,7 @@ def render_static(
             events.append(("validated", "probe contract ok"))
 
         try:
-            decoded = _decode_to_eof(tmp_out)
+            decoded = _decode_to_eof(encoded_path)
         except ArtifactValidationError as exc:
             return _fail_hot(exc)
         if decoded.cancelled:
@@ -728,7 +849,7 @@ def render_static(
         # 7. Commit the validated file without replacing another job's output.
         try:
             reserved.update(check_destination())
-            final = _commit_checked(staged, tmp_out, out_path, reserved, folder=folder,
+            final = _commit_checked(staged, tmp_out, out_path, reserved, folder=folder, private=private_output,
                                     unique=on_exists == "unique", cancel_event=cancel_event)
         except (OutputExistsError, ExportError) as exc:
             if cached_payload is not None:
@@ -748,13 +869,13 @@ def render_static(
             def check_copy():
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("cancelled preview cache copy")
-                if (not folder.unchanged() or not staged.unchanged(tmp_out)
-                        or not staged.unchanged(final)):
+                if (not folder.unchanged() or not staged.unchanged(tmp_out, exclusive=private_output is not None)
+                        or not published.unchanged(final)):
                     raise InterruptedError("output changed during preview cache copy")
 
             def copy_preview(target):
                 check_copy()
-                return copy_file_checked(tmp_out, target, check_copy)
+                return copy_file_checked(encoded_path, target, check_copy)
 
             try:
                 cache.put_atomic(
@@ -772,9 +893,13 @@ def render_static(
         return _fail(exc)
     finally:
         try:
-            if folder.unchanged() and staged.unchanged(tmp_out):
+            # Before publication a new link or a POSIX metadata change
+            # can also mean another writer took over the temporary file.
+            exclusive = final is None or private_output is not None
+            if folder.unchanged() and staged.unchanged(tmp_out, exclusive=exclusive):
                 _remove_temp_artifact(tmp_out)
         finally:
+            private_handles.close()
             staged.close()
         if (command_dir is not None and camera_folder is not None
                 and folder.unchanged() and camera_folder.unchanged()):
@@ -784,6 +909,6 @@ def render_static(
                 logging.getLogger(__name__).warning("Could not remove camera directory %s: %s", command_dir.name, exc)
     if not folder.unchanged():
         return _fail(OutputExistsError(f"视频已提交，但输出目录已变动。请在原目录查找  {final.name}"))
-    if not staged.unchanged(final):
+    if not published.unchanged(final):
         return _fail(OutputExistsError(f"已提交的视频已变动，请检查原位置  {final}"))
     return RenderResult(job_id=job_id, status="succeeded", artifact=final, cache_key=cache_key, events=tuple(events))
