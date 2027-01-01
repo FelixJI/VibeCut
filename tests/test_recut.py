@@ -330,3 +330,60 @@ def test_precise_manual_cuts_on_either_side_of_half_a_tick(tools, tmp_path):
     result = render_sequence(edited, {sid: source}, tools, out, cfg)
     assert result.status == "succeeded", result.error
     assert list(center_pixels(tools, out)) == pytest.approx(levels[1:30] + levels[2:31], abs=10)
+
+
+@requires_ffmpeg
+def test_directed_pan_keeps_automatic_frames_audio_and_confirmation(tools, tmp_path, monkeypatch, capsys):
+    from conftest import decode_gray_frames
+    from vibecut.core.geometry import direction_to_equirect_px
+
+    monkeypatch.setenv("VIBECUT_FFMPEG", str(tools.ffmpeg))
+    monkeypatch.setenv("VIBECUT_FFPROBE", str(tools.ffprobe))
+    # A bright subject crosses the seam. Six background levels distinguish
+    # the actual 30 fps source frames sampled on the 25 fps output clock.
+    w, h = 384, 192
+    frames = []
+    for n in range(60):
+        x, y = direction_to_equirect_px(168 + 24 * n / 60, 0, w, h)
+        frame = bytearray([25 + 24 * (n % 6)]) * (w * h)
+        for j in range(-4, 5):
+            for i in range(-4, 5):
+                frame[(int(y) + j) * w + (int(x) + i) % w] = 235
+        frames.append(bytes(frame))
+
+    raw = _encode_gray_video(tools, tmp_path / "seam.mp4", frames, w, h, F(30), crf=0)
+    tone = make_tone_audio(tools, tmp_path / "tone.m4a", seconds=2, onset_s=.75)
+    src = mux_av(tools, raw, tone, tmp_path / "source.mp4", audio_offset_s=0)
+    source = probe_source(src, tools, declared_projection="equirect")
+    sid = source.source_id
+    camera = CameraPath(CONTRACT_VERSION, ((F(0), CameraView()), (F(2), CameraView())), "derived")
+    bound = BoundCameraPath(sid, "16:9", camera, schema_version=2)
+    plan = SequencePlan((SequenceClip(sid, F(0), F(2), bound),), F(25))
+    job = "d" * 32
+    project = Project.create(tmp_path / "proj", F(25))
+    project.add_source(source)
+    project.sequences[job] = plan
+    project.save()
+    preview = tmp_path / "pan.mp4"
+    keys = ["--keyframe", 1, 0, 168, 0, 80, "--keyframe", 1, 49, -168, 0, 80]
+    assert cli("recut", project.path, job, preview, *keys, "--preview", "--cpu") == 0
+    decoded = decode_gray_frames(tools, preview, 640, 360)
+    assert len(decoded) == 50
+    for i, image in enumerate(decoded):
+        assert image[0] == pytest.approx(25 + 24 * ((i * 30 // 25) % 6), abs=8)
+        assert image[180 * 640 + 320] > 195
+    assert audio_onset_seconds(tools, preview) == pytest.approx(.75, abs=.025)
+
+    reopened = Project.load(project.path)
+    ref = reopened.jobs[-1].job_id
+    assert reopened.sequences[job] == plan
+    edited = reopened.sequences[ref]
+    final = tmp_path / "final.mp4"
+    snapshot = project.path.read_bytes()
+    assert cli("recut", project.path, ref, final, "--cpu") == 2
+    assert "--accept-derived" in capsys.readouterr().err
+    denied = render_sequence(edited, reopened.sources, tools, final)
+    assert denied.status == "failed" and "acceptance" in denied.error
+    assert project.path.read_bytes() == snapshot and not final.exists()
+    assert cli("recut", project.path, ref, final, "--preview", "--cpu") == 0
+    assert "cache-hit:" in capsys.readouterr().out

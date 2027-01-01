@@ -4,6 +4,7 @@ Commands:
   init        create a project directory
   inspect     probe a source and print its MediaSource contract
   add-source  ingest a probed source into a project (fingerprint baseline)
+  relink      list sources or reconnect a relocated copy
   export      run the static fixed-view export and record job events
   autocut     analyze a panorama and create an editable preview
   shots       list versions and inspect their shots
@@ -52,13 +53,15 @@ def _parse_fps(text: str) -> Fraction:
     return fps
 
 
-def _analysis_arguments(parser: argparse.ArgumentParser) -> None:
+def _analysis_arguments(parser: argparse.ArgumentParser, *, autocut: bool = False) -> None:
     parser.add_argument("project", type=Path, help="工程目录或已有的 vibecut.project.json")
     parser.add_argument("input", type=Path, help="标准单目全景原片（SDR）")
     focus = parser.add_argument_group("剪辑重点与原片")
     focus.add_argument("--focus", required=True, help="用中文描述要保留和排除的内容，可包含目标时长")
     focus.add_argument("--projection", choices=["equirect"], default=None,
                        help="确认是等距柱状全景时使用。缺少投影元数据时必填")
+    focus.add_argument("--coverage", choices=("auto", "focus", "thirds", *map(str, range(2, 9))), default="auto",
+                       help="按已选证据覆盖时段。auto 识别明确要求，focus 常规选片，thirds 首中尾，2 到 8 指定不同时刻数")
     focus.add_argument("--person-priority", action="store_true", help="人物优先")
     focus.add_argument("--scenery-priority", action="store_true", help="风景优先")
     focus.add_argument("--target-duration", type=_parse_time, default=None, metavar="SEC",
@@ -67,12 +70,15 @@ def _analysis_arguments(parser: argparse.ArgumentParser) -> None:
     model = parser.add_argument_group("本地视觉模型")
     model.add_argument("--endpoint", default="http://127.0.0.1:1234",
                        help="回环服务地址，默认 http://127.0.0.1:1234")
-    model.add_argument("--model", default=None, help="模型 ID（默认 qwen3.8-27b@q4_k_xl，探测核实）")
+    model.add_argument("--model", help="模型实例 ID，默认仅选择唯一确认已加载的视觉实例" if autocut
+                       else "模型 ID（默认 qwen3.8-27b@q4_k_xl，探测核实）")
     model.add_argument("--allow-jit-load", action="store_true",
                        help="允许首次推理加载未就绪的模型，默认关闭")
 
     budget = parser.add_argument_group("采样与请求预算")
-    budget.add_argument("--samples", type=int, default=12, help="全片均匀采样点数（1..64），默认 12")
+    budget.add_argument("--samples", type=int, default=12, help="全片采样点数上限（1..64），默认 12")
+    budget.add_argument("--at", action="append", metavar="TIME",
+                        help="优先观察原片时刻（秒数或时:分:秒，可重复）。占用已有采样点，不保证入选")
     budget.add_argument("--max-requests", type=int, default=32, help="模型请求总数上限（含重试），默认 32")
     budget.add_argument("--images-per-request", type=int, default=8, help="每次请求的图片上限（1..8），默认 8")
     budget.add_argument("--model-budget", type=float, default=900.0, help="模型探测与推理累计限时，默认 900 秒")
@@ -118,6 +124,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--projection", choices=["equirect"], default=None)
     p_add.add_argument("--make-proxy", action="store_true", help="also build the cached proxy")
 
+    p_relink = sub.add_parser("relink", help="列出原片，或为已改名、换盘的原片重新指定位置",
+                              description="只给工程路径可查看原片编号和位置。重连时还需提供编号和新位置。")
+    p_relink.add_argument("project", type=Path)
+    p_relink.add_argument("source_id", nargs="?", help="原片的完整编号，包含 v1: 前缀")
+    p_relink.add_argument("input", nargs="?", type=Path, help="原片完整副本的位置")
+
+    p_rebuild = sub.add_parser("rebuild-proxy", help="从登记原片重建一份代理，保留旧代理和已有版本")
+    p_rebuild.add_argument("project", type=Path)
+    p_rebuild.add_argument("source_id", help="需要恢复的原片完整编号")
+    p_rebuild.add_argument("--timeout", type=float, default=300, help="代理重建总时限，单位为秒")
+
     p_export = sub.add_parser("export", help="static fixed-view export")
     p_export.add_argument("project", type=Path)
     p_export.add_argument("input", type=Path, help="source file (must be ingested or will be probed on the fly)")
@@ -145,6 +162,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_shots = sub.add_parser("shots", help="查看最近的镜头版本或指定版本逐镜头信息",
                              epilog=f"示例  {command} shots my-project 8d46f21a")
     p_shots.add_argument("project", type=Path)
+    p_shots.add_argument("--keys", type=int, action="append", metavar="SHOT",
+                         help="在指定版本中查看一个镜头的实际首末机位、关键帧和跳切，每次只能指定一次")
     p_shots.add_argument("job", nargs="?", help="完整任务编号或至少 8 位的唯一前缀")
     p_recut = sub.add_parser("recut", help="从已保存的镜头版本重剪或重新输出，无需模型",
                              epilog=f"示例  {command} recut my-project 8d46f21a edit.mp4 "
@@ -155,6 +174,13 @@ def _build_parser() -> argparse.ArgumentParser:
                          help="依次保留的原镜头编号，从 1 开始，默认全部")
     p_recut.add_argument("--trim", type=int, nargs=3, action="append", metavar=("SHOT", "HEAD", "TAIL"),
                          help="从原编号镜头的开头、结尾分别去掉多少个输出帧。不同镜头可重复指定此选项")
+    p_recut.add_argument("--view", nargs=4, action="append", metavar=("SHOT", "YAW", "PITCH", "HFOV"),
+                         help="将原编号镜头整段替换成固定机位，依次为水平角、俯仰角、水平视野，单位为度")
+    p_recut.add_argument("--keyframe", nargs=5, action="append",
+                         metavar=("SHOT", "FRAME", "YAW", "PITCH", "HFOV"),
+                         help="添加或修改原编号镜头的机位，按本次裁剪后的段内帧号从 0 起算，可重复")
+    p_recut.add_argument("--move-keyframe", nargs=3, type=int, action="append", metavar=("SHOT", "FROM", "TO"),
+                         help="把已存手工关键帧移到空帧，两个帧号均从本次裁剪后该段的第 0 帧算起")
     p_assemble = sub.add_parser(
         "assemble", help="从同一工程的多个版本挑镜头，按指定顺序混剪，无需模型",
         description="用 shots 查看版本和各自的镜头编号。请选择画幅和输出帧率相同的版本。",
@@ -172,7 +198,7 @@ def _build_parser() -> argparse.ArgumentParser:
         p_render.add_argument("--unique-suffix", action="store_true", help="重名时在文件名后自动加编号")
         p_render.add_argument("--timeout", type=float, default=600.0)
         p_render.add_argument("--accept-derived", action="store_true",
-                              help="确认自动机位，允许导出成片")
+                              help="确认自动选段或自动机位后输出成片")
     p_track = sub.add_parser("track-subject", help="track one seeded subject on a canonical shot")
     p_track.add_argument("project", type=Path)
     p_track.add_argument("source_id")
@@ -196,13 +222,24 @@ def _build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     preview = p_auto.add_argument_group("平面预览")
-    _analysis_arguments(p_auto)
+    _analysis_arguments(p_auto, autocut=True)
     p_auto.add_argument("output", type=Path, help="新预览 .mp4，旁边同时保存同名 .analysis.json")
     preview.add_argument("--aspect", choices=("16:9", "9:16"), default="16:9", help="预览画幅，默认 16:9")
     preview.add_argument("--source-fps", action="store_true", help="按原片帧率预览，保留既有工程帧率设置")
+    for draft in (preview, p_sequence):
+        draft.add_argument("--portrait-framing", choices=("auto", "center", "wide", "motion"),
+                           help="仅限从分析新建的 9:16。auto 默认保留原构图，空画面尝试取侧景。"
+                                "center 固定原中心，wide 保留横向视野，motion 还可给侧边运动留白")
     preview.add_argument("--cpu", action="store_true", help="只用 CPU 预览")
     preview.add_argument("--render-timeout", type=float, default=600.0, help="预览渲染限时，默认 600 秒")
     p_auto.set_defaults(preview=True, accept_derived=False, unique_suffix=False, json=False)
+    check = sub.add_parser("check-model", help="只查询本机模型清单，无需视频或工程")
+    check.add_argument("--endpoint", default="http://127.0.0.1:1234", help="本机回环地址")
+    check.add_argument("--model", help="明确选择的模型 ID，默认仅接受唯一确认已加载的视觉模型")
+    check.add_argument("--allow-jit-load", action="store_true", help="模拟试剪时允许按需加载，本命令不加载")
+    check.add_argument("--timeout", type=float, default=10, help="全部查询限时，默认 10 秒")
+    check.add_argument("--json", action="store_true", help="输出清单检查结果")
+
     p_cast = sub.add_parser("cast-candidates", help="experiment: infer recurring subjects from local perspective images")
     p_cast.add_argument("manifest", type=Path, help="verified image and window manifest")
     p_cast.add_argument("output", type=Path, help="new candidate evidence JSON")
@@ -310,10 +347,43 @@ def _summarize(payload: dict) -> str:
     )
 
 
+def _proxy_help(source_id):
+    print("请先确认原片和磁盘可用。若代理缺失、损坏或画面有误，可运行 "
+          f"rebuild-proxy PROJECT {source_id}，请把 PROJECT 换成工程路径。", file=sys.stderr)
+
+
+def _cmd_rebuild_proxy(args):
+    from subprocess import TimeoutExpired
+
+    from vibecut.analysis.errors import AnalysisError
+    from vibecut.core.cache import CacheError
+    from vibecut.core.proc import ProcessError
+    from vibecut.media.probe import ArtifactValidationError, ProbeError
+    from vibecut.media.recovery import rebuild_proxy
+    from vibecut.render.static import ExportError
+
+    tools = _resolve_tools()
+    if tools is None:
+        return EXIT_TOOLS
+    project = _load_project(args.project)
+    with _RenderInterrupt() as cancel:
+        try:
+            asset = rebuild_proxy(project, args.source_id, tools, timeout_s=args.timeout, cancel_event=cancel,
+                                  warn=lambda message: print(message, file=sys.stderr))
+        except (AnalysisError, ArtifactValidationError, CacheError, ExportError, ProbeError,
+                ProcessError, TimeoutExpired) as exc:
+            print(f"代理重建失败  {exc}", file=sys.stderr)
+            return EXIT_RENDER
+    print(f"已重建代理  {asset.source_id}  {asset.path}")
+    print("首次分析会重新观察这份原片。旧分析和镜头版本仍可查看。")
+    return EXIT_OK
+
+
 def _cmd_add_source(args: argparse.Namespace) -> int:
-    from vibecut.core.cache import Cache
+    from vibecut.core.cache import CacheError
     from vibecut.media.probe import ArtifactValidationError, ProbeError
     from vibecut.media.proxy import ensure_proxy
+    from vibecut.media.recovery import proxy_inputs
     from vibecut.render.static import ExportError, SourceChangedError
 
     tools = _resolve_tools()
@@ -325,17 +395,20 @@ def _cmd_add_source(args: argparse.Namespace) -> int:
         source, code = _probe_or_exit(args.input, tools, args.projection)
         if source is None:
             return code
+        registered = source.source_id in project.sources
         project.add_source(source)
         source = project.sources[source.source_id]
         if args.make_proxy:
-            cache = Cache(project.path.parent / ".vibecut-cache")
+            cache, proxy = proxy_inputs(project, source.source_id)
             try:
-                asset = ensure_proxy(source, tools, cache)
+                asset = ensure_proxy(source, tools, cache, registered=proxy)
             except SourceChangedError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return EXIT_CONFLICT
-            except (ExportError, ArtifactValidationError, ProbeError, OSError) as exc:
+            except (CacheError, ExportError, ArtifactValidationError, ProbeError, OSError) as exc:
                 print(f"proxy failed: {exc}", file=sys.stderr)
+                if registered:
+                    _proxy_help(source.source_id)
                 return EXIT_RENDER
             project.assets = [a for a in project.assets if (a.source_id, a.kind) != (source.source_id, "proxy")] + [asset]
         revision = project.save()
@@ -503,23 +576,36 @@ def _cmd_export(args: argparse.Namespace) -> int:
         return _export_locked(args, project, tools)
 
 
-def _project_assets(project):
-    from dataclasses import replace
+def _cmd_relink(args):
+    from vibecut.media.probe import ProbeCancelledError
+    from vibecut.media.relink import relink_source, source_file_present
 
-    for asset in project.assets:
-        saved = Path(asset.path)
-        # Older cache hits recorded e.g. trip/.vibecut-cache/name.bin.
-        # Keep that exact generation in this project's cache. Never search
-        # the caller's directory or rewrite a legacy record on unrelated saves.
-        if asset.kind == "proxy" and not saved.is_absolute() and saved.parent.name == ".vibecut-cache":
-            path = project.path.absolute().parent / ".vibecut-cache" / saved.name
-            asset = replace(asset, path=str(path))
-        yield asset
+    project = _load_project(args.project)
+    if args.source_id is None:
+        if not project.sources:
+            print("工程还没有登记原片")
+            return EXIT_OK
+        for source in project.sources.values():
+            state = "文件在位" if source_file_present(source.path) else "文件缺失"
+            print(f"{source.source_id}  {state}  {source.path!r}")
+        print("原片已移动时，请用 relink PROJECT 原片编号 新位置 重新关联。")
+        return EXIT_OK
+    if args.input is None:
+        raise ValueError("请在原片编号后提供新位置，或只给工程路径查看原片清单")
+    with _RenderInterrupt() as cancel:
+        try:
+            changed = relink_source(project, args.source_id, args.input, cancel_event=cancel)
+        except ProbeCancelledError:
+            print("已取消原片重连，原记录保留", file=sys.stderr)
+            return EXIT_RENDER
+    status = "已重新关联" if changed else "原片位置未变"
+    print(f"{status}  {args.source_id}  工程修订 {project.revision}  {project.sources[args.source_id].path}")
+    return EXIT_OK
 
 
 def _project_media_paths(project) -> tuple[Path, ...]:
     # An unplugged drive must not make a registered path available for reuse.
-    return tuple(Path(item.path) for item in (*project.sources.values(), *_project_assets(project)))
+    return tuple(Path(item.path) for item in (*project.sources.values(), *project.media_assets()))
 
 
 def _export_locked(args, project, tools) -> int:
@@ -575,9 +661,33 @@ def _sequence_seconds(value: Fraction) -> str:
         raise ValueError("镜头时长超出显示范围，请检查工程中的时间和帧率") from exc
 
 
+def _show_camera_keys(clip, fps):
+    keys = {t for t, _ in clip.explicit_keys if clip.cut_in_rel <= t < clip.cut_out_rel}
+    last = clip.cut_out_rel - 1 / fps
+    for t in sorted(keys | {clip.cut_in_rel, last}):
+        local = (t - clip.cut_in_rel) * fps
+        view = clip.path.evaluate(t)
+        label = "跳切" if t in clip.path.cuts else "关键帧" if t in keys else "实际机位"
+        if local.denominator != 1:
+            label += "（帧间）"
+        yaw = _display_yaw(view.yaw_deg)
+        print(f"    帧 {local}  {label}  yaw {yaw:.12g}° pitch {view.pitch_deg:.12g}° "
+              f"roll {view.roll_deg:.12g}° hFOV {view.h_fov_deg:.12g}°")
+
+
+def _display_yaw(yaw):
+    return yaw if -180 <= yaw <= 180 else (yaw + 180) % 360 - 180
+
+
 def _cmd_shots(args):
     from vibecut.editing import resolve_sequence
+    from vibecut.media.relink import source_file_present
 
+    if args.keys and len(args.keys) > 1:
+        raise ValueError("--keys 只能指定一次，请每次查看一个镜头")
+    key_shot = args.keys[0] if args.keys else None
+    if key_shot is not None and args.job is None:
+        raise ValueError("查看机位时请先指定 shots 列出的版本编号")
     project = _load_project(args.project)
     # Job events are chronological, but the project stores sequences by
     # sorted ID. A saved version can outlive its last event.
@@ -589,6 +699,8 @@ def _cmd_shots(args):
         versions = sorted(project.sequences.items(), key=lambda item: recent.get(item[0], -1), reverse=True)
     else:
         versions = [resolve_sequence(project.sequences, args.job)]
+        if key_shot is not None and not 1 <= key_shot <= len(versions[0][1].clips):
+            raise ValueError(f"镜头编号须为 1 到 {len(versions[0][1].clips)} 的整数")
 
     for job_id, plan in versions:
         event = project.jobs[recent[job_id]] if job_id in recent else None
@@ -605,15 +717,21 @@ def _cmd_shots(args):
         for number, clip in enumerate(plan.clips, 1):
             stop = start + int(clip.duration_rel * plan.project_fps)
             camera = clip.path.evaluate(clip.cut_in_rel)
-            origin = "自动" if clip.path.camera.provenance == "derived" else "手动"
+            origin = "自动" if clip.path.camera.provenance == "derived" else "手动机位已锁定"
+            if clip.redirected_auto:
+                origin = "自动选段，手动机位已锁定"
             source = project.sources.get(clip.source_id)
             name = f"{Path(source.path).name!r} " if source else ""
+            if source and not source_file_present(source.path):
+                print(f"  原片缺失  {source.path!r}，可用 relink PROJECT {source.source_id} NEW_FILE")
             print(f"  {number}  输出帧 [{start}, {stop})  共 {stop - start} 帧  "
                   f"{_sequence_seconds(start / plan.project_fps)}–{_sequence_seconds(stop / plan.project_fps)}  "
                   f"原片 {name}{clip.source_id!r} "
                   f"[{clip.cut_in_rel}, {clip.cut_out_rel}) 秒  {origin}  "
-                  f"起始 yaw {camera.yaw_deg:g}° pitch {camera.pitch_deg:g}° "
+                  f"起始 yaw {_display_yaw(camera.yaw_deg):g}° pitch {camera.pitch_deg:g}° "
                   f"roll {camera.roll_deg:g}° hFOV {camera.h_fov_deg:g}°")
+            if key_shot == number:
+                _show_camera_keys(clip, plan.project_fps)
             start = stop
     return EXIT_OK
 
@@ -635,7 +753,8 @@ def _sequence_input(args, project):
             heading = f"混剪计划  {audio}  {len(edited.clips)} 段  "
         else:
             _, original = resolve_sequence(project.sequences, args.job)
-            edited = recut_sequence(original, keep=args.keep, trims=args.trim)
+            edited = recut_sequence(original, keep=args.keep, trims=args.trim, views=args.view,
+                                    keyframes=args.keyframe, move_keys=args.move_keyframe)
             heading = (f"重剪计划  {len(original.clips)} 段 → {len(edited.clips)} 段  "
                        f"{_sequence_seconds(original.duration_rel)} → ")
         summary = (
@@ -665,11 +784,13 @@ def _sequence_input(args, project):
 
 def _analysis_sequence(args, project, data):
     from vibecut.analysis.draft import sequence_from_analysis
+    from vibecut.media.relink import source_file_present
 
     plan = sequence_from_analysis(data, project.sources, project.fps, args.aspect or "16:9",
                                   use_source_fps=args.source_fps)
-    if not Path(project.sources[plan.clips[0].source_id].path).is_file():
-        raise ValueError("分析所用的原片不存在，请恢复已登记的素材")
+    if not source_file_present(project.sources[plan.clips[0].source_id].path):
+        raise ValueError(f"分析所用的原片不存在，请恢复已登记的素材，或使用 "
+                         f"relink PROJECT {plan.clips[0].source_id} NEW_FILE")
     target = Fraction(data["plan"]["target_duration_s"])
     print(f"分析 {data['status']}，选片 {data['plan_status']}，{len(plan.clips)} 段，{plan.aspect}，{plan.project_fps} fps，"
           f"实际 {float(plan.duration_rel):.3f}s，目标 {float(target):.3f}s，"
@@ -688,21 +809,43 @@ def _cmd_sequence(args):
         return _render_plan_locked(args, project, tools, plan)
 
 
+def _report_portrait(plan, reasons):
+    advice = {
+        "center": "沿用原视角中心",
+        "wide": "保留横向视野，边缘可能变形",
+        "side": "原竖版取景没有可见细节，移向单一侧边区域",
+        "motion": "为持续的侧边运动留出空间，运动也可能来自背景",
+        "unchanged": "缺少可靠的改向依据，保留原构图",
+        "limit": "镜头长度超出检测范围，保留原构图",
+        "locked": "沿用既有机位",
+    }
+    print("竖版构图  每段使用固定机位，请预览检查主体是否入镜。")
+    for index, (clip, reason) in enumerate(zip(plan.clips, reasons, strict=True), 1):
+        view = clip.path.evaluate(clip.cut_in_rel)
+        print(f"  第 {index} 段  {advice[reason]}  水平方向 {view.yaw_deg:.1f}°  "
+              f"俯仰 {view.pitch_deg:.1f}°  水平视野 {view.h_fov_deg:.1f}°")
+    if any(reason != "center" for reason in reasons):
+        print("可在竖版离线预览命令中使用 --portrait-framing center 恢复原中心构图。", flush=True)
+
+
 def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
     import vibecut.core.jobs as jobs
     from vibecut.core.cache import Cache
+    from vibecut.media.relink import source_file_present
     from vibecut.render.dynamic import render_sequence
-    from vibecut.render.static import StaticRenderConfig
+    from vibecut.render.static import PortraitRequest, StaticRenderConfig
 
     if not (args.preview or args.accept_derived) and any(
-        clip.path.camera.provenance == "derived" for clip in plan.clips
+        clip.selected_automatically for clip in plan.clips
     ):
-        raise ValueError("包含自动机位，请用 --preview 预览。确认后加 --accept-derived 输出成片")
+        raise ValueError("包含自动选段或自动机位，请用 --preview 预览。确认后加 --accept-derived 输出成片")
     plan.validate_sources(project.sources)
     job_id = jobs.new_job_id()
 
-    def register():
-        project.sequences[job_id] = plan
+    def register(actual=plan, reasons=()):
+        if reasons:
+            _report_portrait(actual, reasons)
+        project.sequences[job_id] = actual
         project.save()
         for status in ("queued", "running"):
             project.add_job_event(jobs.make_event(job_id, project.revision, status))
@@ -710,7 +853,11 @@ def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
     # Check the media before saving a new draft or revision. Reuse the
     # renderer's source check without another full read of the panorama.
     with _RenderInterrupt() as cancel_event:
-        defer_registration = args.command != "render-sequence" or args.from_analysis
+        new_draft = args.command == "autocut" or getattr(args, "from_analysis", False)
+        defer_registration = new_draft or args.command in ("recut", "assemble")
+        portrait = None
+        if new_draft and plan.aspect == "9:16":
+            portrait = PortraitRequest(args.portrait_framing or "auto", register)
         if not defer_registration:
             register()
         width, height = (640, 360) if args.preview else (1920, 1080)
@@ -724,20 +871,34 @@ def _render_plan_locked(args, project, tools, plan, *, output_folder=None):
                                  protected_paths=_project_media_paths(project), output_folder=output_folder,
                                  cache=Cache(project.path.parent / ".vibecut-cache"), job_id=job_id,
                                  cancel_event=cancel_event,
-                                 accept_derived=args.accept_derived, on_ready=register if defer_registration else None)
+                                 accept_derived=args.accept_derived, portrait=portrait,
+                                 on_ready=register if defer_registration and not portrait else None)
         if job_id not in project.sequences:
             _report_render_events(result)
+            if result.status == "failed":
+                for source_id in dict.fromkeys(c.source_id for c in plan.clips):
+                    if not source_file_present(project.sources[source_id].path):
+                        print(f"原片缺失，请恢复原文件或使用 relink PROJECT {source_id} NEW_FILE", file=sys.stderr)
             return _render_failure(result)
         code = _record_result(project, result, job_id, show_events=True)
     if code == EXIT_OK and args.command == "assemble":
         print(f"混剪版本  {job_id}")
-    if code == EXIT_OK and args.command == "autocut":
-        print(f"预览版本  {job_id}")
+    if code == EXIT_OK and args.preview and (args.command == "autocut" or portrait is not None):
         project_arg = _example_path(project.path, "PROJECT")
         command = _cli_command()
-        print(f"查看镜头  {command} shots {project_arg} {job_id}")
-        print(f"重剪预览  {command} recut {project_arg} {job_id} {_preview_target(args)}")
-        print("请先看过预览，确认自动机位后再将 --preview 换成 --accept-derived 导出成片。")
+        print(f"预览版本  {job_id}")
+        if args.command == "autocut":
+            print(f"查看镜头  {command} shots {project_arg} {job_id}")
+            print(f"重剪预览  {command} recut {project_arg} {job_id} {_preview_target(args)}")
+        if portrait is not None:
+            cpu = " --cpu" if args.cpu else ""
+            if project_arg == "PROJECT":
+                print("请把 PROJECT 换成实际工程路径。")
+            print("检查整段预览后，把 FINAL.mp4 换成成片路径。")
+            print(f"确认此版机位后导出  {command} recut {project_arg} {job_id} "
+                  f"FINAL.mp4 --accept-derived --unique-suffix{cpu}")
+        else:
+            print("请先看过预览，确认自动机位后再将 --preview 换成 --accept-derived 导出成片。")
     return code
 
 
@@ -968,16 +1129,13 @@ def _autocut_project(args):
     return project, draft, new_project, folder, check_output
 
 
-def _register_autocut_source(project, source, new_project, output_dir):
+def _stage_autocut_source(project, source, new_project):
     if new_project:
         project.fps = source.video.fps
     previous = project.sources.get(source.source_id)
     project.add_source(source)
-    output_dir.mkdir(parents=True, exist_ok=True)
     registered = project.sources[source.source_id]
-    if registered != previous:
-        project.save()
-    return registered
+    return registered, registered != previous
 
 
 def _can_print(text):
@@ -1011,22 +1169,283 @@ def _preview_analysis_locked(args, project, tools, payload, draft, folder):
         tip = "示例中的 PROJECT、ANALYSIS.json 和 PREVIEW.mp4 是占位符，请换成实际路径。"
         print(tip if _can_print(tip) else "Replace PROJECT, ANALYSIS.json and PREVIEW.mp4 with the actual paths.")
     fps = " --source-fps" if args.source_fps else ""
+    framing = f" --portrait-framing {args.portrait_framing}" if args.portrait_framing else ""
     print("以下示例在预览目录生成新文件，重名时自动编号。")
     print(f"离线重试或换画幅  {_cli_command()} render-sequence {project_arg} {draft_arg} "
-          f"{target} --from-analysis --aspect {args.aspect}{fps}", flush=True)
+          f"{target} --from-analysis --aspect {args.aspect}{fps}{framing}", flush=True)
+    if framing:
+        print("改为横版时请同时去掉 --portrait-framing 及其参数。")
     print(f"制作平面预览  {args.output}", flush=True)
     return _render_plan_locked(args, project, tools, plan, output_folder=folder)
 
 
-def _cmd_analyze(args: argparse.Namespace) -> int:
+def _check_local_model(args):
+    from vibecut.analysis.errors import AnalysisError
+    from vibecut.analysis.service import AnalysisConfig, model_report
+
+    if args.model is not None and not args.model.strip():
+        raise ValueError("--model 不能为空，请填写模型 ID 或省略此参数")
+    config = AnalysisConfig(endpoint=args.endpoint, model_id=args.model, model_timeout_s=args.timeout,
+                            total_model_budget_s=args.timeout, allow_jit_load=args.allow_jit_load)
+    try:
+        report = model_report(config)
+    except AnalysisError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_USAGE
+
+    if args.json:
+        print(_stdout_json(report))
+    elif report["ok"]:
+        info = report["model"]
+        state = "已加载" if info["state"] == "loaded" else ("未加载，试剪时才按需加载" if info.get("jit_load") else "加载状态未知")
+        vision = "清单声明支持图像" if info["vision"] else "图像能力未知"
+        print(f"选中 {info['id']!r}  {state}  {vision}")
+        print("仅核对模型清单，本次未加载或推理。试剪时会重新查询。")
+    else:
+        print(f"清单检查未通过 [{report['code']}] {report['message']}", file=sys.stderr)
+        for row in report["models"]:
+            state = {"loaded": "已加载", "not-loaded": "未加载", None: "加载状态未知"}.get(row["state"], "未就绪")
+            vision = {True: "支持图像", False: "不支持图像", None: "图像能力未知"}[row["vision"]]
+            name = row["id"]
+            option = repr(name)
+            if (row["vision"] is not False and row["state"] in ("loaded", None)
+                    and _can_print(name) and not any(s in name for s in "'‘’‚‛")):
+                option = f"--model='{name}'"
+            print(f"  {option}  {state}  {vision}", file=sys.stderr)
+    return EXIT_OK if report["ok"] else EXIT_RENDER
+
+
+def _pipe_write_size(fd):
+    """Keep each nonblocking request within a single pipe buffer."""
+    import os
+
+    if os.name != "nt":
+        import select
+        return select.PIPE_BUF
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    info = ctypes.WinDLL("kernel32", use_last_error=True).GetNamedPipeInfo
+    info.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.DWORD),) * 4
+    info.restype = wintypes.BOOL
+    flags, outgoing, incoming = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+    if not info(msvcrt.get_osfhandle(fd), ctypes.byref(flags), ctypes.byref(outgoing),
+                ctypes.byref(incoming), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    # PIPE_SERVER_END writes outbound, the client end writes inbound.
+    return outgoing.value if flags.value & 1 else incoming.value
+
+
+def _pipe_parts(text, encoding, limit):
+    # A pending short read can consume just the prefix of an oversized
+    # Windows write. Split at character boundaries before submitting it.
+    data = text.encode(encoding, errors="backslashreplace")
+    if len(data) <= limit:
+        yield data
+    elif len(text) < 2:
+        raise ValueError("pipe too small for one character")
+    else:
+        middle = len(text) // 2
+        yield from _pipe_parts(text[:middle], encoding, limit)
+        yield from _pipe_parts(text[middle:], encoding, limit)
+
+
+class _AnalysisProgress:
+    _stages = {
+        "asset": "准备全景代理",
+        "features": "分析画面变化",
+        "probe": "确认本地模型",
+        "observe": "读取画面并等待模型",
+        "stored": "观察已保存",
+        "reused": "已复用观察",
+        "observed": "已核实的观察进度",
+        "select-request": "等待模型选片",
+        "select": "核对可选镜头",
+        "selection-stopped": "选片已中止",
+        "selection-hit": "已复用选片缓存",
+        "selection-stored": "已保存选片缓存",
+        "validating": "核对原片与分析结果",
+    }
+
+    def __init__(self):
+        import time
+        self.stream = sys.stderr
+        self.pipe = None
+        self.restore_blocking = False
+        self.merged = False
+        self.started = time.monotonic()
+        self.disabled = False
+        self.total = self.completed = self.hits = 0
+        self.last = None
+        self.last_saved = 0
+        self.pipe_bytes = 0
+        self.last_report = self.started
+        self.waiting = False
+
+    def __enter__(self):
+        import os
+        import stat
+
+        if self.stream is None:
+            return None
+        if self.stream is sys.__stderr__:
+            try:
+                fd = self.stream.fileno()
+                if stat.S_ISFIFO(os.fstat(fd).st_mode):
+                    self.pipe = fd
+                    self.write_size = _pipe_write_size(fd)
+                    if os.get_blocking(fd):
+                        # A 2>&1 redirection shares the blocking flag. Check
+                        # the actual transition: distinct Windows pipes can
+                        # have identical stat fields.
+                        try:
+                            watch = stat.S_ISFIFO(os.fstat(1).st_mode) and os.get_blocking(1)
+                        except OSError:
+                            watch = False
+                        os.set_blocking(fd, False)
+                        self.restore_blocking = True
+                        if watch and not os.get_blocking(1):
+                            os.set_blocking(fd, True)
+                            self.restore_blocking = False
+                            self.merged = True
+            except (OSError, ValueError):
+                # If an already busy pipe refused the mode change, skip
+                # optional console output rather than trying a blocking write.
+                self.disabled = True
+        return self
+
+    def __exit__(self, *exc):
+        import os
+
+        if self.restore_blocking:
+            try:
+                os.set_blocking(self.pipe, True)
+            except OSError:
+                pass  # The caller may have closed the pipe.
+
+    def write(self, text):
+        """Also carry terminal diagnostics while this CLI's stderr is a pipe."""
+        import os
+
+        if not self.disabled:
+            try:
+                self._write_pipe(text.replace("\n", os.linesep))
+            except (OSError, ValueError):
+                self.disabled = True
+        return len(text)
+
+    def flush(self):
+        pass  # Direct writes are unbuffered.
+
+    def _write_pipe(self, text):
+        import os
+
+        if self.merged:
+            # Only the optional progress write may be lossy. Leave the
+            # ordinary stdout stream blocking before returning to the CLI.
+            try:
+                os.set_blocking(self.pipe, False)
+            except OSError:
+                return  # Windows can refuse a switch with unread writes.
+        try:
+            retries = 8
+            for data in _pipe_parts(text, self.stream.encoding or "utf-8", self.write_size):
+                if os.name == "nt":
+                    # os.write can retry a shortened byte prefix. Submit a
+                    # complete piece and give an active reader a bounded turn.
+                    import _winapi
+                    import msvcrt
+                    import time
+                    while True:
+                        written, _ = _winapi.WriteFile(msvcrt.get_osfhandle(self.pipe), data)
+                        if written or not retries:
+                            break
+                        retries -= 1
+                        time.sleep(0.001)
+                else:
+                    written = os.write(self.pipe, data)
+                if written != len(data):
+                    self.disabled = True
+                    return
+        finally:
+            if self.merged:
+                os.set_blocking(self.pipe, True)
+
+    def __call__(self, stage, *, requests, **data):
+        import time
+        if self.disabled:
+            return
+        message = self._stages[stage]
+        now = time.monotonic()
+        if stage == "features":
+            self.total = data["batches"]
+            message += f'  计划 {data["planned"]} 个时刻，实际 {data["samples"]} 个，{self.total} 批'
+            if "limit" in data:
+                message += f'  推理上限 {data["limit"]} 次，模型总预算 {data["budget"]:g} 秒，单次上限 {data["timeout"]:g} 秒'
+        if stage in ("stored", "reused", "observe", "observed"):
+            self.completed, self.hits = data["completed"], data["hits"]
+            current = self.completed, self.hits, requests
+            if stage == "observed":
+                if data["limited"]:
+                    message = "观察预算已用完，" + ("仍可使用已核实的批次" if self.completed else "没有可用的观察")
+                elif current == self.last:
+                    return
+            elif stage == "reused" and self.completed != self.total:
+                return
+            elif stage == "observe":
+                if self.waiting:
+                    return
+                self.waiting = True
+            elif stage == "stored" and self.completed != self.total:
+                if self.pipe is not None:
+                    # Spread the redirected updates over the whole clip.
+                    if self.last_saved and self.completed - self.last_saved < (self.total + 11) // 12:
+                        return
+                elif (self.last_saved and self.completed - self.last_saved < max(1, self.total // 24)
+                      and now - self.last_report < 10):
+                    return
+                self.last_saved = self.completed
+            self.last_report = now
+            self.last = current
+        if stage not in ("asset", "features", "probe"):
+            message += f"  观察 {self.completed}/{self.total} 批，复用 {self.hits}，推理 {requests} 次"
+        self._emit(message, intermediate=stage == "stored" and self.completed < self.total)
+
+    def _emit(self, message, *, intermediate):
+        import os
+        import time
+
+        try:
+            line = f"[{time.monotonic() - self.started:.1f}s] {message}"
+            # A failed write through the buffered wrapper can make interpreter
+            # shutdown return 120 even when the BrokenPipeError was handled.
+            # Never take ownership of the caller's stream.
+            if self.pipe is not None:
+                data = (line + os.linesep).encode(self.stream.encoding or "utf-8", errors="backslashreplace")
+                # Keep room for the final count and diagnostics in a typical
+                # 4 KiB pipe. Nonblocking writes also cover smaller or busy pipes.
+                if self.pipe_bytes + len(data) > (2048 if intermediate else 3072):
+                    return
+                self._write_pipe(line + os.linesep)
+                self.pipe_bytes += len(data)
+            else:
+                print(line, file=self.stream, flush=True)
+        except (OSError, ValueError):
+            self.disabled = True
+
+
+def _cmd_analyze(args: argparse.Namespace, progress) -> int:
     import threading
 
     from vibecut.analysis import AnalysisConfig, parse_focus
     from vibecut.analysis.errors import AnalysisError
     from vibecut.analysis.focus import FocusError
-    from vibecut.analysis.service import DEFAULT_MODEL, analyze
+    from vibecut.analysis.sampling import parse_sample_time
+    from vibecut.analysis.service import DEFAULT_MODEL, analyze, prepare_model
     from vibecut.analysis.transport import validate_endpoint
-    from vibecut.core.cache import Cache
+    from vibecut.media.recovery import proxy_inputs
 
     if args.model is not None and not args.model.strip():
         raise ValueError("--model 不能为空，请填写模型 ID 或省略此参数")
@@ -1042,10 +1461,11 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         print(f"error: --focus: {exc}", file=sys.stderr)
         return EXIT_USAGE
     config = AnalysisConfig(
-        endpoint=args.endpoint, model_id=args.model if args.model is not None else DEFAULT_MODEL,
+        endpoint=args.endpoint, model_id=args.model if args.model is not None or args.command == "autocut" else DEFAULT_MODEL,
         samples=args.samples, max_model_requests=args.max_requests, model_timeout_s=args.timeout,
         max_images_per_request=args.images_per_request, total_model_budget_s=args.model_budget,
         allow_jit_load=args.allow_jit_load,
+        marked_times=tuple(parse_sample_time(t) for t in args.at or ()),
     )
 
     tools = _resolve_tools()
@@ -1071,24 +1491,45 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         source, code = _probe_or_exit(args.input, tools, args.projection)
         if source is None:
             return code
+        if config.marked_times:
+            config.sampling_for(source)  # Check frame boundaries and capacity before registering the source.
+        prepared = None
+        cancel_event = threading.Event()
         if autocut:
             project.check_revision()
             check_output(before_analysis=True)
-            source = _register_autocut_source(project, source, new_project, args.output.parent)
+            source, changed = _stage_autocut_source(project, source, new_project)
+            print("确认本机视觉模型", flush=True)
+            from contextlib import closing
+            from vibecut.analysis.edge_inputs import EdgeInputs
+            try:
+                with closing(EdgeInputs()) as inputs:
+                    inputs.rewind(args.input)
+                    prepared = prepare_model(config, cancel_event=cancel_event)
+                    inputs.verify()
+            except AnalysisError as exc:
+                if exc.stage == "source":
+                    print("检查模型期间原片有变化，请核对原片再试", file=sys.stderr)
+                    return EXIT_CONFLICT
+                print(f"试剪前检查失败 [{exc.code}] {exc}。请核对 --endpoint 和 --model，原名可重试。", file=sys.stderr)
+                return EXIT_RENDER
+            project.check_revision()
+            check_output(before_analysis=True)
+            print(f"将请求模型 {prepared.info['id']!r}", flush=True)
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            if changed:
+                project.save()
             check_output(before_analysis=True)
             print(f"工程  {project.path}  分析重点与候选镜头", flush=True)
         else:
             project.check_source_content(source)
-        asset = next((a for a in _project_assets(project)
-                      if a.source_id == source.source_id and a.kind == "proxy"), None)
+        cache, asset = proxy_inputs(project, source.source_id)
 
-        cache = Cache(Path(project.path).parent / ".vibecut-cache")
-
-        cancel_event = threading.Event()
         try:
             clock = source.video.fps if autocut and args.source_fps else project.fps
             result = analyze(source, asset, tools, cache, config, focus, cancel_event=cancel_event,
-                             project_fps=clock)
+                             project_fps=clock, coverage=args.coverage, prepared=prepared,
+                             on_progress=progress)
         except KeyboardInterrupt:
             cancel_event.set()
             print("cancelled", file=sys.stderr)
@@ -1103,12 +1544,22 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
 
         if autocut:
             check_output()
-            print(f"分析状态  {result.status}  记录  {out}", flush=True)
+            status = result.status
+            if status == "succeeded" and result.plan_status == "empty":
+                status = "没有可预览的选片"
+            print(f"分析状态  {status}  记录  {out}", flush=True)
         if args.json:
             print(_stdout_json(payload, indent=1))
         else:
             _print_analysis_summary(result)
         code = _analysis_exit_code(result)
+        if (result.status == "failed" and source.source_id in project.sources
+                and any(d.get("code") == "asset-decode" or (
+                    "effective_samples" not in result.metering.budget
+                    and d.get("stage") in ("asset-geometry", "extraction", "io")
+                    and d.get("code") not in ("timeout", "cancelled", "incomplete")
+                ) for d in result.diagnostics)):
+            _proxy_help(source.source_id)
         if not autocut:
             return code
         if code != EXIT_OK:
@@ -1137,13 +1588,14 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
 
     from vibecut.analysis.errors import AnalysisError
     from vibecut.analysis.views import ViewSpec
-    from vibecut.core.cache import Cache
+    from vibecut.core.cache import CacheError
     from vibecut.core.contracts import CameraPath
     from vibecut.director.path import follow_sequence
     from vibecut.director.service import TRACK_HEIGHT, TRACK_WIDTH, track_subject
     from vibecut.media.ffmpeg import FFmpegMissingError
     from vibecut.media.probe import ArtifactValidationError, ProbeError
     from vibecut.media.proxy import ensure_proxy
+    from vibecut.media.recovery import proxy_inputs
     from vibecut.render.static import ExportError
 
     tools = _resolve_tools()
@@ -1174,11 +1626,13 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
             raise ValueError("source ID is absent from the project")
         if ((end - start) * project.fps).denominator != 1:
             raise ValueError("shot duration must contain whole project output frames")
-        cache = Cache(project.path.parent / ".vibecut-cache")
+        cache, proxy = proxy_inputs(project, source.source_id)
         cancel_event = threading.Event()
+        asset = None
         deadline = monotonic() + args.timeout
         try:
-            asset = ensure_proxy(source, tools, cache, timeout_s=args.timeout, cancel_event=cancel_event)
+            asset = ensure_proxy(source, tools, cache, registered=proxy, timeout_s=args.timeout,
+                                 cancel_event=cancel_event)
             declared_asset = seed.get("asset_id")
             if declared_asset is not None and declared_asset != asset.asset_id:
                 raise ValueError("seed belongs to a different normalized asset")
@@ -1192,8 +1646,10 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
             plan.validate_sources(project.sources)
             if deadline - monotonic() <= 0:
                 raise AnalysisError("tracking timed out before publication", stage="director", code="timeout")
-        except (AnalysisError, ExportError, ArtifactValidationError, ProbeError, FFmpegMissingError) as exc:
+        except (AnalysisError, CacheError, ExportError, ArtifactValidationError, ProbeError, FFmpegMissingError) as exc:
             print(f"tracking failed: {exc}", file=sys.stderr)
+            if asset is None or getattr(exc, "stage", None) == "asset-geometry":
+                _proxy_help(source.source_id)
             return EXIT_RENDER
         except KeyboardInterrupt:
             cancel_event.set()
@@ -1228,9 +1684,22 @@ def _cmd_track_subject(args: argparse.Namespace) -> int:
 def _print_analysis_summary(result) -> None:
     m = result.metering
     plan = result.plan
+    if m.budget.get("marked_times"):
+        from vibecut.analysis.views import default_view_set
+
+        used = {e.time_rel for s in plan.segments for e in s.evidence} if plan else set()
+        total = len(default_view_set())
+        for fraction in m.budget["marked_times"]:
+            t = Fraction(fraction)
+            count = sum(o.time_rel == t for o in result.observations)
+            status = "已作选片依据" if t in used else "未作选片依据"
+            print(f"标记原片帧  {t} 秒  已观察 {count}/{total} 个方向  {status}")
     if plan is not None:
         print(f"选片状态: {plan.status}  片段 {len(plan.segments)} 段  "
               f"总时长 {float(plan.total_duration_s):.1f}s / 目标 {float(plan.target_duration_s):.1f}s")
+        for note in result.diagnostics:
+            if note.get("stage") == "coverage":
+                print(f"  {note['message']}")
         if plan.shortfall_reason:
             print(f"  说明: {plan.shortfall_reason}")
         for s in plan.segments:
@@ -1244,21 +1713,36 @@ def _print_analysis_summary(result) -> None:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    from vibecut.core.project import ProjectError
-
     parser = _build_parser()
     args = parser.parse_args(argv)
     timeout = getattr(args, "timeout", None)
     if timeout is not None and not (math.isfinite(timeout) and timeout > 0):
         parser.error(f"{args.command} --timeout must be a positive finite number of seconds, got {timeout}")
+    if args.command == "autocut" or (args.command == "analyze" and not args.json):
+        with _AnalysisProgress() as progress:
+            if progress is not None and progress.pipe is not None and not progress.merged:
+                from contextlib import redirect_stderr
+
+                # Keep writes nonblocking through cancellation, failure and
+                # publication. A caller may wait for exit before draining stderr.
+                with redirect_stderr(progress):
+                    return _dispatch(args, progress)
+            return _dispatch(args, progress)
+    return _dispatch(args)
+
+
+def _dispatch(args, progress=None):
+    from vibecut.core.project import ProjectError
+
     handlers = {
         "init": _cmd_init,
         "inspect": _cmd_inspect,
         "add-source": _cmd_add_source,
+        "relink": _cmd_relink,
+        "rebuild-proxy": _cmd_rebuild_proxy,
         "add-x6": _cmd_add_x6,
         "export": _cmd_export,
-        "analyze": _cmd_analyze,
-        "autocut": _cmd_analyze,
+        "check-model": _check_local_model,
         "cast-candidates": _cmd_cast_candidates,
         "track-subject": _cmd_track_subject,
         "render-sequence": _cmd_sequence,
@@ -1267,6 +1751,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "assemble": _cmd_sequence,
     }
     try:
+        if getattr(args, "portrait_framing", None) and (
+                args.aspect != "9:16" or (args.command != "autocut" and not args.from_analysis)):
+            raise ValueError("--portrait-framing 仅适用于 autocut 或 render-sequence --from-analysis 的 --aspect 9:16")
+        if args.command in ("analyze", "autocut"):
+            return _cmd_analyze(args, progress)
         return handlers[args.command](args)
     except ProjectError as exc:
         print(f"error: {exc}", file=sys.stderr)

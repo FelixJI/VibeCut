@@ -1,13 +1,16 @@
 """Dynamic FFmpeg graph construction; artifact lifecycle stays in render.static."""
 from __future__ import annotations
 
+import errno
 from fractions import Fraction
 import math
 from pathlib import Path
+import tempfile
 import time
 
 from vibecut.core.geometry import v360_args
 from vibecut.core.sequence import SequencePlan
+from vibecut.media.ffmpeg import complete_diagnostics
 
 
 def _filter_path(path: Path) -> str:
@@ -26,11 +29,15 @@ def probe_backends(tools, directory, timeout_s, cancel_event):
 
     def attempt(name, args):
         r = tools.run(tools.ffmpeg_argv(*args), timeout_s=min(timeout_s, 15), cancel_event=cancel_event)
-        ok = r.returncode == 0 and not (r.cancelled or r.timed_out or r.stderr_tail.strip())
-        runs.append((name, f"{'available' if ok else 'unavailable'} seconds={r.duration_s:.4f} "
-                     + r.stderr_tail.decode('utf-8', 'replace').strip()[-400:]))
         if r.cancelled:
             raise ArtifactProcessError("capability probe cancelled")
+        if not complete_diagnostics(r):
+            if r.timed_out:
+                raise ArtifactProcessError(f"{name} timed out")
+            raise ArtifactProcessError(f"incomplete {name} diagnostics。未读全编码能力探测结果，请重试")
+        ok = r.returncode == 0 and not (r.timed_out or r.stderr_tail.strip())
+        runs.append((name, f"{'available' if ok else 'unavailable'} seconds={r.duration_s:.4f} "
+                     + r.stderr_tail.decode('utf-8', 'replace').strip()[-400:]))
         return ok
 
     if not attempt("cpu-seed", ["-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=0.1", "-c:v", "libx264", "-y", str(seed)]):
@@ -65,7 +72,7 @@ def _video_sampling(src, clip, start: Fraction, end: Fraction, fps: Fraction) ->
     if delay:
         # Rebase before rescaling to avoid large absolute PTS.
         scale = math.lcm(rate.numerator, origin.denominator)
-        if scale >= 2**31 and clip.path.camera.provenance == "user":
+        if scale >= 2**31 and not clip.selected_automatically:
             # Nearest-tick decisions change only at half output ticks.
             # This grid contains every such boundary AND each input
             # interval. Flooring the nonnegative offset on it cannot
@@ -76,7 +83,7 @@ def _video_sampling(src, clip, start: Fraction, end: Fraction, fps: Fraction) ->
         timing += f",settb=expr=1/{scale},setpts=PTS+{int(delay * scale)}"
     # Manual shots retain nearest-tick sampling. Automatic shots wait
     # for the first tick at or after the PTS, as in analysis.draft.
-    rounding = "up" if clip.path.camera.provenance == "derived" else "near"
+    rounding = "up" if clip.selected_automatically else "near"
     return f"{timing},fps={fps}{pad}:round={rounding}{crop}"
 
 
@@ -165,6 +172,57 @@ def build_sequence_argv(sources, plan: SequencePlan, config, tmp_out: Path, dire
     return tuple(args + ["-r", str(plan.project_fps), "-pix_fmt", "yuv420p", "-color_primaries", "bt709",
                          "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", "-map_metadata", "-1",
                          "-metadata:s:v:0", "rotate=0", "-movflags", "+faststart", "-f", "mp4", "-y", str(tmp_out)])
+
+
+def _argument_limit(exc: OSError) -> bool:
+    # CreateProcessW reports ERROR_FILENAME_EXCED_RANGE for a long command.
+    return exc.errno == errno.E2BIG or getattr(exc, "winerror", None) == 206
+
+
+def run_sequence_command(command, folder, launch, cancel_event):
+    """Move only the graph to a file if the OS refuses to start FFmpeg."""
+    from vibecut.render.static import ArtifactProcessError, _check_output_folder
+
+    try:
+        return launch(command)
+    except OSError as exc:
+        if not _argument_limit(exc):
+            raise
+
+    def check_retry():
+        if cancel_event is not None and cancel_event.is_set():
+            raise ArtifactProcessError("cancelled during filter graph preparation")
+        _check_output_folder(folder)
+
+    check_retry()
+    index = command.index("-filter_complex")
+    # Close before the child opens it on Windows. The camera directory
+    # owns cleanup, including partial writes and hardware fallback.
+    with tempfile.NamedTemporaryFile(dir=folder.resolved, prefix="graph-", suffix=".txt", delete=False) as graph:
+        graph.write(command[index + 1].encode("utf-8"))
+
+    for option in ("-/filter_complex", "-filter_complex_script"):
+        check_retry()
+        # A final output byte count also distinguishes an encoder that
+        # wrote a partial file from a process stopped by the option parser.
+        short = (*command[:index], option, graph.name, "-progress", "pipe:1", *command[index + 2:])
+        try:
+            result = launch(short)
+        except OSError as exc:
+            if not _argument_limit(exc):
+                raise
+            raise ArtifactProcessError(
+                "素材路径等参数仍超过系统启动限制。请用 --cpu 重试，或用 recut --keep 分段导出。"
+            ) from exc
+
+        # FFmpeg 6.1 knows only the script option. Only a complete option
+        # parser rejection permits a second attempt, never an encode error.
+        unknown = f"Unrecognized option '{option[1:]}'.".encode()
+        lines = result.stderr_tail.splitlines()
+        if (not result.returncode or not complete_diagnostics(result) or result.cancelled or result.timed_out
+                or lines not in ([unknown], [unknown, b"Error splitting the argument list: Option not found"])):
+            return result
+    raise ArtifactProcessError("此 FFmpeg 无法读取长序列滤镜文件。请升级 FFmpeg 或用 recut --keep 分段导出。")
 
 
 def render_sequence(plan, sources, tools, out_path, config=None, **kwargs):

@@ -1,7 +1,6 @@
 import json
 import math
 import sys
-from contextlib import nullcontext
 from fractions import Fraction
 from types import SimpleNamespace
 
@@ -10,6 +9,7 @@ import pytest
 from vibecut.analysis.errors import AnalysisError
 from vibecut.analysis.views import ViewSpec
 from vibecut import cli
+from vibecut.core.project import Project
 from vibecut.director import optical_flow, service
 from vibecut.director.optical_flow import _track, load_tracker
 from vibecut.director.tracker import TrackPoint
@@ -136,8 +136,8 @@ def test_cli_selects_optical_flow_on_verified_display_timeline(monkeypatch, tmp_
                              video=SimpleNamespace(fps=fps, nb_frames=8), content_fingerprint="matching")
     asset = SimpleNamespace(source_id=source.source_id, asset_id="asset", kind="proxy", path="proxy.mp4",
                             time_map=SimpleNamespace(fps=fps, asset_start_source_rel=Fraction(0)))
-    project = SimpleNamespace(path=tmp_path / "project.json", sources={source.source_id: source}, fps=fps,
-                              check_revision=lambda: None, exclusive_lock=lambda **_: nullcontext())
+    project = Project.create(tmp_path, fps=fps)
+    project.sources[source.source_id] = source
     tools = SimpleNamespace(ffmpeg_argv=lambda *argv: argv)
     timing = SimpleNamespace(time_base=Fraction(1, 24), first_pts=14, timeline_origin=Fraction(7, 12))
     view = ViewSpec("verified", 0, 0, width=service.TRACK_WIDTH, height=service.TRACK_HEIGHT)

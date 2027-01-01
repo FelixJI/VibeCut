@@ -116,6 +116,23 @@ def test_assemble_reports_which_take_needs_fixing(original, tmp_path, capsys, mo
     assert not output.exists() and project.path.read_bytes() == saved
 
 
+def test_assemble_mixed_versions_reopens_redirected_shots_with_independent_locks(original):
+    aimed = recut_sequence(
+        original, keep=[3], trims=[(3, 2, 8)],
+        keyframes=[(3, 3, 170, 10, 80), (3, 47, -170, 10, 80)],
+    )
+    saved = {"manual": original, "aimed": aimed}
+    mix = assemble_sequence(saved, [("manual", 1), ("aimed", 1), ("aimed", 1)])
+    copy = SequencePlan.from_json(mix.to_json())
+    assert copy.clips == (original.clips[0], aimed.clips[0], aimed.clips[0])
+    assert copy.clips[1].selected_automatically and copy.clips[1].path.camera.provenance == "user"
+    moved = recut_sequence(copy, move_keys=[(2, 3, 8)])
+    assert moved.clips[1].explicit_keys != aimed.clips[0].explicit_keys
+    assert moved.clips[1].sampling_window == aimed.clips[0].sampling_window
+    assert moved.clips[2] == aimed.clips[0] and moved.clips[0] == original.clips[0]
+    assert assemble_sequence({"mix": moved}, [("mix", 1)]).schema_version == 1
+
+
 def test_original_shot_numbers_survive_reorder_and_frame_trims(original):
     before = original.to_json()
     edited = recut_sequence(original, keep=[3, 1], trims=[(1, 10, 5), (3, 1, 0)])
@@ -216,6 +233,15 @@ def test_shots_lists_original_numbers_without_model_render_or_source_files(origi
     assert shots(second) == 0
     edited = capsys.readouterr().out
     assert "输出帧 [0, 48)" in edited and "yaw 15" in edited
+    assert shots("--keys", "1") == 2 and "版本" in capsys.readouterr().err
+    assert shots(first, "--keys", "4") == 2 and "编号" in capsys.readouterr().err
+    for earlier in ("99", "1", "2"):
+        assert shots(first, "--keys", earlier, "--keys", "2") == 2
+        response = capsys.readouterr()
+        assert not response.out and "--keys 只能指定一次" in response.err
+    assert shots(second, "--keys", "1") == 0
+    keys = capsys.readouterr().out
+    assert "帧 0  跳切  yaw 15" in keys and "帧 47  实际机位" in keys
     assert project.path.read_bytes() == before
 
 
@@ -404,3 +430,139 @@ def test_unprintable_saved_duration_is_a_usage_error(original, tmp_path, monkeyp
     assert cli.main([command, str(project.path), "aaaaaaaa", *extra]) == 2
     assert "时长" in capsys.readouterr().err
     assert not output.exists() and project.path.read_bytes() == snapshot
+
+
+def test_aim_after_reorder_preserves_selection_clock_and_locked_jump(original):
+    snapshot = original.to_json()
+    edited = recut_sequence(
+        original, keep=[3, 1, 2], trims=[(3, 2, 8)],
+        keyframes=[(3, 0, 170, 20, 80), (3, 48, -170, 30, 60), (1, 10, -20, 5, 85)],
+    )
+    assert edited.schema_version == 3 and original.to_json() == snapshot
+    turn, jump, unedited = SequencePlan.from_json(edited.to_json()).clips
+    assert unedited == original.clips[1] and jump.path.cuts == original.clips[0].path.cuts
+    assert jump.path.camera.keys[::2] == original.clips[0].path.camera.keys[::2]
+    assert jump.path.evaluate(jump.path.cuts[0]) == CameraView(-20, 5, 0, 85)
+    assert not jump.selected_automatically
+    assert turn.selected_automatically and turn.path.camera.provenance == "user"
+    assert turn.path.evaluate(turn.cut_in_rel + 24 / edited.project_fps) == CameraView(180, 25, 0, 70)
+    assert turn.path.evaluate(turn.cut_in_rel + 49 / edited.project_fps) == CameraView(-170, 30, 0, 60)
+    assert recut_sequence(edited, keep=[2, 3]).schema_version == 1
+    assert recut_sequence(edited, keep=[2], trims=[(2, 1, 0)]).schema_version == 2
+
+
+@pytest.mark.parametrize("start,stop", [(0, 30), (5, 40)])
+def test_keyframes_in_either_order_reopen_without_locking_padding(original, start, stop):
+    a, b = (1, start, 174, 0, 90), (1, stop, -174, 0, 90)
+    plan = recut_sequence(original, keep=[3])
+    together = recut_sequence(plan, keyframes=[a, b])
+    for first, second in ((a, b), (b, a)):
+        once = SequencePlan.from_json(recut_sequence(plan, keyframes=[first]).to_json())
+        assert recut_sequence(once, keyframes=[second]) == together
+    last = recut_sequence(together, trims=[(1, 59, 0)])
+    one = recut_sequence(last, keyframes=[(1, 0, 180, 0, 85)])
+    assert one.clips[0].explicit_keys[:2] == together.clips[0].explicit_keys
+    assert one.clips[0].path.evaluate(one.clips[0].cut_in_rel).yaw_deg == 180
+    assert SequencePlan.from_json(one.to_json()) == one
+
+
+def test_fixed_view_sets_a_manual_hold_without_changing_shot_origin(original):
+    for number in (1, 3):
+        fixed = recut_sequence(original, keep=[number], views=[(number, 55, 6, 100)])
+        clip, = fixed.clips
+        assert clip.path.cuts == () and clip.path.evaluate(clip.cut_out_rel) == CameraView(55, 6, 0, 100)
+        assert clip.selected_automatically == (number == 3)
+        assert SequenceClip.from_json(clip.to_json()) == clip
+        assert SequencePlan.from_json(fixed.to_json()) == fixed
+        moved = recut_sequence(fixed, keyframes=[(1, 36, 115, 6, 100)])
+        assert moved.clips[0].path.evaluate(clip.cut_out_rel).yaw_deg == 115
+
+
+def test_reject_misplaced_camera_edits_or_inconsistent_selection(original):
+    edited = recut_sequence(original, keyframes=[(3, 5, 0, 0, 70)])
+    for field in ("held_edges", "selection_origin", "sampling_window"):
+        for index in (0, 2):
+            data = edited.to_json()
+            del data["clips"][index][field]
+            with pytest.raises(ValueError):
+                SequencePlan.from_json(data)
+        old = original.to_json()
+        old["clips"][0][field] = edited.to_json()["clips"][0][field]
+        with pytest.raises(ValueError):
+            SequencePlan.from_json(old)
+    for field, value in (("held_edges", [1, True]), ("held_edges", [True]), ("held_edges", None),
+                         ("selection_origin", "unknown")):
+        data = edited.to_json()
+        data["clips"][2][field] = value
+        with pytest.raises(ValueError):
+            SequencePlan.from_json(data)
+    data = edited.to_json()
+    data["clips"][2]["path"]["camera"]["keys"][-1][1]["yaw_deg"] = 55
+    with pytest.raises(ValueError):
+        SequencePlan.from_json(data)
+    data = recut_sequence(original, views=[(1, 0, 0, 70)]).to_json()
+    data["clips"][2]["selection_origin"] = "user"
+    with pytest.raises(ValueError):
+        SequencePlan.from_json(data)
+
+
+@pytest.mark.parametrize("options", [
+    dict(views=[(2, 0, 0, 90)]), dict(views=[(1, "NaN", 0, 90)]),
+    dict(views=[(1, 0, "inf", 80)]), dict(views=[(1, -181, 0, 90)]),
+    dict(views=[(1, 0, 91, 80)]), dict(views=[(1, 0, 0, 180)]),
+    dict(views=[(1, 0, 0, 1e-9)]), dict(views=[(1, 0, 0, 179.99999)]),
+    dict(views=[(1, 0, 0, 70)] * 2), dict(keyframes=[(1, 4, 0, 0, 90)] * 2),
+    dict(keyframes=[(1, 57, 0, 0, 70)]), dict(keyframes=[(1, 1.5, 10, 0, 80)]),
+    dict(keyframes=[(1, 1, 20, 0, 80)], views=[(1, 10, 0, 80)]),
+])
+def test_reject_invalid_or_conflicting_aim(original, options):
+    with pytest.raises(ValueError):
+        recut_sequence(original, keep=[1], trims=[(1, 2, 1)], **options)
+
+
+def test_fractional_jump_shown_without_snapping_into_a_new_frame(original, tmp_path, capsys):
+    from dataclasses import replace
+
+    from vibecut import cli
+    from vibecut.core.project import Project
+
+    clip = original.clips[0]
+    first, (_, view), last = clip.path.camera.keys
+    when = clip.cut_in_rel + F(3, 2) / original.project_fps
+    path = replace(clip.path, cuts=(when,), camera=replace(clip.path.camera, keys=(first, (when, view), last)))
+    stored = replace(original, clips=(replace(clip, path=path),))
+    plan = recut_sequence(stored, keyframes=[(1, 2, 100, 20, 55)])
+    project = Project.create(tmp_path / "subframe")
+    project.sequences["f" * 32] = plan
+    project.save()
+    assert cli.main(["shots", str(project.path), "ffffffff", "--keys", "1"]) == 0
+    text = capsys.readouterr().out
+    assert "帧 3/2  跳切（帧间）  yaw 15" in text and "帧 2  关键帧  yaw 100" in text
+    restored = Project.load(project.path).sequences["f" * 32]
+    assert restored.clips[0].path.cuts == (when,)
+    assert restored.clips[0].path.evaluate(when) == view
+
+
+def test_move_keys_after_trim_and_reopen_preserves_other_locks_and_cuts(original):
+    p = recut_sequence(original, keep=[3, 1],
+                       keyframes=[(3, 0, 10, 0, 80), (3, 21, 120, 15, 90), (3, 40, -100, 20, 90)])
+    plan = SequencePlan.from_json(p.to_json())
+    moved = recut_sequence(plan, trims=[(1, 2, 5)], move_keys=[(1, 19, 24), (2, 0, 6)])
+    first, second = SequencePlan.from_json(moved.to_json()).clips
+    assert first.selected_automatically and not second.selected_automatically
+    assert first.explicit_keys[::2] == plan.clips[0].explicit_keys[::2]
+    assert first.explicit_keys[1] == (first.cut_in_rel + 24 / plan.project_fps, CameraView(120, 15, 0, 90))
+    assert second.path.cuts == plan.clips[1].path.cuts and second.held_edges == (True, False)
+    assert second.explicit_keys[1:] == plan.clips[1].explicit_keys[1:]
+    assert second.path.evaluate(second.cut_in_rel) == CameraView(-45)
+    for bad in (
+        [(1, 1, 3)], [(1, 21, 40)], [(1, 21, 60)], [(2, 0, 12)], [(2, 10, 11)],
+        [(1, 0, 10), (1, 21, 10)], [(1, 21, 25), (1, 21, 30)],
+    ):
+        with pytest.raises(ValueError):
+            recut_sequence(plan, move_keys=bad)
+    with pytest.raises(ValueError):
+        recut_sequence(plan, move_keys=[(1, 21, 30)], keyframes=[(1, 30, 90, 5, 80)])
+    with pytest.raises(ValueError):
+        recut_sequence(original, move_keys=[(3, 0, 1)])
+    assert plan == p

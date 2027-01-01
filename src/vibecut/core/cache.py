@@ -94,6 +94,15 @@ def render_key(*, normalized: str, config_identity: dict[str, Any]) -> str:
     return _hash_parts({"namespace": "render", "schema": 1}, normalized, config_identity)
 
 
+_GENERATION_MARKER = "v2-"
+
+
+def payload_generation(path: Path) -> str | None:
+    """Generation of a verified immutable payload, absent on legacy publications."""
+    token = path.stem.partition(".payload-")[2]
+    return token if token.startswith(_GENERATION_MARKER) else None
+
+
 class Cache:
     """File-backed cache storing one JSON metadata doc + one binary payload per key."""
 
@@ -139,6 +148,17 @@ class Cache:
             return None  # payload vanished -> treat as absent
         return meta, payload
 
+    def published_payload(self, key: str) -> Optional[Path]:
+        """Distinguish a fresh key from a damaged committed file entry."""
+        try:
+            self._meta_path(key).lstat()
+        except FileNotFoundError:
+            return None
+        hit = self.get(key)
+        if hit is None or hit[1] is None:
+            raise CacheError("published cache record or its payload is missing or invalid")
+        return hit[1]
+
     def put_atomic(
         self,
         key: str,
@@ -146,6 +166,7 @@ class Cache:
         payload_writer: Optional[Callable[[Path], None]] = None,
         *,
         validator: Optional[Callable[[Path], None]] = None,
+        versioned_payload: bool = False,
     ) -> Optional[Path]:
         """Write payload via ``payload_writer(tmp)`` (optional), validate, commit.
 
@@ -163,7 +184,10 @@ class Cache:
         payload: Optional[Path] = None
         tmp: Optional[Path] = None
         if payload_writer is not None:
-            fd, tmp_name = tempfile.mkstemp(prefix=f"{key}.payload-", suffix=".bin", dir=str(self.root))
+            # Distinguish publications that opt into generation-aware readers
+            # from pre-existing payloads without changing the lookup key.
+            marker = _GENERATION_MARKER if versioned_payload else ""
+            fd, tmp_name = tempfile.mkstemp(prefix=f"{key}.payload-{marker}", suffix=".bin", dir=str(self.root))
             os.close(fd)
             tmp = Path(tmp_name)
         meta_tmp: Optional[Path] = None
