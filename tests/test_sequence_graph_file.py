@@ -221,7 +221,8 @@ def test_long_retry_keeps_the_video_unnamed_until_commit(tools, tmp_path, monkey
     assert not list(tmp_path.glob(".vibecut-camera-*"))
     if action != "unique":
         assert result.status == ("cancelled" if action == "cancel" else "failed")
-        assert not result.artifact and not out.exists() and cache.get(result.cache_key) is None
+        assert not result.artifact and not out.exists()
+        assert not cache.root.exists() or not list(cache.root.iterdir())
         assert [p.read_bytes() for p in tmp_path.glob("*.partial")] == [b"other work"]
         return
     assert result.status == "succeeded" and result.artifact == tmp_path / "preview-1.mp4"
